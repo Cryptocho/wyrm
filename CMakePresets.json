@@ -1,0 +1,56 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 27,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "core",
+      "displayName": "Wyrm Core only",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/core",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "BUILD_TESTING": "ON",
+        "WYRM_BUILD_HEADLESS": "OFF",
+        "WYRM_ENABLE_VALIDATION": "OFF"
+      }
+    },
+    {
+      "name": "headless",
+      "displayName": "Wyrm headless Vulkan",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/headless",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "BUILD_TESTING": "ON",
+        "WYRM_BUILD_HEADLESS": "ON",
+        "WYRM_ENABLE_VALIDATION": "OFF"
+      }
+    },
+    {
+      "name": "validation",
+      "displayName": "Wyrm headless Vulkan with validation",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/validation",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "BUILD_TESTING": "ON",
+        "WYRM_BUILD_HEADLESS": "ON",
+        "WYRM_ENABLE_VALIDATION": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "core", "configurePreset": "core" },
+    { "name": "headless", "configurePreset": "headless" },
+    { "name": "validation", "configurePreset": "validation" }
+  ],
+  "testPresets": [
+    { "name": "core", "configurePreset": "core", "output": { "outputOnFailure": true } },
+    { "name": "headless", "configurePreset": "headless", "output": { "outputOnFailure": true } },
+    { "name": "validation", "configurePreset": "validation", "output": { "outputOnFailure": true } }
+  ]
+}
