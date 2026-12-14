@@ -1,0 +1,38 @@
+#pragma once
+
+#include <wyrm/graphics/device.hpp>
+
+#include <lvk/LVK.h>
+
+namespace wyrm::graphics::detail {
+
+struct DeviceAccess final {
+  static Device::Impl& impl(Device& device) noexcept;
+  static const Device::Impl& impl(const Device& device) noexcept;
+};
+
+}  // namespace wyrm::graphics::detail
+
+namespace wyrm::graphics {
+void checkTransferExtent(core::Extent2D extent);
+
+
+inline constexpr lvk::Format kDeviceColorFormat = lvk::Format_RGBA_UN8;
+inline constexpr lvk::Format kDeviceDepthFormat = lvk::Format_Z_F32;
+
+[[nodiscard]] lvk::IContext& context(Device& device) noexcept;
+[[nodiscard]] lvk::TextureHandle colorTarget(Device& device) noexcept;
+[[nodiscard]] lvk::TextureHandle depthTarget(Device& device) noexcept;
+
+[[nodiscard]] VkInstance vkInstance(Device& device) noexcept;
+[[nodiscard]] VkPhysicalDevice physicalDevice(Device& device) noexcept;
+[[nodiscard]] VkDevice vkDevice(Device& device) noexcept;
+[[nodiscard]] VkQueue graphicsQueue(Device& device) noexcept;
+[[nodiscard]] std::uint32_t graphicsQueueFamilyIndex(Device& device) noexcept;
+[[nodiscard]] VkQueue presentQueue(Device& device) noexcept;
+[[nodiscard]] std::uint32_t presentQueueFamilyIndex(Device& device) noexcept;
+[[nodiscard]] VkImage colorImage(Device& device) noexcept;
+[[nodiscard]] VkImageLayout colorImageLayout(Device& device) noexcept;
+[[nodiscard]] VkFormat colorImageFormat(Device& device) noexcept;
+
+}  // namespace wyrm::graphics

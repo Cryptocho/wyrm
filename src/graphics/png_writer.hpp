@@ -1,7 +1,7 @@
 #pragma once
 
 #include <wyrm/core/extent.hpp>
-#include <wyrm/graphics/offscreen_renderer.hpp>
+#include <wyrm/graphics/device.hpp>
 
 #include <filesystem>
 #include <span>

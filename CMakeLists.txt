@@ -4,7 +4,11 @@ project(Wyrm VERSION 0.1.0 LANGUAGES C CXX)
 include(CTest)
 
 option(WYRM_BUILD_HEADLESS "Build the Vulkan/LVK offscreen graphics slice" OFF)
-option(WYRM_ENABLE_VALIDATION "Run headless tests with VK_LAYER_KHRONOS_validation" OFF)
+option(WYRM_BUILD_2D "Build the standalone pure-2D skyline example" OFF)
+option(WYRM_BUILD_3D "Build the pure-3D First Light showcase" OFF)
+option(WYRM_BUILD_MIXED "Build the combined 2D/3D First Light showcase" OFF)
+option(WYRM_BUILD_DESKTOP "Build the GLFW desktop example and isolated test" OFF)
+option(WYRM_ENABLE_VALIDATION "Enable VK_LAYER_KHRONOS_validation for GPU examples and tests" OFF)
 set(WYRM_SOURCE_CACHE_DIR "$ENV{WYRM_SOURCE_CACHE_DIR}" CACHE PATH
     "Optional directory containing the pinned source archives for offline builds")
 set(WYRM_RADEON_ICD "" CACHE FILEPATH "Optional Radeon Vulkan ICD manifest used by CTest")
@@ -18,88 +22,73 @@ function(wyrm_enable_warnings target)
   endif()
 endfunction()
 
+function(wyrm_set_default_validation target)
+  if(WYRM_ENABLE_VALIDATION)
+    target_compile_definitions(${target} PRIVATE WYRM_DEFAULT_VALIDATION=1)
+  endif()
+endfunction()
+
 add_library(wyrm_core STATIC src/core/fixed_step_clock.cpp)
 add_library(wyrm::core ALIAS wyrm_core)
 target_compile_features(wyrm_core PUBLIC cxx_std_20)
 target_include_directories(wyrm_core PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
 wyrm_enable_warnings(wyrm_core)
 
-if(WYRM_ENABLE_VALIDATION AND NOT WYRM_BUILD_HEADLESS)
-  message(FATAL_ERROR "WYRM_ENABLE_VALIDATION requires WYRM_BUILD_HEADLESS=ON")
+set(_wyrm_needs_vulkan OFF)
+if(WYRM_BUILD_HEADLESS OR WYRM_BUILD_2D OR WYRM_BUILD_3D OR WYRM_BUILD_MIXED OR WYRM_BUILD_DESKTOP)
+  set(_wyrm_needs_vulkan ON)
+endif()
+if(WYRM_ENABLE_VALIDATION AND NOT _wyrm_needs_vulkan)
+  message(FATAL_ERROR "WYRM_ENABLE_VALIDATION requires a Vulkan example (WYRM_BUILD_HEADLESS, WYRM_BUILD_2D, WYRM_BUILD_3D, WYRM_BUILD_MIXED, or WYRM_BUILD_DESKTOP)")
+endif()
+
+if(_wyrm_needs_vulkan)
+  include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/FirstLight.cmake")
 endif()
 
 if(WYRM_BUILD_HEADLESS)
-  find_package(Vulkan 1.4.363 REQUIRED)
-  find_package(glslang CONFIG REQUIRED)
-  find_program(WYRM_SLANGC_EXECUTABLE NAMES slangc REQUIRED)
-  find_program(WYRM_SPIRV_VAL_EXECUTABLE NAMES spirv-val REQUIRED)
-  include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/WyrmPinnedSources.cmake")
-
-  add_library(wyrm_lvk_backend STATIC
-    "${LVK_SOURCE_DIR}/lvk/LVK.cpp"
-    "${LVK_SOURCE_DIR}/lvk/vulkan/VulkanClasses.cpp"
-    "${LVK_SOURCE_DIR}/lvk/vulkan/VulkanUtils.cpp"
-    "${SPIRV_REFLECT_SOURCE_DIR}/spirv_reflect.c")
-  target_compile_features(wyrm_lvk_backend PUBLIC cxx_std_20)
-  target_compile_definitions(wyrm_lvk_backend PRIVATE LVK_WITH_RAW_VULKAN=1)
-  target_include_directories(wyrm_lvk_backend SYSTEM PRIVATE
-    "${LVK_SOURCE_DIR}"
-    "${LVK_SOURCE_DIR}/lvk"
-    "${LDRUTILS_INCLUDE_ROOT}"
-    "${VOLK_SOURCE_DIR}"
-    "${VMA_SOURCE_DIR}/include"
-    "${SPIRV_REFLECT_SOURCE_DIR}")
-  target_link_libraries(wyrm_lvk_backend PUBLIC Vulkan::Vulkan
-    PRIVATE glslang::glslang glslang::SPIRV glslang::glslang-default-resource-limits)
-
-  add_library(wyrm_graphics STATIC
-    src/graphics/offscreen_renderer.cpp
-    src/graphics/png_writer.cpp)
-  add_library(wyrm::graphics ALIAS wyrm_graphics)
-  target_compile_features(wyrm_graphics PUBLIC cxx_std_20)
-  target_compile_definitions(wyrm_graphics PRIVATE LVK_WITH_RAW_VULKAN=1)
-  target_include_directories(wyrm_graphics PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
-  target_include_directories(wyrm_graphics SYSTEM PRIVATE
-    "${LVK_SOURCE_DIR}"
-    "${LVK_SOURCE_DIR}/lvk"
-    "${LDRUTILS_INCLUDE_ROOT}"
-    "${VOLK_SOURCE_DIR}"
-    "${VMA_SOURCE_DIR}/include"
-    "${SPIRV_REFLECT_SOURCE_DIR}"
-    "${STB_SOURCE_DIR}")
-  target_link_libraries(wyrm_graphics PUBLIC wyrm::core PRIVATE wyrm_lvk_backend)
-  wyrm_enable_warnings(wyrm_graphics)
-
-  set(WYRM_SHADER_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
-  file(MAKE_DIRECTORY "${WYRM_SHADER_OUTPUT_DIR}")
-  set(WYRM_VERTEX_SPIRV "${WYRM_SHADER_OUTPUT_DIR}/triangle.vert.spv")
-  set(WYRM_FRAGMENT_SPIRV "${WYRM_SHADER_OUTPUT_DIR}/triangle.frag.spv")
-  add_custom_command(OUTPUT "${WYRM_VERTEX_SPIRV}"
-    COMMAND "${WYRM_SLANGC_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/triangle.slang"
-            -target spirv -profile spirv_1_5 -entry vertexMain -stage vertex -o "${WYRM_VERTEX_SPIRV}"
-    COMMAND "${WYRM_SPIRV_VAL_EXECUTABLE}" --target-env vulkan1.3 "${WYRM_VERTEX_SPIRV}"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/triangle.slang"
-    VERBATIM)
-  add_custom_command(OUTPUT "${WYRM_FRAGMENT_SPIRV}"
-    COMMAND "${WYRM_SLANGC_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/triangle.slang"
-            -target spirv -profile spirv_1_5 -entry fragmentMain -stage fragment -o "${WYRM_FRAGMENT_SPIRV}"
-    COMMAND "${WYRM_SPIRV_VAL_EXECUTABLE}" --target-env vulkan1.3 "${WYRM_FRAGMENT_SPIRV}"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/triangle.slang"
-    VERBATIM)
-  add_custom_target(wyrm_shaders DEPENDS "${WYRM_VERTEX_SPIRV}" "${WYRM_FRAGMENT_SPIRV}")
-
   add_executable(wyrm_headless examples/headless_triangle.cpp)
   add_executable(wyrm::headless ALIAS wyrm_headless)
   target_compile_features(wyrm_headless PRIVATE cxx_std_20)
   target_link_libraries(wyrm_headless PRIVATE wyrm::graphics)
+  wyrm_compile_slang_shader(wyrm_headless "shaders/triangle.slang" vertexMain vertex WYRM_VERTEX_SPIRV)
+  wyrm_compile_slang_shader(wyrm_headless "shaders/triangle.slang" fragmentMain fragment WYRM_FRAGMENT_SPIRV)
+  add_custom_target(wyrm_shaders DEPENDS "${WYRM_VERTEX_SPIRV}" "${WYRM_FRAGMENT_SPIRV}")
   target_compile_definitions(wyrm_headless PRIVATE
     "WYRM_VERTEX_SPIRV_FILE=\"${WYRM_VERTEX_SPIRV}\""
     "WYRM_FRAGMENT_SPIRV_FILE=\"${WYRM_FRAGMENT_SPIRV}\"")
-  if(WYRM_ENABLE_VALIDATION)
-    target_compile_definitions(wyrm_headless PRIVATE WYRM_DEFAULT_VALIDATION=1)
-  endif()
-  add_dependencies(wyrm_headless wyrm_shaders)
+  wyrm_set_default_validation(wyrm_headless)
   wyrm_enable_warnings(wyrm_headless)
+endif()
+
+if(WYRM_BUILD_2D OR WYRM_BUILD_MIXED)
+  include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Render2D.cmake")
+endif()
+if(WYRM_BUILD_3D OR WYRM_BUILD_MIXED OR WYRM_BUILD_DESKTOP)
+  include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Render3D.cmake")
+endif()
+
+function(wyrm_add_showcase target scene)
+  add_executable(${target} examples/showcase.cpp examples/observatory.cpp)
+  target_compile_features(${target} PRIVATE cxx_std_20)
+  target_compile_definitions(${target} PRIVATE "WYRM_SHOWCASE_SCENE=\"${scene}\"")
+  target_link_libraries(${target} PRIVATE wyrm::graphics wyrm::render3d)
+  if(scene STREQUAL "mixed")
+    target_link_libraries(${target} PRIVATE wyrm::example_instrument)
+    target_compile_definitions(${target} PRIVATE WYRM_SHOWCASE_WITH_2D=1)
+  endif()
+  wyrm_set_default_validation(${target})
+  wyrm_enable_warnings(${target})
+endfunction()
+
+if(WYRM_BUILD_3D OR WYRM_BUILD_DESKTOP)
+  wyrm_add_showcase(wyrm_showcase_3d "3d")
+endif()
+if(WYRM_BUILD_MIXED)
+  wyrm_add_showcase(wyrm_showcase_mixed "mixed")
+endif()
+if(WYRM_BUILD_DESKTOP)
+  include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Desktop.cmake")
 endif()
 
 function(wyrm_validate_icd_manifest path description)
@@ -116,6 +105,18 @@ function(wyrm_validate_icd_manifest path description)
   endif()
 endfunction()
 
+if(_wyrm_needs_vulkan)
+  wyrm_validate_icd_manifest("${WYRM_RADEON_ICD}" "WYRM_RADEON_ICD")
+  wyrm_validate_icd_manifest("${WYRM_LAVAPIPE_ICD}" "WYRM_LAVAPIPE_ICD")
+  set(_radeon_icd "${WYRM_RADEON_ICD}")
+  if(WYRM_LAVAPIPE_ICD)
+    set(_lavapipe_icd "${WYRM_LAVAPIPE_ICD}")
+  else()
+    find_file(_lavapipe_icd NAMES lvp_icd.x86_64.json lvp_icd.aarch64.json lvp_icd.armv7l.json
+      PATHS /usr/share/vulkan/icd.d /etc/vulkan/icd.d /usr/local/share/vulkan/icd.d NO_DEFAULT_PATH)
+  endif()
+endif()
+
 if(BUILD_TESTING)
   add_executable(wyrm_core_test tests/core_test.cpp)
   target_compile_features(wyrm_core_test PRIVATE cxx_std_20)
@@ -123,105 +124,185 @@ if(BUILD_TESTING)
   wyrm_enable_warnings(wyrm_core_test)
   add_test(NAME core COMMAND wyrm_core_test)
 
+  set(_isolated_environment
+    --unset=DISPLAY --unset=WAYLAND_DISPLAY --unset=WAYLAND_SOCKET
+    --unset=VK_LAYER_PATH --unset=VK_ADD_LAYER_PATH
+    --unset=VK_LOADER_LAYERS_DISABLE --unset=VK_LOADER_LAYERS_ENABLE --unset=VK_LOADER_LAYERS_ALLOW
+    --unset=VK_INSTANCE_LAYERS
+    --unset=VK_DRIVER_FILES --unset=VK_ADD_DRIVER_FILES
+    --unset=VK_ICD_FILENAMES --unset=VK_ADD_ICD_FILENAMES)
+  set(_vulkan_environment ${_isolated_environment} "VK_LOADER_DEBUG=layer")
+
+  set(_validation_program "")
   if(WYRM_BUILD_HEADLESS)
-    wyrm_validate_icd_manifest("${WYRM_RADEON_ICD}" "WYRM_RADEON_ICD")
-    wyrm_validate_icd_manifest("${WYRM_LAVAPIPE_ICD}" "WYRM_LAVAPIPE_ICD")
-    set(_radeon_icd "${WYRM_RADEON_ICD}")
-    if(WYRM_LAVAPIPE_ICD)
-      set(_lavapipe_icd "${WYRM_LAVAPIPE_ICD}")
-    else()
-      find_file(_lavapipe_icd NAMES lvp_icd.x86_64.json lvp_icd.aarch64.json lvp_icd.armv7l.json
-        PATHS /usr/share/vulkan/icd.d /etc/vulkan/icd.d /usr/local/share/vulkan/icd.d NO_DEFAULT_PATH)
-    endif()
+    set(_validation_program wyrm_headless)
+  elseif(WYRM_BUILD_2D)
+    set(_validation_program wyrm_skyline)
+  elseif(WYRM_BUILD_MIXED)
+    set(_validation_program wyrm_showcase_mixed)
+  elseif(WYRM_BUILD_3D OR WYRM_BUILD_DESKTOP)
+    set(_validation_program wyrm_showcase_3d)
+  endif()
 
-    set(_validation_arg)
+  set(_drivers default)
+  if(_lavapipe_icd AND EXISTS "${_lavapipe_icd}")
+    list(APPEND _drivers lavapipe)
+  endif()
+  if(_radeon_icd)
+    list(APPEND _drivers radeon)
+  endif()
+
+  # Keep separate output paths and isolated loader state for each ICD.
+  function(wyrm_add_vulkan_test name driver target)
+    set(_test_environment ${_vulkan_environment})
+    if(driver STREQUAL "lavapipe")
+      list(APPEND _test_environment "VK_DRIVER_FILES=${_lavapipe_icd}")
+    elseif(driver STREQUAL "radeon")
+      list(APPEND _test_environment "VK_DRIVER_FILES=${_radeon_icd}")
+    endif()
+    set(_arguments ${ARGN})
     if(WYRM_ENABLE_VALIDATION)
-      set(_validation_arg --validation)
+      list(APPEND _arguments --validation)
     endif()
+    add_test(NAME "${name}_${driver}"
+      COMMAND "${CMAKE_COMMAND}" -E env ${_test_environment}
+        "${CMAKE_COMMAND}"
+        "-DWYRM_PROGRAM=$<TARGET_FILE:${target}>"
+        "-DWYRM_ARGUMENTS=${_arguments}"
+        "-DWYRM_EXPECT_VALIDATION=${WYRM_ENABLE_VALIDATION}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_vulkan_example.cmake")
+  endfunction()
 
-    function(wyrm_add_offscreen_test name icd screenshot)
-      set(_test_environment
-        --unset=DISPLAY --unset=WAYLAND_DISPLAY --unset=WAYLAND_SOCKET
-        --unset=VK_LAYER_PATH --unset=VK_ADD_LAYER_PATH
-        --unset=VK_LOADER_LAYERS_DISABLE --unset=VK_LOADER_LAYERS_ENABLE --unset=VK_LOADER_LAYERS_ALLOW
-        --unset=VK_INSTANCE_LAYERS
-        --unset=VK_DRIVER_FILES --unset=VK_ADD_DRIVER_FILES
-        --unset=VK_ICD_FILENAMES --unset=VK_ADD_ICD_FILENAMES
-        "VK_LOADER_DEBUG=layer")
-      if(icd)
-        list(APPEND _test_environment "VK_ICD_FILENAMES=${icd}")
-      endif()
-      add_test(NAME "${name}"
-        COMMAND "${CMAKE_COMMAND}" -E env
-          ${_test_environment}
-          "$<TARGET_FILE:wyrm_headless>" --headless --self-test --screenshot "${screenshot}" ${_validation_arg})
-    endfunction()
+  if(WYRM_BUILD_HEADLESS)
+    foreach(driver IN LISTS _drivers)
+      wyrm_add_vulkan_test(headless ${driver} wyrm_headless --headless --self-test
+        --screenshot "${CMAKE_CURRENT_BINARY_DIR}/screenshots/${driver}.png")
+    endforeach()
+  endif()
 
-    wyrm_add_offscreen_test(headless_default ""
-      "${CMAKE_CURRENT_BINARY_DIR}/screenshots/default.png")
-    if(_lavapipe_icd AND EXISTS "${_lavapipe_icd}")
-      wyrm_add_offscreen_test(headless_lavapipe "${_lavapipe_icd}"
-        "${CMAKE_CURRENT_BINARY_DIR}/screenshots/lavapipe.png")
-    endif()
-    if(_radeon_icd)
-      wyrm_add_offscreen_test(headless_radeon "${_radeon_icd}"
-        "${CMAKE_CURRENT_BINARY_DIR}/screenshots/radeon.png")
-    endif()
-
-    set(_screenshot_test_environment
-      --unset=DISPLAY --unset=WAYLAND_DISPLAY --unset=WAYLAND_SOCKET
-      --unset=VK_LAYER_PATH --unset=VK_ADD_LAYER_PATH
-      --unset=VK_LOADER_LAYERS_DISABLE --unset=VK_LOADER_LAYERS_ENABLE --unset=VK_LOADER_LAYERS_ALLOW
-      --unset=VK_INSTANCE_LAYERS
-      --unset=VK_DRIVER_FILES --unset=VK_ADD_DRIVER_FILES
-      --unset=VK_ICD_FILENAMES --unset=VK_ADD_ICD_FILENAMES)
+  if(_validation_program)
     add_test(NAME screenshot_empty_path_rejected
       COMMAND "${CMAKE_COMMAND}" -E env
-        ${_screenshot_test_environment}
+        ${_isolated_environment}
         "${CMAKE_COMMAND}"
-        "-DWYRM_PROGRAM=$<TARGET_FILE:wyrm_headless>"
+        "-DWYRM_PROGRAM=$<TARGET_FILE:${_validation_program}>"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/expect_empty_screenshot_path.cmake")
     if(EXISTS "/dev/full")
       add_test(NAME screenshot_write_failure_reported
         COMMAND "${CMAKE_COMMAND}" -E env
-          ${_screenshot_test_environment}
+          ${_isolated_environment}
           "${CMAKE_COMMAND}"
-          "-DWYRM_PROGRAM=$<TARGET_FILE:wyrm_headless>"
+          "-DWYRM_PROGRAM=$<TARGET_FILE:${_validation_program}>"
           -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/expect_png_write_failure.cmake")
     endif()
+  endif()
 
-    if(WYRM_ENABLE_VALIDATION)
-      set(_validation_icd "${_lavapipe_icd}")
-      if(NOT _validation_icd)
-        set(_validation_icd "${_radeon_icd}")
-      endif()
-      set(_validation_negative_environment
-        --unset=DISPLAY --unset=WAYLAND_DISPLAY --unset=WAYLAND_SOCKET
-        --unset=VK_LAYER_PATH --unset=VK_ADD_LAYER_PATH
-        --unset=VK_LOADER_LAYERS_DISABLE --unset=VK_LOADER_LAYERS_ENABLE --unset=VK_LOADER_LAYERS_ALLOW
-        --unset=VK_INSTANCE_LAYERS
-        --unset=VK_DRIVER_FILES --unset=VK_ADD_DRIVER_FILES
-        --unset=VK_ICD_FILENAMES --unset=VK_ADD_ICD_FILENAMES
-        "VK_LOADER_DEBUG=layer")
-      if(_validation_icd)
-        list(APPEND _validation_negative_environment "VK_ICD_FILENAMES=${_validation_icd}")
-      endif()
-      set(_empty_layer_path "${CMAKE_CURRENT_BINARY_DIR}/empty-vulkan-layer-path")
-      file(MAKE_DIRECTORY "${_empty_layer_path}")
-      add_test(NAME validation_layer_required
-        COMMAND "${CMAKE_COMMAND}" -E env
-          ${_validation_negative_environment}
-          "VK_LAYER_PATH=${_empty_layer_path}"
-          "${CMAKE_COMMAND}"
-          "-DWYRM_PROGRAM=$<TARGET_FILE:wyrm_headless>"
-          -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/expect_validation_missing.cmake")
-      add_test(NAME validation_layer_disabled
-        COMMAND "${CMAKE_COMMAND}" -E env
-          ${_validation_negative_environment}
-          "VK_LOADER_LAYERS_DISABLE=VK_LAYER_KHRONOS_validation"
-          "${CMAKE_COMMAND}"
-          "-DWYRM_PROGRAM=$<TARGET_FILE:wyrm_headless>"
-          -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/expect_validation_missing.cmake")
+  function(wyrm_add_deterministic_scene_test name icd target scene)
+    set(_test_environment ${_vulkan_environment})
+    if(icd)
+      list(APPEND _test_environment "VK_DRIVER_FILES=${icd}")
     endif()
+    add_test(NAME "${name}"
+      COMMAND "${CMAKE_COMMAND}" -E env ${_test_environment}
+        "${CMAKE_COMMAND}"
+        "-DWYRM_PROGRAM=$<TARGET_FILE:${target}>"
+        "-DWYRM_SCENE=${scene}"
+        "-DWYRM_OUTPUT_DIR=${CMAKE_CURRENT_BINARY_DIR}/screenshots/${name}"
+        "-DWYRM_EXPECT_VALIDATION=${WYRM_ENABLE_VALIDATION}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/expect_deterministic_png.cmake")
+  endfunction()
+
+  function(wyrm_register_scene name target scene)
+    foreach(driver IN LISTS _drivers)
+      set(_icd "")
+      if(driver STREQUAL "lavapipe")
+        set(_icd "${_lavapipe_icd}")
+      elseif(driver STREQUAL "radeon")
+        set(_icd "${_radeon_icd}")
+      endif()
+      wyrm_add_deterministic_scene_test(scene_${name}_${driver} "${_icd}" ${target} ${scene})
+    endforeach()
+  endfunction()
+
+  if(TARGET wyrm_render3d)
+    add_executable(wyrm_render3d_test tests/render3d/render3d_test.cpp)
+    target_compile_features(wyrm_render3d_test PRIVATE cxx_std_20)
+    target_link_libraries(wyrm_render3d_test PRIVATE wyrm::render3d)
+    wyrm_enable_warnings(wyrm_render3d_test)
+    foreach(driver IN LISTS _drivers)
+      set(_png "${CMAKE_CURRENT_BINARY_DIR}/render3d-${driver}.png")
+      wyrm_add_vulkan_test(render3d ${driver} wyrm_render3d_test "${_png}")
+    endforeach()
+  endif()
+
+  if(TARGET wyrm::graphics)
+    add_executable(wyrm_graphics_test tests/graphics/device_test.cpp)
+    target_link_libraries(wyrm_graphics_test PRIVATE wyrm::graphics)
+    wyrm_add_render_test(wyrm_graphics_test)
+    foreach(driver IN LISTS _drivers)
+      wyrm_add_vulkan_test(graphics ${driver} wyrm_graphics_test)
+    endforeach()
+  endif()
+  if(WYRM_BUILD_2D)
+    wyrm_register_scene(2d wyrm_skyline skyline)
+  endif()
+  if(WYRM_BUILD_3D OR WYRM_BUILD_DESKTOP)
+    wyrm_register_scene(3d wyrm_showcase_3d 3d)
+  endif()
+  if(WYRM_BUILD_MIXED)
+    wyrm_register_scene(mixed wyrm_showcase_mixed mixed)
+  endif()
+
+  if(WYRM_ENABLE_VALIDATION AND _validation_program)
+    set(_validation_negative_environment ${_vulkan_environment})
+    set(_validation_icd "${_lavapipe_icd}")
+    if(NOT _validation_icd)
+      set(_validation_icd "${_radeon_icd}")
+    endif()
+    if(_validation_icd)
+      list(APPEND _validation_negative_environment "VK_DRIVER_FILES=${_validation_icd}")
+    endif()
+    set(_empty_layer_path "${CMAKE_CURRENT_BINARY_DIR}/empty-vulkan-layer-path")
+    file(MAKE_DIRECTORY "${_empty_layer_path}")
+    add_test(NAME validation_layer_required
+      COMMAND "${CMAKE_COMMAND}" -E env
+        ${_validation_negative_environment}
+        "VK_LAYER_PATH=${_empty_layer_path}"
+        "${CMAKE_COMMAND}"
+        "-DWYRM_PROGRAM=$<TARGET_FILE:${_validation_program}>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/expect_validation_missing.cmake")
+    add_test(NAME validation_layer_disabled
+      COMMAND "${CMAKE_COMMAND}" -E env
+        ${_validation_negative_environment}
+        "VK_LOADER_LAYERS_DISABLE=VK_LAYER_KHRONOS_validation"
+        "${CMAKE_COMMAND}"
+        "-DWYRM_PROGRAM=$<TARGET_FILE:${_validation_program}>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/expect_validation_missing.cmake")
+  endif()
+
+  if(WYRM_BUILD_DESKTOP)
+    option(WYRM_DESKTOP_TEST_VALIDATION "Validate the Xvfb presentation test (requires X11-capable VVL)" OFF)
+    set(_desktop_validation OFF)
+    set(_desktop_arguments --self-test --no-validation)
+    if(WYRM_DESKTOP_TEST_VALIDATION)
+      set(_desktop_validation ON)
+      set(_desktop_arguments --self-test --validation)
+    endif()
+    find_program(WYRM_XVFB_RUN_EXECUTABLE NAMES xvfb-run REQUIRED)
+    set(_desktop_test_environment ${_vulkan_environment}
+      --unset=XDG_RUNTIME_DIR --unset=XDG_SESSION_TYPE
+      "WYRM_TEST_GLFW_X11=1")
+    if(_lavapipe_icd AND EXISTS "${_lavapipe_icd}")
+      list(APPEND _desktop_test_environment "VK_DRIVER_FILES=${_lavapipe_icd}")
+    endif()
+    add_test(NAME desktop
+      COMMAND "${CMAKE_COMMAND}" -E env
+        ${_desktop_test_environment}
+        "${WYRM_XVFB_RUN_EXECUTABLE}" -a "${CMAKE_COMMAND}"
+        "-DWYRM_PROGRAM=$<TARGET_FILE:wyrm_desktop>"
+        "-DWYRM_ARGUMENTS=${_desktop_arguments}"
+        "-DWYRM_EXPECT_VALIDATION=${_desktop_validation}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_vulkan_example.cmake")
+    set_tests_properties(desktop PROPERTIES TIMEOUT 60)
   endif()
 endif()

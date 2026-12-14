@@ -1,10 +1,6 @@
 {
   "version": 6,
-  "cmakeMinimumRequired": {
-    "major": 3,
-    "minor": 27,
-    "patch": 0
-  },
+  "cmakeMinimumRequired": { "major": 3, "minor": 27, "patch": 0 },
   "configurePresets": [
     {
       "name": "core",
@@ -15,42 +11,78 @@
         "CMAKE_BUILD_TYPE": "Debug",
         "BUILD_TESTING": "ON",
         "WYRM_BUILD_HEADLESS": "OFF",
+        "WYRM_BUILD_2D": "OFF",
+        "WYRM_BUILD_3D": "OFF",
+        "WYRM_BUILD_MIXED": "OFF",
+        "WYRM_BUILD_DESKTOP": "OFF",
         "WYRM_ENABLE_VALIDATION": "OFF"
       }
     },
     {
       "name": "headless",
+      "inherits": "core",
       "displayName": "Wyrm headless Vulkan",
-      "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/headless",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug",
-        "BUILD_TESTING": "ON",
-        "WYRM_BUILD_HEADLESS": "ON",
-        "WYRM_ENABLE_VALIDATION": "OFF"
-      }
+      "cacheVariables": { "WYRM_BUILD_HEADLESS": "ON" }
     },
     {
       "name": "validation",
+      "inherits": "headless",
       "displayName": "Wyrm headless Vulkan with validation",
-      "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/validation",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug",
-        "BUILD_TESTING": "ON",
-        "WYRM_BUILD_HEADLESS": "ON",
-        "WYRM_ENABLE_VALIDATION": "ON"
-      }
+      "cacheVariables": { "WYRM_ENABLE_VALIDATION": "ON" }
+    },
+    {
+      "name": "first-light",
+      "hidden": true,
+      "inherits": "core",
+      "cacheVariables": { "WYRM_ENABLE_VALIDATION": "ON" }
+    },
+    {
+      "name": "2d",
+      "inherits": "first-light",
+      "displayName": "Wyrm pure 2D night skyline (validation)",
+      "binaryDir": "${sourceDir}/build/2d",
+      "cacheVariables": { "WYRM_BUILD_2D": "ON" }
+    },
+    {
+      "name": "3d",
+      "inherits": "first-light",
+      "displayName": "Wyrm pure 3D Sun Archive (validation)",
+      "binaryDir": "${sourceDir}/build/3d",
+      "cacheVariables": { "WYRM_BUILD_3D": "ON" }
+    },
+    {
+      "name": "mixed",
+      "inherits": "first-light",
+      "displayName": "Wyrm mixed 2D/3D Sun Archive (validation)",
+      "binaryDir": "${sourceDir}/build/mixed",
+      "cacheVariables": { "WYRM_BUILD_MIXED": "ON" }
+    },
+    {
+      "name": "desktop",
+      "inherits": "first-light",
+      "displayName": "Wyrm desktop window (validation)",
+      "binaryDir": "${sourceDir}/build/desktop",
+      "cacheVariables": { "WYRM_BUILD_DESKTOP": "ON" }
     }
   ],
   "buildPresets": [
     { "name": "core", "configurePreset": "core" },
     { "name": "headless", "configurePreset": "headless" },
-    { "name": "validation", "configurePreset": "validation" }
+    { "name": "validation", "configurePreset": "validation" },
+    { "name": "2d", "configurePreset": "2d" },
+    { "name": "3d", "configurePreset": "3d" },
+    { "name": "mixed", "configurePreset": "mixed" },
+    { "name": "desktop", "configurePreset": "desktop" }
   ],
   "testPresets": [
     { "name": "core", "configurePreset": "core", "output": { "outputOnFailure": true } },
     { "name": "headless", "configurePreset": "headless", "output": { "outputOnFailure": true } },
-    { "name": "validation", "configurePreset": "validation", "output": { "outputOnFailure": true } }
+    { "name": "validation", "configurePreset": "validation", "output": { "outputOnFailure": true } },
+    { "name": "2d", "configurePreset": "2d", "output": { "outputOnFailure": true } },
+    { "name": "3d", "configurePreset": "3d", "output": { "outputOnFailure": true } },
+    { "name": "mixed", "configurePreset": "mixed", "output": { "outputOnFailure": true } },
+    { "name": "desktop", "configurePreset": "desktop", "output": { "outputOnFailure": true } }
   ]
 }
