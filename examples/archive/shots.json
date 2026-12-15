@@ -64,7 +64,8 @@
       { "frame": 0, "position": [3, 4.55, 11], "target": [0, 2.64, 0], "up": [0, 1, 0], "fovDeg": 34, "near": 0.1, "far": 100 },
       { "frame": 120, "position": [1.6, 4.25, 6.5], "target": [0, 3.4, 0], "up": [0, 1, 0], "fovDeg": 31, "near": 0.1, "far": 100 },
       { "frame": 240, "position": [0, 4.2, 4.9], "target": [0, 3.4, 0], "up": [0, 1, 0], "fovDeg": 30, "near": 0.1, "far": 100 },
-      { "frame": 360, "position": [-3.8, 4.1, 2.6], "target": [0, 3.3, 0], "up": [0, 1, 0], "fovDeg": 32, "near": 0.1, "far": 100 },
+      { "frame": 360, "position": [-2.65, 4.1, 2.25], "target": [0, 3.3, 0], "up": [0, 1, 0], "fovDeg": 32, "near": 0.1, "far": 100 },
+      { "frame": 410, "position": [-3.1, 4.2, 0.2], "target": [0, 3.2478058762, 0], "up": [0, 1, 0], "fovDeg": 33.4954879256, "near": 0.1, "far": 100 },
       { "frame": 479, "position": [-6.2, 4.5, -1.5], "target": [0, 3.2, 0], "up": [0, 1, 0], "fovDeg": 35, "near": 0.1, "far": 100 }
     ]
   },

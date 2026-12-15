@@ -28,7 +28,8 @@ from typing import Any
 
 from PIL import Image
 
-from capture_support import clean_child_environment
+from capture import scene_inputs, subset_matches, validate_camera_metadata, validate_render_settings
+from capture_support import clean_child_environment, sha256_tree
 from motion_review import FRAME_COUNT, FPS, LANDMARKS, review_sequence, _frame_paths
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -127,76 +128,127 @@ def _pixel_signature(path: Path) -> dict[str, Any]:
                 "rgba_sha256": hashlib.sha256(pixels.tobytes()).hexdigest()}
 
 
-def _validate_native_metadata(path: Path, *, stage: str, shots_sha256: str) -> dict[str, Any]:
+def _validate_native_metadata(path: Path, *, stage: str, shots: dict[str, Any],
+                              program_sha256: str, source_commit: str) -> dict[str, Any]:
     native = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(native, dict):
-        raise ValueError(f"native metadata must be a JSON object: {path}")
+    if not isinstance(native, dict) or native.get("schemaVersion") != 1:
+        raise ValueError(f"native metadata must be schema v1 JSON: {path}")
     expected_stage = "A" if stage == "A" else "current"
-    expected = {
-        "schemaVersion": 1,
-        "stage": expected_stage,
-        "frame": STILL_FRAME,
-        "camera.id": "path",
-        "dimensions": {"width": WIDTH, "height": HEIGHT},
-        "buildIdentity.stage": expected_stage,
-    }
-    mismatches = []
-    for key, value in expected.items():
-        actual: Any = native
-        for part in key.split("."):
-            actual = actual.get(part) if isinstance(actual, dict) else None
-        if actual != value:
-            mismatches.append(f"{key}: expected {value!r}, got {actual!r}")
-    native_shots_hash = native.get("shotsSha256", native.get("camera_manifest_sha256"))
-    if native_shots_hash != shots_sha256:
-        mismatches.append(f"shotsSha256: expected {shots_sha256}, got {native_shots_hash}")
-    if native.get("width") != WIDTH or native.get("height") != HEIGHT:
-        mismatches.append(f"top-level dimensions: expected {WIDTH}x{HEIGHT}, got {native.get('width')}x{native.get('height')}")
-    if mismatches:
-        raise ValueError("native metadata disagrees with capture contract: " + "; ".join(mismatches))
+    dims = native.get("dimensions")
+    if (native.get("stage") != expected_stage or native.get("frame") != STILL_FRAME
+            or native.get("width") != WIDTH or native.get("height") != HEIGHT
+            or dims != {"width": WIDTH, "height": HEIGHT}):
+        raise ValueError("native stage/frame/dimensions differ from the requested motion capture")
+    try:
+        if not subset_matches(native.get("sceneInputs"), scene_inputs(shots)):
+            raise ValueError("native sceneInputs differ from the current shots manifest")
+        frame_spec = next(({key: value for key, value in item.items() if key != "frame"}
+                           for item in shots["path"]["keyframes"] if item.get("frame") == STILL_FRAME), None)
+        validate_camera_metadata(native.get("camera"), "path", STILL_FRAME, frame_spec)
+        validate_render_settings(native.get("renderSettings"), stage=stage, debug="final", disabled=[],
+                                 enabled=[], exposure=None, defaults=None)
+    except RuntimeError as error:
+        raise ValueError(str(error)) from error
+    build = native.get("buildIdentity")
+    if not isinstance(build, dict) or build.get("stage") != expected_stage:
+        raise ValueError("native buildIdentity stage is missing or incorrect")
+    if build.get("sourceCommit") != source_commit:
+        raise ValueError(f"native sourceCommit {build.get('sourceCommit')!r} differs from captured source {source_commit!r}")
+    if build.get("executableSha256") not in (None, program_sha256):
+        raise ValueError("native executable identity differs from the wrapper's executable hash")
+    geometry_sha = build.get("geometrySourceSha256")
+    if not isinstance(geometry_sha, str) or len(geometry_sha) != 64:
+        raise ValueError("native geometry source identity is missing")
+    native_shaders = build.get("shaderHashes")
+    required_shaders = {"shaders/render3d/scene.slang", "shaders/render3d/sky.slang"}
+    if (not isinstance(native_shaders, dict) or set(native_shaders) != required_shaders
+            or any(not isinstance(value, str) or len(value) != 64 for value in native_shaders.values())):
+        raise ValueError("native shader source identity is incomplete")
     return native
 
 
-def _compare_official_stills(preserved: list[Path], official_dir: Path) -> dict[str, Any]:
-    files: dict[str, Path] = {}
+def _compare_official_stills(preserved: list[Path], official_dir: Path, *, stage: str,
+                             shots_sha256: str, program_sha256: str, native: dict[str, Any],
+                             shots: dict[str, Any], require_all: bool = False,
+                             assets_path: Path | None = None) -> dict[str, Any]:
     manifest_path = official_dir / "manifest.json"
-    if manifest_path.is_file():
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if not isinstance(manifest, dict) or not isinstance(manifest.get("captures", []), list):
-            raise ValueError(f"invalid official capture manifest: {manifest_path}")
-        for capture in manifest.get("captures", []):
-            if not isinstance(capture, dict):
-                continue
-            capture_id, file_name = capture.get("id"), capture.get("file")
-            if capture_id in {f"path-{index:03d}" for index in LANDMARKS} and isinstance(file_name, str):
-                official = (official_dir / file_name).resolve()
-                try:
-                    official.relative_to(official_dir.resolve())
-                except ValueError as error:
-                    raise ValueError(f"official manifest path escapes its evidence directory: {file_name}") from error
-                files[capture_id] = official
-    comparisons = []
-    for index, path in zip(LANDMARKS, preserved, strict=True):
+    if not manifest_path.is_file():
+        if require_all:
+            raise FileNotFoundError(f"official capture manifest is required: {manifest_path}")
+        return {"status": "not_present", "official_directory": str(official_dir), "comparisons": []}
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("captures"), list):
+        raise ValueError(f"invalid official capture manifest: {manifest_path}")
+    identity = native.get("buildIdentity", {})
+    if (manifest.get("stage") != stage or manifest.get("status") != "passed"
+            or manifest.get("camera_manifest_sha256") != shots_sha256
+            or manifest.get("executable", {}).get("sha256") != program_sha256
+            or manifest.get("build_source_commit") != identity.get("sourceCommit")
+            or manifest.get("geometry_source_sha256") != identity.get("geometrySourceSha256")
+            or not subset_matches(manifest.get("scene_inputs"), scene_inputs(shots))):
+        raise ValueError(f"official manifest identity/input mismatch: {manifest_path}")
+    shader_sources = manifest.get("shader_hashes", {}).get("source", {})
+    if any(shader_sources.get(name) != digest for name, digest in identity.get("shaderHashes", {}).items()):
+        raise ValueError("official manifest shader sources differ from the native motion build")
+    if stage == "C":
+        if assets_path is None:
+            raise ValueError("C 阶段官方对照必须使用 --assets")
+        asset_hash, _ = sha256_tree(assets_path)
+        asset = manifest.get("asset_version")
+        if (not isinstance(asset, dict) or asset.get("path") != assets_path.relative_to(ROOT).as_posix()
+                or asset.get("sha256") != asset_hash):
+            raise ValueError("C 阶段资产目录与官方 manifest 不一致")
+    entries = {item.get("id"): item for item in manifest["captures"] if isinstance(item, dict)}
+    comparisons, missing = [], []
+    for index, preserved_png in zip(LANDMARKS, preserved, strict=True):
         capture_id = f"path-{index:03d}"
-        official = files.get(capture_id)
-        if official is None or not official.is_file():
-            official = official_dir / f"{capture_id}.png"
-        if not official.is_file():
+        item = entries.get(capture_id)
+        if not isinstance(item, dict) or not isinstance(item.get("file"), str):
+            missing.append(capture_id)
             continue
-        actual_pixels, official_pixels = _pixel_signature(path), _pixel_signature(official)
+        official = (official_dir / item["file"]).resolve()
+        try:
+            official.relative_to(official_dir.resolve())
+        except ValueError as error:
+            raise ValueError(f"official manifest path escapes its evidence directory: {item['file']}") from error
+        if not official.is_file():
+            missing.append(capture_id)
+            continue
+        actual_sha = _sha256_file(official)
+        if actual_sha != item.get("sha256"):
+            raise ValueError(f"official PNG bytes disagree with manifest for {capture_id}")
+        actual_pixels, official_pixels = _pixel_signature(preserved_png), _pixel_signature(official)
         comparisons.append({
+            "id": capture_id,
             "frame": index,
-            "preserved_png": str(path),
+            "preserved_png": str(preserved_png),
             "official_png": str(official),
+            "official_manifest_sha256": item["sha256"],
+            "official_file_sha256": actual_sha,
             "pixel_identical": actual_pixels == official_pixels,
             "preserved_pixels": actual_pixels,
             "official_pixels": official_pixels,
         })
+    if require_all and missing:
+        raise ValueError(f"official manifest lacks required path captures: {', '.join(missing)}")
     return {
         "status": "not_present" if not comparisons else ("match" if all(c["pixel_identical"] for c in comparisons) else "mismatch"),
         "official_directory": str(official_dir),
+        "official_manifest": str(manifest_path),
+        "official_manifest_sha256": _sha256_file(manifest_path),
+        "missing_capture_ids": missing,
         "comparisons": comparisons,
     }
+
+
+def _native_sequence_command(program: Path, sequence_dir: Path, metadata_path: Path,
+                             shots_path: Path, assets_path: Path | None) -> list[str]:
+    command = [str(program), "--headless", "--no-validation", "--scene", "3d", "--shots", str(shots_path),
+               "--camera", "path", "--frame", str(STILL_FRAME), "--width", str(WIDTH), "--height", str(HEIGHT),
+               "--frames", str(FRAME_COUNT), "--sequence-dir", str(sequence_dir), "--metadata", str(metadata_path)]
+    if assets_path is not None:
+        command.extend(["--assets", str(assets_path)])
+    return command
 
 
 def _capture(stage: str, program: Path, sequence_dir: Path, preserve_dir: Path,
@@ -205,8 +257,12 @@ def _capture(stage: str, program: Path, sequence_dir: Path, preserve_dir: Path,
         raise ValueError("C 阶段必须提供 --assets DIR")
     if stage != "C" and assets_path is not None:
         raise ValueError(f"{stage} 阶段不接受 --assets")
-    if assets_path is not None and not assets_path.is_dir():
-        raise FileNotFoundError(f"资产目录不存在：{assets_path}")
+    asset_sha_before = None
+    if assets_path is not None:
+        assets_path = assets_path.resolve()
+        if not assets_path.is_dir() or not assets_path.is_relative_to((ROOT / "build").resolve()):
+            raise ValueError("C 阶段资产必须是 build/ 下的现存目录")
+        asset_sha_before, _ = sha256_tree(assets_path)
     if not program.is_file() or not os.access(program, os.X_OK):
         raise FileNotFoundError(f"可执行程序不存在或不可执行：{program}")
     if sequence_dir.exists() and (not sequence_dir.is_dir() or any(sequence_dir.iterdir())):
@@ -220,6 +276,9 @@ def _capture(stage: str, program: Path, sequence_dir: Path, preserve_dir: Path,
     if not isinstance(path_spec, dict) or path_spec.get("frameCount") != FRAME_COUNT or path_spec.get("fps") != FPS:
         raise ValueError(f"shots 清单路径必须是 {FRAME_COUNT} 帧、{FPS} Hz：{shots_path}")
     sequence_dir.parent.mkdir(parents=True, exist_ok=True)
+    shots_sha_before = _sha256_file(shots_path)
+    source_info = _git_metadata()
+    program_sha_before = _sha256_file(program)
     preserve_dir.mkdir(parents=True, exist_ok=True)
     metadata_path = _metadata_path(sequence_dir)
     native_metadata_path = sequence_dir.parent / "native-sequence.json"
@@ -227,12 +286,7 @@ def _capture(stage: str, program: Path, sequence_dir: Path, preserve_dir: Path,
     preserved = [preserve_dir / f"frame_{index:03d}.png" for index in LANDMARKS]
     _assert_new_outputs([metadata_path, native_metadata_path, log_path, *preserved])
 
-    command = [str(program), "--headless", "--no-validation", "--scene", "3d",
-               "--shots", str(shots_path), "--camera", "path", "--frame", str(STILL_FRAME),
-               "--width", str(WIDTH), "--height", str(HEIGHT), "--frames", str(FRAME_COUNT),
-               "--sequence-dir", str(sequence_dir), "--metadata", str(native_metadata_path)]
-    if assets_path is not None:
-        command.extend(["--assets", str(assets_path)])
+    command = _native_sequence_command(program, sequence_dir, native_metadata_path, shots_path, assets_path)
     env = _clean_headless_env()
     started = datetime.now(timezone.utc).isoformat()
     started_clock = time.monotonic()
@@ -241,11 +295,13 @@ def _capture(stage: str, program: Path, sequence_dir: Path, preserve_dir: Path,
         "status": "running",
         "stage": stage,
         "command": command,
-        "executable": {"path": str(program), "sha256": _sha256_file(program)},
-        "git": _git_metadata(),
-        "shots": {"path": str(shots_path), "sha256": _sha256_file(shots_path),
+        "executable": {"path": str(program), "sha256": program_sha_before},
+        "git": source_info,
+        "shots": {"path": str(shots_path), "sha256": shots_sha_before, "sha256_before": shots_sha_before,
                   "scene": shots.get("scene"), "resolution": shots.get("resolution")},
         "assets_directory": str(assets_path) if assets_path is not None else None,
+        "asset_version": {"path": assets_path.relative_to(ROOT).as_posix(), "sha256_before": asset_sha_before}
+            if assets_path is not None else None,
         "camera": {"id": "path", "path": path_spec, "frames": FRAME_COUNT, "fps": FPS,
                    "duration_seconds": FRAME_COUNT / FPS, "metadata_frame": STILL_FRAME,
                    "designated_frame_indices": list(LANDMARKS),
@@ -272,12 +328,26 @@ def _capture(stage: str, program: Path, sequence_dir: Path, preserve_dir: Path,
     metadata["elapsed_seconds"] = time.monotonic() - started_clock
     metadata["finished_utc"] = datetime.now(timezone.utc).isoformat()
     metadata["return_code"] = result.returncode
+    shots_sha_after = _sha256_file(shots_path)
+    program_sha_after = _sha256_file(program)
+    asset_sha_after = sha256_tree(assets_path)[0] if assets_path is not None else None
+    metadata["shots"]["sha256_after"] = shots_sha_after
+    metadata["executable"]["sha256_after"] = program_sha_after
+    if assets_path is not None:
+        metadata["asset_version"]["sha256_after"] = asset_sha_after
+    if (shots_sha_after != shots_sha_before or program_sha_after != program_sha_before
+            or asset_sha_after != asset_sha_before):
+        metadata["status"] = "input_changed_during_capture"
+        _write_json(metadata_path, metadata)
+        raise RuntimeError("shots、可执行文件或 C 资产在捕获期间发生变化")
     if result.returncode != 0:
         metadata["status"] = "failed"
         _write_json(metadata_path, metadata)
         raise RuntimeError(f"相机路径捕获失败，退出码 {result.returncode}；日志：{log_path}")
     try:
-        native = _validate_native_metadata(native_metadata_path, stage=stage, shots_sha256=metadata["shots"]["sha256"])
+        native = _validate_native_metadata(native_metadata_path, stage=stage, shots=shots,
+                                            program_sha256=program_sha_before,
+                                            source_commit=source_info.get("commit"))
         frames = _frame_paths(sequence_dir)
         dimensions = set()
         for path in frames:
@@ -286,7 +356,7 @@ def _capture(stage: str, program: Path, sequence_dir: Path, preserve_dir: Path,
                 dimensions.add(image.size)
         if dimensions != {(WIDTH, HEIGHT)}:
             raise ValueError(f"序列帧尺寸必须一致且为 {WIDTH}x{HEIGHT}，实际：{sorted(dimensions)}")
-    except (OSError, json.JSONDecodeError, ValueError) as error:
+    except (OSError, json.JSONDecodeError, ValueError, RuntimeError) as error:
         metadata["status"] = "invalid_sequence_or_metadata"
         metadata["validation_error"] = str(error)
         _write_json(metadata_path, metadata)
@@ -294,8 +364,12 @@ def _capture(stage: str, program: Path, sequence_dir: Path, preserve_dir: Path,
     for index, path in zip(LANDMARKS, preserved, strict=True):
         shutil.copy2(frames[index], path)
     try:
-        comparison = _compare_official_stills(preserved, ROOT / "build" / "evidence" / stage)
-    except (OSError, ValueError) as error:
+        comparison = _compare_official_stills(
+            preserved, ROOT / "build" / "evidence" / stage, stage=stage, shots_sha256=shots_sha_before,
+            program_sha256=program_sha_before, native=native, shots=shots,
+            require_all=True, assets_path=assets_path,
+        )
+    except (OSError, ValueError, RuntimeError) as error:
         metadata["status"] = "official_still_compare_failed"
         metadata["validation_error"] = str(error)
         _write_json(metadata_path, metadata)
@@ -312,9 +386,153 @@ def _capture(stage: str, program: Path, sequence_dir: Path, preserve_dir: Path,
         _write_json(metadata_path, metadata)
         mismatched = [str(c["frame"]) for c in comparison["comparisons"] if not c["pixel_identical"]]
         raise RuntimeError("路径序列帧与官方静帧像素不一致，帧：" + ", ".join(mismatched))
+    shots_sha_final = _sha256_file(shots_path)
+    program_sha_final = _sha256_file(program)
+    asset_sha_final = sha256_tree(assets_path)[0] if assets_path is not None else None
+    metadata["shots"]["sha256_after"] = shots_sha_final
+    metadata["executable"]["sha256_after"] = program_sha_final
+    if assets_path is not None:
+        metadata["asset_version"]["sha256_after"] = asset_sha_final
+    if (shots_sha_final != shots_sha_before or program_sha_final != program_sha_before
+            or asset_sha_final != asset_sha_before):
+        metadata["status"] = "input_changed_during_validation"
+        _write_json(metadata_path, metadata)
+        raise RuntimeError("shots、可执行文件或 C 资产在运动校验期间发生变化")
     metadata["status"] = "success"
     _write_json(metadata_path, metadata)
     return metadata_path
+
+
+def _recover_sequence(stage: str, program: Path, sequence_dir: Path, shots_path: Path,
+                      assets_path: Path | None, every: int, roi: tuple[float, float, float, float] | None,
+                      frame_times_path: Path | None, video: str, ffmpeg: str) -> tuple[dict[str, Any], Path]:
+    if stage == "C" and assets_path is None:
+        raise ValueError("C 阶段必须提供 --assets DIR")
+    if stage != "C" and assets_path is not None:
+        raise ValueError(f"{stage} 阶段不接受 --assets")
+    asset_sha_before = None
+    if assets_path is not None:
+        assets_path = assets_path.resolve()
+        if not assets_path.is_dir() or not assets_path.is_relative_to((ROOT / "build").resolve()):
+            raise ValueError("C 阶段资产必须是 build/ 下的现存目录")
+        asset_sha_before, _ = sha256_tree(assets_path)
+    if not program.is_file() or not os.access(program, os.X_OK):
+        raise FileNotFoundError(f"可执行程序不存在或不可执行：{program}")
+    old_path, native_path = _metadata_path(sequence_dir), sequence_dir.parent / "native-sequence.json"
+    if not old_path.is_file() or not native_path.is_file() or not (sequence_dir.parent / "capture.log").is_file():
+        raise FileNotFoundError("恢复需要原始 capture.json、native-sequence.json 和 capture.log；不会重跑/覆盖捕获")
+    old = json.loads(old_path.read_text(encoding="utf-8"))
+    shots = json.loads(shots_path.read_text(encoding="utf-8"))
+    if not isinstance(old, dict) or not isinstance(shots, dict) or old.get("stage") != stage:
+        raise ValueError("原捕获阶段或 shots 清单不匹配")
+    path_spec = shots.get("path", {})
+    if not isinstance(path_spec, dict) or path_spec.get("frameCount") != FRAME_COUNT or path_spec.get("fps") != FPS:
+        raise ValueError(f"shots 清单路径必须是 {FRAME_COUNT} 帧、{FPS} Hz")
+    expected_command = _native_sequence_command(program, sequence_dir, native_path, shots_path, assets_path)
+    if old.get("command") != expected_command:
+        raise ValueError("原捕获命令与当前 stage/shots/assets 参数不一致")
+    old_shots_hash = old.get("shots", {}).get("sha256")
+    shots_sha_before = _sha256_file(shots_path)
+    if not isinstance(old_shots_hash, str) or shots_sha_before != old_shots_hash:
+        raise ValueError("当前 shots 文件字节与原捕获前记录的 SHA 不一致")
+    if assets_path is not None:
+        asset_record = old.get("asset_version")
+        if (not isinstance(asset_record, dict)
+                or asset_record.get("path") != assets_path.relative_to(ROOT).as_posix()
+                or asset_record.get("sha256_before") != asset_sha_before):
+            raise ValueError("当前 C 资产与原捕获记录不一致")
+    program_sha_before = _sha256_file(program)
+    if program_sha_before != old.get("executable", {}).get("sha256"):
+        raise ValueError("当前可执行文件不是原捕获时的同一二进制")
+    source_commit = old.get("git", {}).get("commit")
+    if not isinstance(source_commit, str):
+        raise ValueError("原捕获元数据未记录源提交")
+    native = _validate_native_metadata(native_path, stage=stage, shots=shots,
+                                       program_sha256=program_sha_before, source_commit=source_commit)
+    frames = _frame_paths(sequence_dir)
+    for frame in frames:
+        with Image.open(frame) as image:
+            if image.size != (WIDTH, HEIGHT):
+                raise ValueError(f"恢复序列帧尺寸错误：{frame} is {image.size}")
+
+    evidence_dir = ROOT / "build" / "evidence" / stage / "motion"
+    preserve_dir = evidence_dir / "frames"
+    review_dir = evidence_dir / "review"
+    receipt_path = evidence_dir / "capture.json"
+    output_video = evidence_dir / ("path-lossless.mkv" if video == "lossless" else "path-high-quality.mp4")
+    _assert_new_outputs([receipt_path, *[preserve_dir / f"frame_{n:03d}.png" for n in LANDMARKS],
+                         review_dir / "index.html", review_dir / "motion-review.json", review_dir / "contact-sheet.png",
+                         review_dir / "fine-line-closeups.png", output_video,
+                         output_video.with_suffix(output_video.suffix + ".ffprobe.json"),
+                         output_video.with_suffix(output_video.suffix + ".ffmpeg.log")])
+    preserve_dir.mkdir(parents=True, exist_ok=True)
+    preserved = [preserve_dir / f"frame_{index:03d}.png" for index in LANDMARKS]
+    for index, destination in zip(LANDMARKS, preserved, strict=True):
+        shutil.copy2(frames[index], destination)
+    metadata: dict[str, Any] = {
+        "schema": "wyrm.motion-capture.v1",
+        "status": "recovered",
+        "stage": stage,
+        "recovered_from": str(sequence_dir),
+        "original_wrapper_status": old.get("status"),
+        "command": expected_command,
+        "executable": {"path": str(program), "sha256": program_sha_before},
+        "git": old.get("git"),
+        "shots": {"path": str(shots_path), "sha256": shots_sha_before,
+                  "sha256_before": shots_sha_before, "sha256_after": None,
+                  "scene": shots.get("scene"), "resolution": shots.get("resolution")},
+        "assets_directory": str(assets_path) if assets_path is not None else None,
+        "asset_version": {"path": assets_path.relative_to(ROOT).as_posix(),
+                          "sha256_before": asset_sha_before, "sha256_after": None}
+            if assets_path is not None else None,
+        "camera": old.get("camera"),
+        "device": old.get("device"),
+        "native_metadata_file": str(native_path),
+        "native_metadata_sha256": _sha256_file(native_path),
+        "native_source_commit": source_commit,
+        "native_scene_inputs_verified": True,
+        "native_metadata": native,
+        "frame_count": FRAME_COUNT,
+        "frame_size": {"width": WIDTH, "height": HEIGHT},
+        "preserved_landmark_pngs": [str(path) for path in preserved],
+        "capture_log": str(sequence_dir.parent / "capture.log"),
+        "started_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    _write_json(receipt_path, metadata)
+    try:
+        comparison = _compare_official_stills(
+            preserved, ROOT / "build" / "evidence" / stage, stage=stage, shots_sha256=shots_sha_before,
+            program_sha256=program_sha_before, native=native, shots=shots,
+            require_all=True, assets_path=assets_path,
+        )
+        metadata["official_still_comparison"] = comparison
+        if comparison["status"] != "match" or len(comparison["comparisons"]) != len(LANDMARKS):
+            raise ValueError("恢复序列与官方路径静帧不匹配")
+        report = review_sequence(sequence_dir, review_dir, stage=stage, every=every,
+                                 frame_times_path=frame_times_path, capture_metadata_path=receipt_path, roi=roi)
+        video_path = _encode(sequence_dir, output_video, video, ffmpeg)
+        shots_sha_after = _sha256_file(shots_path)
+        program_sha_after = _sha256_file(program)
+        asset_sha_after = sha256_tree(assets_path)[0] if assets_path is not None else None
+        metadata["shots"]["sha256_after"] = shots_sha_after
+        metadata["executable"]["sha256_after"] = program_sha_after
+        if assets_path is not None:
+            metadata["asset_version"]["sha256_after"] = asset_sha_after
+        if (shots_sha_after != shots_sha_before or program_sha_after != program_sha_before
+                or asset_sha_after != asset_sha_before):
+            raise RuntimeError("shots、可执行文件或 C 资产在恢复复核期间发生变化")
+        metadata["status"] = "success"
+        metadata["artifacts"] = {"contact_sheet": str(review_dir / "contact-sheet.png"),
+                                 "fine_line_closeups": str(review_dir / "fine-line-closeups.png"),
+                                 "review": str(review_dir / "index.html"), "video": str(video_path)}
+        _write_json(receipt_path, metadata)
+        return report, video_path
+    except Exception as error:
+        metadata["status"] = "failed"
+        metadata["validation_error"] = str(error)
+        metadata["shots"]["sha256_after"] = _sha256_file(shots_path)
+        _write_json(receipt_path, metadata)
+        raise
 
 
 def _parse_roi(value: str | None) -> tuple[float, float, float, float] | None:
@@ -389,13 +607,14 @@ def _default_program(stage: str) -> Path:
     return ROOT / "build" / build_dir / "wyrm_showcase_3d"
 
 
-def _capture_args(parser: argparse.ArgumentParser) -> None:
+def _capture_args(parser: argparse.ArgumentParser, *, include_preserve: bool = True) -> None:
     parser.add_argument("--stage", required=True, choices=("A", "B", "C"), help="对照阶段")
     parser.add_argument("--program", help="可选覆盖默认的 A/B/C 可执行文件")
     parser.add_argument("--assets", help="C 阶段必需；A/B 阶段禁止")
     parser.add_argument("--shots", default=DEFAULT_SHOTS, help="相机清单；默认 examples/archive/shots.json")
     parser.add_argument("--sequence-dir", help="临时 PNG 序列目录；默认 build/motion/<stage>/sequence")
-    parser.add_argument("--preserve-dir", help="五张指定帧的长期副本目录，默认 build/evidence/<stage>/motion/frames")
+    if include_preserve:
+        parser.add_argument("--preserve-dir", help="五张指定帧的长期副本目录，默认 build/evidence/<stage>/motion/frames")
 
 
 
@@ -413,6 +632,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     capture = sub.add_parser("capture", help="只捕获完整序列并复制指定帧")
     _capture_args(capture)
+
+    recover = sub.add_parser("recover", help="复用现有的完整序列，不重跑/覆盖捕获")
+    _capture_args(recover, include_preserve=False)
+    recover.add_argument("--frame-times", help="可选 JSON：480 个实测帧耗时（毫秒）")
+    recover.add_argument("--every", type=int, default=30)
+    recover.add_argument("--roi", type=_parse_roi, help="固定近景 ROI，归一化 x,y,w,h")
+    recover.add_argument("--video", choices=("lossless", "high-quality"), default="lossless")
+    recover.add_argument("--ffmpeg", default="ffmpeg")
 
     review = sub.add_parser("review", help="为现有帧序列生成差异分析、联系表和近景")
     review.add_argument("--stage", required=True, choices=("A", "B", "C"))
@@ -441,11 +668,23 @@ def _capture_parameters(args: argparse.Namespace) -> tuple[Path, Path, Path | No
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.action == "capture":
+
         sequence_dir = _repo_path(args.sequence_dir) if args.sequence_dir else ROOT / "build" / "motion" / args.stage / "sequence"
         preserve_dir = _repo_path(args.preserve_dir) if args.preserve_dir else ROOT / "build" / "evidence" / args.stage / "motion" / "frames"
         program, shots_path, assets_path = _capture_parameters(args)
         metadata = _capture(args.stage, program, sequence_dir, preserve_dir, shots_path, assets_path)
         print(f"已捕获 {FRAME_COUNT} 帧；元数据：{metadata}")
+        return 0
+    if args.action == "recover":
+        if args.every < 1:
+            raise ValueError("--every 必须至少为 1")
+        sequence_dir = _repo_path(args.sequence_dir) if args.sequence_dir else ROOT / "build" / "motion" / args.stage / "sequence"
+        program, shots_path, assets_path = _capture_parameters(args)
+        report, video_path = _recover_sequence(
+            args.stage, program, sequence_dir, shots_path, assets_path, args.every, args.roi,
+            _repo_path(args.frame_times) if args.frame_times else None, args.video, args.ffmpeg,
+        )
+        print(f"已复用并验证原序列；候选帧：{report['inspection_candidates']['frames']}；视频：{video_path}")
         return 0
     if args.action == "review":
         sequence_dir, output_dir = _repo_path(args.sequence_dir), _repo_path(args.output_dir)
