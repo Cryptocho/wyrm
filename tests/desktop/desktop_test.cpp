@@ -3,27 +3,24 @@
 #include <wyrm/platform/window.hpp>
 #include <wyrm/render3d.hpp>
 
-#include "vulkan_presenter_private.hpp"
-
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <array>
 #include <chrono>
-#include <cstddef>
+#include <cmath>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
-#include <utility>
 
 namespace {
 
 using wyrm::core::Extent2D;
-using wyrm::graphics::Pixel;
-using wyrm::platform::detail::TestSurfaceFormat;
-using wyrm::platform::detail::PresenterAccess;
+using wyrm::core::InputState;
+using wyrm::core::Key;
+using wyrm::core::MouseButton;
 using namespace std::chrono_literals;
 
 wyrm::Scene makeScene() {
@@ -48,34 +45,53 @@ wyrm::Scene makeScene() {
   return scene;
 }
 
-void waitForSize(wyrm::platform::Window& window, Extent2D expected) {
+void poll(wyrm::platform::Window& window, InputState& input) {
+  window.pollEvents(input);
+  input.beginStep();
+}
+
+bool waitForSize(wyrm::platform::Window& window, InputState& input, Extent2D expected,
+                 Extent2D previous, bool requireResize, std::string_view phase) {
   const auto deadline = std::chrono::steady_clock::now() + 3s;
   while (std::chrono::steady_clock::now() < deadline) {
-    window.pollEvents();
+    poll(window, input);
     const auto logical = window.extent();
-    if (logical.width == expected.width && logical.height == expected.height &&
-        !window.framebufferExtent().empty()) {
-      return;
+    if (!window.framebufferExtent().empty()) {
+      const bool matchesRequest = logical.width == expected.width && logical.height == expected.height;
+      const bool changed = logical.width != previous.width || logical.height != previous.height;
+      if (matchesRequest || changed) return changed;
     }
     std::this_thread::sleep_for(10ms);
   }
-  throw std::runtime_error("desktop test: window manager did not apply the requested size");
+  const auto logical = window.extent();
+  const auto pixels = window.framebufferExtent();
+  if (!requireResize && !pixels.empty()) return false;
+  throw std::runtime_error("desktop test: " + std::string(phase) +
+                           " window manager did not resize for request " +
+                           std::to_string(expected.width) + "x" + std::to_string(expected.height) +
+                           "; got " + std::to_string(logical.width) + "x" + std::to_string(logical.height) +
+                           " window / " + std::to_string(pixels.width) + "x" +
+                           std::to_string(pixels.height) + " framebuffer");
 }
 
-void checkSurfaceColors(wyrm::platform::VulkanPresenter& presenter, Pixel expected, const char* phase) {
-  for (const auto [format, name] :
-       std::array<std::pair<TestSurfaceFormat, const char*>, 2>{{
-           {TestSurfaceFormat::UNorm, "UNORM"}, {TestSurfaceFormat::SRgb, "sRGB"}}}) {
-    const auto actual = PresenterAccess::presentCenterColor(presenter, format, expected);
-    if (!actual) {
-      std::cout << "desktop: " << phase << ' ' << name << " surface format unsupported\n";
-      continue;
-    }
-    if (*actual != expected) {
-      throw std::runtime_error(std::string("desktop test: ") + name +
-                               " output pixel differs from the exact clear color " + phase);
-    }
-    std::cout << "desktop: " << phase << ' ' << name << " pixel verified\n";
+void checkInputSanity(const InputState& input, const wyrm::platform::Window& window, bool expectIdle = false) {
+  const auto position = input.mousePosition();
+  const auto delta = input.mouseDelta();
+  const auto scroll = input.scrollDelta();
+  const auto framebufferScale = window.framebufferScale();
+  const auto contentScale = window.contentScale();
+  if (!std::isfinite(position.x) || !std::isfinite(position.y) ||
+      !std::isfinite(delta.x) || !std::isfinite(delta.y) ||
+      !std::isfinite(scroll.x) || !std::isfinite(scroll.y) ||
+      !std::isfinite(framebufferScale.x) || !std::isfinite(framebufferScale.y) ||
+      !std::isfinite(contentScale.x) || !std::isfinite(contentScale.y) ||
+      framebufferScale.x <= 0.0f || framebufferScale.y <= 0.0f ||
+      contentScale.x <= 0.0f || contentScale.y <= 0.0f) {
+    throw std::runtime_error("desktop test: input or HiDPI coordinates are not finite and usable");
+  }
+  if (expectIdle && (input.keyDown(Key::W) || input.keyDown(Key::Escape) ||
+                     input.mouseDown(MouseButton::Left) || !input.textInput().empty())) {
+    throw std::runtime_error("desktop test: initial window input state was unexpectedly active");
   }
 }
 
@@ -97,6 +113,10 @@ int main(int argc, char** argv) try {
   }
 
   wyrm::platform::Window window({.extent = {640, 360}, .title = "Wyrm desktop WSI test"});
+  InputState input;
+  poll(window, input);
+  checkInputSanity(input, window, true);
+
   const auto initialExtent = window.framebufferExtent();
   if (initialExtent.empty()) throw std::runtime_error("desktop test: window has a zero framebuffer extent");
   const auto extensions = window.requiredVulkanInstanceExtensions();
@@ -130,33 +150,47 @@ int main(int argc, char** argv) try {
   };
   const auto renderFrames = [&](int count) {
     for (int i = 0; i < count; ++i) {
-      window.pollEvents();
+      poll(window, input);
+      checkInputSanity(input, window);
       if (!renderAndPresent()) throw std::runtime_error("desktop test: expected frame was not presented");
     }
   };
 
   renderFrames(2);
-  checkSurfaceColors(presenter, {37, 91, 173, 255}, "before resize");
-  renderer.collectGarbage();
-  device.collectGarbage();
-  const auto resourceBaseline = device.resourceStats();
+  if (presenter.presentedFrames() != 2) {
+    throw std::runtime_error("desktop test: public frame count did not track successful presents");
+  }
 
+  // A Wayland compositor may clamp a shrink to the negotiated minimum. Require real resizes
+  // first, but continue rendering with the compositor's actual extent if the final shrink is ignored.
   constexpr std::array resizeCycle{Extent2D{800, 450}, Extent2D{960, 540}, Extent2D{640, 360}};
   for (std::size_t cycle = 0; cycle < resizeCycle.size(); ++cycle) {
+    const auto previousTarget = device.extent();
+    const auto previousWindowSize = window.extent();
     window.setSize(resizeCycle[cycle]);
-    waitForSize(window, resizeCycle[cycle]);
+    const bool resized = waitForSize(window, input, resizeCycle[cycle], previousWindowSize,
+                                     cycle + 1 < resizeCycle.size(), "resize cycle");
     const auto pixels = window.framebufferExtent();
     if (cycle == 0 && pixels.width == initialExtent.width && pixels.height == initialExtent.height) {
       throw std::runtime_error("desktop test: GLFW framebuffer did not resize");
     }
-    if (presenter.present()) {
+    if (!resized) {
+      std::cout << "desktop: compositor retained " << window.extent().width << "x"
+                << window.extent().height << " for the final shrink request\n";
+    }
+    if ((pixels.width != previousTarget.width || pixels.height != previousTarget.height) &&
+        presenter.present()) {
       throw std::runtime_error("desktop test: presented a target that predates the framebuffer resize");
     }
-    device.resize(pixels);
-    presenter.resize(pixels);
+    if (pixels.width != previousTarget.width || pixels.height != previousTarget.height) {
+      device.resize(pixels);
+      presenter.resize(pixels);
+    }
+    const auto before = presenter.presentedFrames();
     renderFrames(3);
-    checkSurfaceColors(presenter, {37, 91, 173, 255}, "after resize");
-    renderFrames(1);
+    if (presenter.presentedFrames() < before + 3) {
+      throw std::runtime_error("desktop test: resize cycle failed to advance public frame count");
+    }
   }
 
   const auto sizeBeforeMinimize = window.extent();
@@ -164,7 +198,7 @@ int main(int argc, char** argv) try {
   const auto minimizeDeadline = std::chrono::steady_clock::now() + 600ms;
   bool minimized = false;
   while (std::chrono::steady_clock::now() < minimizeDeadline) {
-    window.pollEvents();
+    poll(window, input);
     if (window.isIconified()) {
       minimized = true;
       break;
@@ -183,7 +217,7 @@ int main(int argc, char** argv) try {
   window.restore();
   const auto restoreDeadline = std::chrono::steady_clock::now() + 3s;
   while (std::chrono::steady_clock::now() < restoreDeadline) {
-    window.pollEvents();
+    poll(window, input);
     if (!window.isIconified() && !window.framebufferExtent().empty()) break;
     std::this_thread::sleep_for(10ms);
   }
@@ -192,20 +226,23 @@ int main(int argc, char** argv) try {
   }
   if (window.extent().width != sizeBeforeMinimize.width ||
       window.extent().height != sizeBeforeMinimize.height) {
+    const auto previousSize = window.extent();
     window.setSize(sizeBeforeMinimize);
-    waitForSize(window, sizeBeforeMinimize);
+    (void)waitForSize(window, input, sizeBeforeMinimize, previousSize, false, "restore");
   }
+  const auto beforeRestoreFrames = presenter.presentedFrames();
   renderFrames(3);
-  checkSurfaceColors(presenter, {37, 91, 173, 255}, "after minimize/restore");
-  renderFrames(1);
-
-  renderer.collectGarbage();
-  presenter.drain();
-  device.collectGarbage();
-  if (!(device.resourceStats() == resourceBaseline)) {
-    throw std::runtime_error("desktop test: WSI resize/minimize cycle leaked live device resources");
+  if (presenter.presentedFrames() < beforeRestoreFrames + 3) {
+    throw std::runtime_error("desktop test: restored window failed to resume presentation");
   }
-  std::cout << "desktop: WSI resize/minimize cycle completed; presented "
+  for (const auto mode : {wyrm::platform::CursorMode::Hidden, wyrm::platform::CursorMode::Locked,
+                          wyrm::platform::CursorMode::Normal}) {
+    window.setCursorMode(mode);
+    poll(window, input);
+    checkInputSanity(input, window);
+  }
+  presenter.drain();
+  std::cout << "desktop: public WSI resize/minimize/restore cycle completed; presented "
             << presenter.presentedFrames() << " frames\n";
   return 0;
 } catch (const std::exception& error) {

@@ -19,18 +19,20 @@
 #include <thread>
 
 namespace {
-using wyrm::platform::Key;
+using wyrm::core::InputState;
+using wyrm::core::Key;
 
-void navigate(const wyrm::platform::Window& window, wyrm::render3d::Camera& camera, float seconds) {
+void navigate(const InputState& input, wyrm::render3d::Camera& camera, float seconds) {
   const auto axis = [&](Key positive, Key negative) {
-    return float(window.keyDown(positive)) - float(window.keyDown(negative));
+    return float(input.keyDown(positive)) - float(input.keyDown(negative));
   };
   const glm::vec3 look = camera.target - camera.position;
   const auto forward = glm::normalize(look);
   const auto right = glm::normalize(glm::cross(forward, camera.up));
   const auto velocity = axis(Key::W, Key::S) * forward + axis(Key::D, Key::A) * right +
                         axis(Key::E, Key::Q) * camera.up;
-  const auto delta = velocity * seconds * (window.keyDown(Key::Shift) ? 8.f : 3.f);
+  const auto fast = input.keyDown(Key::LeftShift) || input.keyDown(Key::RightShift);
+  const auto delta = velocity * seconds * (fast ? 8.f : 3.f);
   camera.position += delta;
   camera.target += delta;
   const float yaw = axis(Key::Right, Key::Left), pitch = axis(Key::Up, Key::Down);
@@ -104,23 +106,25 @@ int main(int argc, char** argv) try {
   std::uint32_t pathFrame = 0;
   std::uint32_t presentedFrames = 0;
   const bool frameLimited = options.framesSpecified || options.playPath;
+  InputState input;
   while (!window.shouldClose() &&
          (!frameLimited || presentedFrames < options.frames) &&
          (!options.playPath || pathFrame < wyrm::examples::kCameraPathFrameCount)) {
-    window.pollEvents();
+    window.pollEvents(input);
+    input.beginStep();
 #ifdef WYRM_WITH_ASSETS
-    const bool reloadKeyIsDown = window.keyDown(Key::R);
+    const bool reloadKeyIsDown = input.keyDown(Key::R);
     const bool reloadRisingEdge = reloadKeyIsDown && !reloadKeyWasDown;
     reloadKeyWasDown = reloadKeyIsDown;
     if (reloadRisingEdge && setup.assets)
       wyrm::examples::reloadDesktopComponentsAndReport(setup, renderer, options.reloads);
 #endif
-    if (window.keyDown(Key::Escape)) break;
+    if (input.keyDown(Key::Escape)) break;
     if (options.playPath) {
       wyrm::examples::applyCamera(scene, wyrm::examples::cameraAt("path", pathFrame++));
     } else {
       const auto now = std::chrono::steady_clock::now();
-      navigate(window, scene.camera, std::min(0.1f, std::chrono::duration<float>(now - last).count()));
+      navigate(input, scene.camera, std::min(0.1f, std::chrono::duration<float>(now - last).count()));
       last = now;
     }
     if (draw()) ++presentedFrames;

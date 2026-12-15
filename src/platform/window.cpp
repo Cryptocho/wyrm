@@ -4,16 +4,22 @@
 #include <GLFW/glfw3.h>
 
 #include <cstdio>
+#include <cstdint>
+#include <exception>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace wyrm::platform {
 namespace {
 
 std::mutex glfwMutex;
 std::size_t liveWindows = 0;
+thread_local core::InputState* activeInput = nullptr;
+thread_local std::exception_ptr* activeCallbackError = nullptr;
 
 void glfwErrorCallback(int code, const char* description) {
   std::fprintf(stderr, "GLFW error %d: %s\n", code, description ? description : "unknown error");
@@ -37,23 +43,94 @@ void releaseGlfw() noexcept {
   }
 }
 
-int glfwKey(Key key) noexcept {
-  switch (key) {
-    case Key::W: return GLFW_KEY_W;
-    case Key::A: return GLFW_KEY_A;
-    case Key::S: return GLFW_KEY_S;
-    case Key::D: return GLFW_KEY_D;
-    case Key::Q: return GLFW_KEY_Q;
-    case Key::E: return GLFW_KEY_E;
-    case Key::Escape: return GLFW_KEY_ESCAPE;
-    case Key::Left: return GLFW_KEY_LEFT;
-    case Key::Right: return GLFW_KEY_RIGHT;
-    case Key::Up: return GLFW_KEY_UP;
-    case Key::Down: return GLFW_KEY_DOWN;
-    case Key::Shift: return GLFW_KEY_LEFT_SHIFT;
-    case Key::R: return GLFW_KEY_R;
+glm::vec2 windowFramebufferScale(GLFWwindow* window) noexcept {
+  int windowWidth = 0;
+  int windowHeight = 0;
+  int framebufferWidth = 0;
+  int framebufferHeight = 0;
+  glfwGetWindowSize(window, &windowWidth, &windowHeight);
+  glfwGetFramebufferSize(window, &framebufferWidth, &framebufferHeight);
+  if (windowWidth <= 0 || windowHeight <= 0 || framebufferWidth <= 0 || framebufferHeight <= 0) {
+    return {1.0f, 1.0f};
   }
-  return GLFW_KEY_UNKNOWN;
+  return {static_cast<float>(framebufferWidth) / static_cast<float>(windowWidth),
+          static_cast<float>(framebufferHeight) / static_cast<float>(windowHeight)};
+}
+
+std::optional<core::Key> coreKey(int key) noexcept {
+  if (key >= GLFW_KEY_A && key <= GLFW_KEY_Z) {
+    return static_cast<core::Key>(static_cast<std::uint16_t>(core::Key::A) + key - GLFW_KEY_A);
+  }
+  if (key >= GLFW_KEY_0 && key <= GLFW_KEY_9) {
+    return static_cast<core::Key>(static_cast<std::uint16_t>(core::Key::Num0) + key - GLFW_KEY_0);
+  }
+  if (key >= GLFW_KEY_F1 && key <= GLFW_KEY_F12) {
+    return static_cast<core::Key>(static_cast<std::uint16_t>(core::Key::F1) + key - GLFW_KEY_F1);
+  }
+  if (key >= GLFW_KEY_KP_0 && key <= GLFW_KEY_KP_9) {
+    return static_cast<core::Key>(static_cast<std::uint16_t>(core::Key::Keypad0) + key - GLFW_KEY_KP_0);
+  }
+  switch (key) {
+    case GLFW_KEY_SPACE: return core::Key::Space;
+    case GLFW_KEY_ENTER: return core::Key::Enter;
+    case GLFW_KEY_ESCAPE: return core::Key::Escape;
+    case GLFW_KEY_TAB: return core::Key::Tab;
+    case GLFW_KEY_BACKSPACE: return core::Key::Backspace;
+    case GLFW_KEY_DELETE: return core::Key::Delete;
+    case GLFW_KEY_INSERT: return core::Key::Insert;
+    case GLFW_KEY_HOME: return core::Key::Home;
+    case GLFW_KEY_END: return core::Key::End;
+    case GLFW_KEY_PAGE_UP: return core::Key::PageUp;
+    case GLFW_KEY_PAGE_DOWN: return core::Key::PageDown;
+    case GLFW_KEY_LEFT: return core::Key::Left;
+    case GLFW_KEY_RIGHT: return core::Key::Right;
+    case GLFW_KEY_UP: return core::Key::Up;
+    case GLFW_KEY_DOWN: return core::Key::Down;
+    case GLFW_KEY_LEFT_SHIFT: return core::Key::LeftShift;
+    case GLFW_KEY_RIGHT_SHIFT: return core::Key::RightShift;
+    case GLFW_KEY_LEFT_CONTROL: return core::Key::LeftControl;
+    case GLFW_KEY_RIGHT_CONTROL: return core::Key::RightControl;
+    case GLFW_KEY_LEFT_ALT: return core::Key::LeftAlt;
+    case GLFW_KEY_RIGHT_ALT: return core::Key::RightAlt;
+    case GLFW_KEY_LEFT_SUPER: return core::Key::LeftSuper;
+    case GLFW_KEY_RIGHT_SUPER: return core::Key::RightSuper;
+    case GLFW_KEY_MENU: return core::Key::Menu;
+    case GLFW_KEY_CAPS_LOCK: return core::Key::CapsLock;
+    case GLFW_KEY_SCROLL_LOCK: return core::Key::ScrollLock;
+    case GLFW_KEY_NUM_LOCK: return core::Key::NumLock;
+    case GLFW_KEY_PRINT_SCREEN: return core::Key::PrintScreen;
+    case GLFW_KEY_PAUSE: return core::Key::Pause;
+    case GLFW_KEY_APOSTROPHE: return core::Key::Apostrophe;
+    case GLFW_KEY_COMMA: return core::Key::Comma;
+    case GLFW_KEY_MINUS: return core::Key::Minus;
+    case GLFW_KEY_PERIOD: return core::Key::Period;
+    case GLFW_KEY_SLASH: return core::Key::Slash;
+    case GLFW_KEY_SEMICOLON: return core::Key::Semicolon;
+    case GLFW_KEY_EQUAL: return core::Key::Equal;
+    case GLFW_KEY_LEFT_BRACKET: return core::Key::LeftBracket;
+    case GLFW_KEY_BACKSLASH: return core::Key::Backslash;
+    case GLFW_KEY_RIGHT_BRACKET: return core::Key::RightBracket;
+    case GLFW_KEY_GRAVE_ACCENT: return core::Key::GraveAccent;
+    case GLFW_KEY_KP_DECIMAL: return core::Key::KeypadDecimal;
+    case GLFW_KEY_KP_DIVIDE: return core::Key::KeypadDivide;
+    case GLFW_KEY_KP_MULTIPLY: return core::Key::KeypadMultiply;
+    case GLFW_KEY_KP_SUBTRACT: return core::Key::KeypadSubtract;
+    case GLFW_KEY_KP_ADD: return core::Key::KeypadAdd;
+    case GLFW_KEY_KP_ENTER: return core::Key::KeypadEnter;
+    case GLFW_KEY_KP_EQUAL: return core::Key::KeypadEqual;
+  }
+  return std::nullopt;
+}
+
+std::optional<core::MouseButton> coreMouseButton(int button) noexcept {
+  switch (button) {
+    case GLFW_MOUSE_BUTTON_LEFT: return core::MouseButton::Left;
+    case GLFW_MOUSE_BUTTON_RIGHT: return core::MouseButton::Right;
+    case GLFW_MOUSE_BUTTON_MIDDLE: return core::MouseButton::Middle;
+    case GLFW_MOUSE_BUTTON_4: return core::MouseButton::Button4;
+    case GLFW_MOUSE_BUTTON_5: return core::MouseButton::Button5;
+  }
+  return std::nullopt;
 }
 
 void requireExtent(core::Extent2D extent) {
@@ -67,7 +144,95 @@ void requireExtent(core::Extent2D extent) {
 struct Window::Impl final {
   GLFWwindow* window = nullptr;
   bool ownsGlfwLease = false;
+  glm::vec2 lastCursorPosition{0.0f};
+  glm::vec2 lastCursorScale{1.0f};
+  bool hasCursorPosition = false;
+
+  static void keyCallback(GLFWwindow* window, int key, int scancode, int action, int mods);
+  static void mouseButtonCallback(GLFWwindow* window, int button, int action, int mods);
+  static void cursorPositionCallback(GLFWwindow* window, double x, double y);
+  static void scrollCallback(GLFWwindow* window, double x, double y);
+  static void characterCallback(GLFWwindow* window, unsigned int codepoint);
+  static void focusCallback(GLFWwindow* window, int focused);
 };
+
+namespace {
+
+template <typename Callback>
+void captureCallbackError(Callback&& callback) noexcept {
+  try {
+    std::forward<Callback>(callback)();
+  } catch (...) {
+    if (activeCallbackError && !*activeCallbackError) {
+      *activeCallbackError = std::current_exception();
+    }
+  }
+}
+
+}  // namespace
+
+void Window::Impl::keyCallback(GLFWwindow* window, int key, int, int action, int) {
+  auto* impl = static_cast<Impl*>(glfwGetWindowUserPointer(window));
+  if (!impl || !activeInput || (action != GLFW_PRESS && action != GLFW_RELEASE)) return;
+  const auto mapped = coreKey(key);
+  if (!mapped) return;
+  captureCallbackError([&] {
+    activeInput->setKey(*mapped, action == GLFW_PRESS);
+  });
+}
+
+void Window::Impl::mouseButtonCallback(GLFWwindow* window, int button, int action, int) {
+  auto* impl = static_cast<Impl*>(glfwGetWindowUserPointer(window));
+  if (!impl || !activeInput || (action != GLFW_PRESS && action != GLFW_RELEASE)) return;
+  const auto mapped = coreMouseButton(button);
+  if (!mapped) return;
+  captureCallbackError([&] {
+    activeInput->setMouseButton(*mapped, action == GLFW_PRESS);
+  });
+}
+
+void Window::Impl::cursorPositionCallback(GLFWwindow* window, double x, double y) {
+  auto* impl = static_cast<Impl*>(glfwGetWindowUserPointer(window));
+  if (!impl || !activeInput) return;
+  const auto scale = windowFramebufferScale(window);
+  const glm::vec2 position{static_cast<float>(x) * scale.x, static_cast<float>(y) * scale.y};
+  captureCallbackError([&] {
+    activeInput->setMousePosition(position);
+    if (impl->hasCursorPosition && impl->lastCursorScale.x == scale.x &&
+        impl->lastCursorScale.y == scale.y) {
+      activeInput->addMouseDelta(position - impl->lastCursorPosition);
+    }
+    impl->lastCursorPosition = position;
+    impl->lastCursorScale = scale;
+    impl->hasCursorPosition = true;
+  });
+}
+
+void Window::Impl::scrollCallback(GLFWwindow* window, double x, double y) {
+  auto* impl = static_cast<Impl*>(glfwGetWindowUserPointer(window));
+  if (!impl || !activeInput) return;
+  captureCallbackError([&] {
+    activeInput->addScroll({static_cast<float>(x), static_cast<float>(y)});
+  });
+}
+
+void Window::Impl::characterCallback(GLFWwindow* window, unsigned int codepoint) {
+  auto* impl = static_cast<Impl*>(glfwGetWindowUserPointer(window));
+  if (!impl || !activeInput) return;
+  captureCallbackError([&] {
+    activeInput->pushText(static_cast<char32_t>(codepoint));
+  });
+}
+
+void Window::Impl::focusCallback(GLFWwindow* window, int focused) {
+  auto* impl = static_cast<Impl*>(glfwGetWindowUserPointer(window));
+  if (!impl) return;
+  impl->hasCursorPosition = false;
+  if (focused == GLFW_TRUE) {
+    return;
+  }
+  if (activeInput) activeInput->reset();
+}
 
 Window::Window(WindowConfig config) : impl_(std::make_unique<Impl>()) {
   requireExtent(config.extent);
@@ -92,6 +257,13 @@ Window::Window(WindowConfig config) : impl_(std::make_unique<Impl>()) {
     impl_->ownsGlfwLease = false;
     throw std::runtime_error("GLFW failed to create a Vulkan-compatible window");
   }
+  glfwSetWindowUserPointer(impl_->window, impl_.get());
+  glfwSetKeyCallback(impl_->window, Impl::keyCallback);
+  glfwSetMouseButtonCallback(impl_->window, Impl::mouseButtonCallback);
+  glfwSetCursorPosCallback(impl_->window, Impl::cursorPositionCallback);
+  glfwSetScrollCallback(impl_->window, Impl::scrollCallback);
+  glfwSetCharCallback(impl_->window, Impl::characterCallback);
+  glfwSetWindowFocusCallback(impl_->window, Impl::focusCallback);
 }
 
 Window::~Window() {
@@ -99,6 +271,7 @@ Window::~Window() {
     return;
   }
   if (impl_->window) {
+    glfwSetWindowUserPointer(impl_->window, nullptr);
     glfwDestroyWindow(impl_->window);
   }
   if (impl_->ownsGlfwLease) {
@@ -106,8 +279,27 @@ Window::~Window() {
   }
 }
 
-void Window::pollEvents() const {
-  glfwPollEvents();
+void Window::pollEvents(core::InputState& input) const {
+  std::exception_ptr callbackError;
+  auto* const previousInput = activeInput;
+  auto* const previousError = activeCallbackError;
+  // GLFW dispatches synchronously; never keep a caller-owned InputState beyond this poll.
+  activeInput = &input;
+  activeCallbackError = &callbackError;
+  try {
+    glfwPollEvents();
+    double cursorX = 0.0;
+    double cursorY = 0.0;
+    glfwGetCursorPos(impl_->window, &cursorX, &cursorY);
+    Impl::cursorPositionCallback(impl_->window, cursorX, cursorY);
+  } catch (...) {
+    activeInput = previousInput;
+    activeCallbackError = previousError;
+    throw;
+  }
+  activeInput = previousInput;
+  activeCallbackError = previousError;
+  if (callbackError) std::rethrow_exception(callbackError);
 }
 
 bool Window::shouldClose() const noexcept {
@@ -132,6 +324,21 @@ core::Extent2D Window::framebufferExtent() const noexcept {
   return {static_cast<std::uint32_t>(width > 0 ? width : 0), static_cast<std::uint32_t>(height > 0 ? height : 0)};
 }
 
+glm::vec2 Window::framebufferScale() const noexcept {
+  const auto windowSize = extent();
+  const auto pixels = framebufferExtent();
+  if (windowSize.empty() || pixels.empty()) return {1.0f, 1.0f};
+  return {static_cast<float>(pixels.width) / static_cast<float>(windowSize.width),
+          static_cast<float>(pixels.height) / static_cast<float>(windowSize.height)};
+}
+
+glm::vec2 Window::contentScale() const noexcept {
+  float x = 1.0f;
+  float y = 1.0f;
+  glfwGetWindowContentScale(impl_->window, &x, &y);
+  return {x > 0.0f ? x : 1.0f, y > 0.0f ? y : 1.0f};
+}
+
 void Window::setSize(core::Extent2D extent) {
   requireExtent(extent);
   glfwSetWindowSize(impl_->window, static_cast<int>(extent.width), static_cast<int>(extent.height));
@@ -149,6 +356,17 @@ void Window::restore() noexcept {
   glfwRestoreWindow(impl_->window);
 }
 
+void Window::setCursorMode(CursorMode mode) noexcept {
+  int glfwMode = GLFW_CURSOR_NORMAL;
+  switch (mode) {
+    case CursorMode::Normal: glfwMode = GLFW_CURSOR_NORMAL; break;
+    case CursorMode::Hidden: glfwMode = GLFW_CURSOR_HIDDEN; break;
+    case CursorMode::Locked: glfwMode = GLFW_CURSOR_DISABLED; break;
+  }
+  glfwSetInputMode(impl_->window, GLFW_CURSOR, glfwMode);
+  impl_->hasCursorPosition = false;
+}
+
 void Window::setTitle(const std::string& title) {
   glfwSetWindowTitle(impl_->window, title.c_str());
 }
@@ -160,11 +378,6 @@ std::vector<const char*> Window::requiredVulkanInstanceExtensions() const {
     throw std::runtime_error("GLFW reports that Vulkan is unavailable for the selected window platform");
   }
   return {extensions, extensions + count};
-}
-
-bool Window::keyDown(Key key) const noexcept {
-  const int code = glfwKey(key);
-  return code != GLFW_KEY_UNKNOWN && glfwGetKey(impl_->window, code) == GLFW_PRESS;
 }
 
 void* Window::nativeHandle() const noexcept {

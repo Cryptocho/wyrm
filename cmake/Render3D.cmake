@@ -1,5 +1,3 @@
-find_package(glm CONFIG REQUIRED)
-
 add_library(wyrm_render3d STATIC
   "${_WYRM_SOURCE_DIR}/src/render3d/graph.cpp"
   "${_WYRM_SOURCE_DIR}/src/render3d/graph_plan.cpp"

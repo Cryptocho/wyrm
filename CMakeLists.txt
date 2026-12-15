@@ -20,6 +20,9 @@ option(WYRM_BUILD_3D "Build the 3D rendering module and example" OFF)
 option(WYRM_BUILD_MIXED "Build the combined 2D/3D example" OFF)
 option(WYRM_BUILD_DESKTOP "Build the desktop platform module and example" OFF)
 option(WYRM_BUILD_ASSETS "Build the optional GLB asset importer" OFF)
+option(WYRM_BUILD_AUDIO "Build the optional audio module" OFF)
+option(WYRM_BUILD_PHYSICS2D "Build the optional 2D physics module" OFF)
+option(WYRM_BUILD_PHYSICS3D "Build the optional 3D physics module" OFF)
 option(WYRM_BUILD_EXAMPLES "Build selected Wyrm examples" ${_WYRM_STANDALONE})
 option(WYRM_ENABLE_VALIDATION "Use Vulkan validation by default in examples" OFF)
 
@@ -37,11 +40,28 @@ function(wyrm_set_default_validation target)
   endif()
 endfunction()
 
-add_library(wyrm_core STATIC src/core/fixed_step_clock.cpp)
+find_package(glm CONFIG REQUIRED)
+
+add_library(wyrm_core STATIC
+  src/core/fixed_step_clock.cpp
+  src/core/input_state.cpp
+  src/core/geometry.cpp
+  src/core/transform.cpp)
 add_library(wyrm::core ALIAS wyrm_core)
 target_compile_features(wyrm_core PUBLIC cxx_std_20)
 target_include_directories(wyrm_core PUBLIC "$<BUILD_INTERFACE:${_WYRM_SOURCE_DIR}/include>")
+target_link_libraries(wyrm_core PUBLIC glm::glm)
 wyrm_enable_warnings(wyrm_core)
+
+if(WYRM_BUILD_AUDIO)
+  include("${_WYRM_SOURCE_DIR}/cmake/Audio.cmake")
+endif()
+if(WYRM_BUILD_PHYSICS2D)
+  include("${_WYRM_SOURCE_DIR}/cmake/Physics2D.cmake")
+endif()
+if(WYRM_BUILD_PHYSICS3D)
+  include("${_WYRM_SOURCE_DIR}/cmake/Physics3D.cmake")
+endif()
 
 set(_WYRM_NEEDS_GRAPHICS OFF)
 if(WYRM_BUILD_HEADLESS OR WYRM_BUILD_2D OR WYRM_BUILD_3D OR WYRM_BUILD_MIXED OR WYRM_BUILD_DESKTOP OR WYRM_BUILD_ASSETS)

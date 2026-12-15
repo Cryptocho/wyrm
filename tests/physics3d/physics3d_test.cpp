@@ -1,0 +1,262 @@
+#include <wyrm/physics3d.hpp>
+
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace wyrm::physics3d;
+
+void require(bool condition, std::string_view message) {
+  if (!condition) {
+    throw std::runtime_error(std::string(message));
+  }
+}
+
+bool near(float value, float target, float tolerance = 0.08f) {
+  return std::abs(value - target) <= tolerance;
+}
+
+BodyId addSphere(PhysicsWorld3D& world, BodyType type, glm::vec3 position,
+                 std::uint8_t layer = 0, bool sensor = false) {
+  BodyDef definition;
+  definition.type = type;
+  definition.shape = SphereShape{0.5f};
+  definition.transform.position = position;
+  definition.layer = layer;
+  definition.isSensor = sensor;
+  return world.createBody(definition);
+}
+
+float fallAndGetHeight() {
+  PhysicsWorld3D world;
+  BodyDef floor;
+  floor.type = BodyType::Static;
+  floor.shape = BoxShape{{10.0f, 0.5f, 10.0f}};
+  floor.transform.position = {0.0f, -0.5f, 0.0f};
+  require(static_cast<bool>(world.createBody(floor)), "static floor creation failed");
+
+  const BodyId ball = addSphere(world, BodyType::Dynamic, {0.0f, 3.0f, 0.0f});
+  require(static_cast<bool>(ball), "dynamic sphere creation failed");
+  for (int step = 0; step < 180; ++step) {
+    world.step(1.0f / 60.0f);
+  }
+  const auto pose = world.transform(ball);
+  require(pose.has_value(), "body pose unavailable");
+  return pose->position.y;
+}
+
+void deterministicCollisionAndWorldLifetime() {
+  const float firstRun = fallAndGetHeight();
+  const float secondRun = fallAndGetHeight();
+  require(near(firstRun, 0.5f), "dynamic body did not settle on the static floor");
+  require(std::abs(firstRun - secondRun) < 1.0e-5f,
+          "identical CPU simulations produced different results");
+
+  PhysicsWorld3D::Settings noGravity;
+  noGravity.gravity = {0.0f, 0.0f, 0.0f};
+  PhysicsWorld3D outer(noGravity);
+  {
+    PhysicsWorld3D inner(noGravity);
+    const BodyId body = addSphere(inner, BodyType::Dynamic, {0.0f, 0.0f, 0.0f});
+    require(inner.setVelocity(body, {{2.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}}),
+            "setting body velocity failed");
+    inner.step(0.25f);
+    const auto pose = inner.transform(body);
+    require(pose && pose->position.x > 0.4f, "step(dt) did not advance by supplied dt");
+    require(near(inner.velocity(body).linear.x, 2.0f), "linear velocity did not round-trip");
+  }
+  const BodyId outerBody = addSphere(outer, BodyType::Dynamic, {1.0f, 0.0f, 0.0f});
+  require(static_cast<bool>(outerBody), "outer world failed after nested world teardown");
+  outer.step(0.1f);
+  require(outer.transform(outerBody).has_value(),
+          "outer world became invalid after inner teardown");
+}
+
+void safeRemovalAndMotion() {
+  PhysicsWorld3D::Settings noGravity;
+  noGravity.gravity = {0.0f, 0.0f, 0.0f};
+  PhysicsWorld3D world(noGravity);
+  const BodyId oldBody = addSphere(world, BodyType::Dynamic, {});
+  require(world.applyImpulse(oldBody, {1.0f, 0.0f, 0.0f}), "impulse failed");
+  world.step(0.1f);
+  require(world.velocity(oldBody).linear.x > 0.0f, "impulse did not change velocity");
+  require(world.destroyBody(oldBody), "body removal failed");
+  require(!world.isValid(oldBody), "removed body ID remained valid");
+  const BodyId newBody = addSphere(world, BodyType::Dynamic, {});
+  require(static_cast<bool>(newBody), "body slot could not be reused");
+  require(newBody != oldBody, "reused slot did not advance its generation");
+  require(!world.setLinearVelocity(oldBody, {1.0f, 0.0f, 0.0f}),
+          "stale body ID modified a reused body");
+
+  BodyDef kinematic;
+  kinematic.type = BodyType::Kinematic;
+  kinematic.shape = BoxShape{};
+  const BodyId moving = world.createBody(kinematic);
+  BodyPose target;
+  target.position = {3.0f, 1.0f, -2.0f};
+  require(world.moveKinematic(moving, target, 0.25f), "kinematic target failed");
+  world.step(0.25f);
+  const auto moved = world.transform(moving);
+  require(moved && near(moved->position.x, 3.0f) && near(moved->position.y, 1.0f),
+          "kinematic body missed its target");
+}
+
+void layersQueriesAndSweep() {
+  PhysicsWorld3D::Settings noGravity;
+  noGravity.gravity = {0.0f, 0.0f, 0.0f};
+  PhysicsWorld3D world(noGravity);
+  const BodyId nearBody = addSphere(world, BodyType::Static, {0.0f, 0.0f, 3.0f}, 1);
+  const BodyId farBody = addSphere(world, BodyType::Static, {0.0f, 0.0f, 6.0f}, 2);
+  require(nearBody && farBody, "static ray targets failed to create");
+
+  auto hit = world.raycast({0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 4.0f}, 10.0f);
+  require(hit && hit->body == nearBody && near(hit->distance, 2.5f),
+          "raycast did not return the closest hit");
+  require(near(hit->normal.z, -1.0f), "raycast did not return a surface normal");
+  QueryFilter onlyFar;
+  onlyFar.layerMask = 1u << 2;
+  hit = world.raycast({0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, 10.0f, onlyFar);
+  require(hit && hit->body == farBody, "raycast layer mask was ignored");
+
+  const auto overlaps = world.overlapSphere({0.0f, 0.0f, 3.0f}, 4.0f);
+  require(overlaps.size() == 2, "sphere overlap did not collect both targets");
+  const auto oneLayer = world.overlapSphere({0.0f, 0.0f, 3.0f}, 4.0f, onlyFar);
+  require(oneLayer.size() == 1 && oneLayer.front() == farBody,
+          "overlap layer mask was ignored");
+
+  const auto sweep = world.sweep(SphereShape{0.25f}, BodyPose{},
+                                 {0.0f, 0.0f, 1.0f}, 10.0f);
+  require(sweep && sweep->body == nearBody && near(sweep->distance, 2.25f),
+          "shape sweep did not return the closest target");
+}
+
+void sensorEventsAndLayerPairRules() {
+  PhysicsWorld3D::Settings noGravity;
+  noGravity.gravity = {0.0f, 0.0f, 0.0f};
+  PhysicsWorld3D world(noGravity);
+  const BodyId trigger = addSphere(world, BodyType::Static, {}, 3, true);
+  const BodyId actor = addSphere(world, BodyType::Dynamic, {}, 4);
+  require(trigger && actor, "sensor test bodies failed to create");
+  world.step(1.0f / 60.0f);
+  bool sawBegin = false;
+  for (const auto& event : world.events()) {
+    sawBegin = sawBegin || (event.type == PhysicsEventType::SensorBegin &&
+                            event.bodyA != event.bodyB);
+  }
+  require(sawBegin, "sensor contact begin event was not reported");
+  QueryFilter nonSensors;
+  nonSensors.includeSensors = false;
+  const auto nonSensorOverlaps = world.overlapSphere({}, 1.0f, nonSensors);
+  require(nonSensorOverlaps.size() == 1 && nonSensorOverlaps.front() == actor,
+          "query sensor filter was ignored");
+
+  BodyPose outside;
+  outside.position = {4.0f, 0.0f, 0.0f};
+  require(world.setTransform(actor, outside), "setting actor transform failed");
+  world.step(1.0f / 60.0f);
+  bool sawEnd = false;
+  for (const auto& event : world.events()) {
+    sawEnd = sawEnd || event.type == PhysicsEventType::SensorEnd;
+  }
+  require(sawEnd, "sensor contact end event was not reported");
+
+  require(world.layerCollision(1, 7), "layer pairs should collide by default");
+  require(world.setLayerCollision(1, 7, false), "layer filter configuration failed");
+  require(!world.layerCollision(1, 7) && !world.layerCollision(7, 1),
+          "layer-pair filtering was not symmetric");
+}
+
+float passLayerWall(bool enabled) {
+  PhysicsWorld3D::Settings noGravity;
+  noGravity.gravity = {0.0f, 0.0f, 0.0f};
+  PhysicsWorld3D world(noGravity);
+  require(world.setLayerCollision(1, 2, enabled), "setting layer pair failed");
+  addSphere(world, BodyType::Static, {}, 1);
+  const BodyId mover = addSphere(world, BodyType::Dynamic, {-3.0f, 0.0f, 0.0f}, 2);
+  require(world.setLinearVelocity(mover, {6.0f, 0.0f, 0.0f}),
+          "setting layer-test velocity failed");
+  for (int step = 0; step < 90; ++step) {
+    world.step(1.0f / 60.0f);
+  }
+  const auto pose = world.transform(mover);
+  require(pose.has_value(), "layer-test pose unavailable");
+  return pose->position.x;
+}
+
+void layerPairsAffectContacts() {
+  require(passLayerWall(false) > 2.0f,
+          "disabled layer pair still generated a physical collision");
+  require(passLayerWall(true) < 0.0f,
+          "enabled layer pair did not generate a physical collision");
+}
+
+void supportedShapes() {
+  PhysicsWorld3D::Settings noGravity;
+  noGravity.gravity = {0.0f, 0.0f, 0.0f};
+  PhysicsWorld3D world(noGravity);
+  BodyDef box;
+  box.type = BodyType::Static;
+  box.shape = BoxShape{{1.0f, 2.0f, 3.0f}};
+  require(static_cast<bool>(world.createBody(box)), "box shape creation failed");
+
+  BodyDef capsule;
+  capsule.type = BodyType::Dynamic;
+  capsule.shape = CapsuleShape{0.35f, 0.65f};
+  capsule.transform.position = {4.0f, 0.0f, 0.0f};
+  require(static_cast<bool>(world.createBody(capsule)), "capsule shape creation failed");
+
+  BodyDef hull;
+  hull.type = BodyType::Dynamic;
+  hull.shape = ConvexHullShape{{{-1.0f, -1.0f, -1.0f}, {1.0f, -1.0f, -1.0f},
+                                {0.0f, 1.0f, -1.0f}, {0.0f, 0.0f, 1.0f}}};
+  hull.transform.position = {-4.0f, 0.0f, 0.0f};
+  require(static_cast<bool>(world.createBody(hull)), "convex hull shape creation failed");
+
+  BodyDef mesh;
+  mesh.type = BodyType::Static;
+  mesh.shape = TriangleMeshShape{{{-2.0f, 0.0f, -2.0f}, {2.0f, 0.0f, -2.0f},
+                                  {2.0f, 0.0f, 2.0f}, {-2.0f, 0.0f, 2.0f}},
+                                 {0, 2, 1, 0, 3, 2}};
+  mesh.transform.position.y = -3.0f;
+  require(static_cast<bool>(world.createBody(mesh)), "triangle mesh shape creation failed");
+
+  BodyDef heightField;
+  heightField.type = BodyType::Static;
+  HeightFieldShape field;
+  field.sampleCount = 9;
+  field.heights.assign(81, 0.0f);
+  heightField.shape = std::move(field);
+  heightField.transform.position = {10.0f, 0.0f, 0.0f};
+  require(static_cast<bool>(world.createBody(heightField)),
+          "heightfield shape creation failed");
+
+  BodyDef invalidMesh;
+  invalidMesh.type = BodyType::Dynamic;
+  invalidMesh.shape = mesh.shape;
+  require(!world.createBody(invalidMesh), "dynamic triangle mesh should be rejected");
+}
+
+}  // namespace
+
+int main() {
+  try {
+    deterministicCollisionAndWorldLifetime();
+    safeRemovalAndMotion();
+    layersQueriesAndSweep();
+    sensorEventsAndLayerPairRules();
+    layerPairsAffectContacts();
+    supportedShapes();
+  } catch (const std::exception& error) {
+    std::cerr << "Physics3D test failure: " << error.what() << '\n';
+    return 1;
+  }
+  std::cout << "Physics3D CPU tests passed\n";
+  return 0;
+}

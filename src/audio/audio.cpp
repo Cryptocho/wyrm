@@ -1,0 +1,669 @@
+#include <miniaudio.h>
+#include <extras/miniaudio_libvorbis.h>
+
+#include <wyrm/audio.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cmath>
+#include <cstddef>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <glm/geometric.hpp>
+
+namespace wyrm::audio {
+namespace {
+
+[[nodiscard]] bool isVorbisPath(const char* filePath) {
+  auto extension = std::filesystem::path(filePath).extension().string();
+  std::transform(extension.begin(), extension.end(), extension.begin(),
+                 [](unsigned char character) {
+                   return static_cast<char>(std::tolower(character));
+                 });
+  return extension == ".ogg" || extension == ".oga";
+}
+
+ma_result initVorbisBackend(
+    void*, ma_read_proc onRead, ma_seek_proc onSeek, ma_tell_proc onTell,
+    void* readSeekTellUserData, const ma_decoding_backend_config* config,
+    const ma_allocation_callbacks* allocationCallbacks,
+    ma_data_source** backend) {
+  if (backend == nullptr) {
+    return MA_INVALID_ARGS;
+  }
+  *backend = nullptr;
+  auto* vorbis = static_cast<ma_libvorbis*>(
+      ma_malloc(sizeof(ma_libvorbis), allocationCallbacks));
+  if (vorbis == nullptr) {
+    return MA_OUT_OF_MEMORY;
+  }
+  const auto result = ma_libvorbis_init(onRead, onSeek, onTell,
+                                        readSeekTellUserData, config,
+                                        allocationCallbacks, vorbis);
+  if (result != MA_SUCCESS) {
+    ma_libvorbis_uninit(vorbis, allocationCallbacks);
+    ma_free(vorbis, allocationCallbacks);
+    return result;
+  }
+  *backend = static_cast<ma_data_source*>(vorbis);
+  return MA_SUCCESS;
+}
+
+ma_result initVorbisFileBackend(
+    void*, const char* filePath, const ma_decoding_backend_config* config,
+    const ma_allocation_callbacks* allocationCallbacks,
+    ma_data_source** backend) {
+  if (filePath == nullptr || backend == nullptr) {
+    return MA_INVALID_ARGS;
+  }
+  if (!isVorbisPath(filePath)) {
+    return MA_NO_BACKEND;
+  }
+  *backend = nullptr;
+  auto* vorbis = static_cast<ma_libvorbis*>(
+      ma_malloc(sizeof(ma_libvorbis), allocationCallbacks));
+  if (vorbis == nullptr) {
+    return MA_OUT_OF_MEMORY;
+  }
+  const auto result = ma_libvorbis_init_file(
+      filePath, config, allocationCallbacks, vorbis);
+  if (result != MA_SUCCESS) {
+    ma_libvorbis_uninit(vorbis, allocationCallbacks);
+    ma_free(vorbis, allocationCallbacks);
+    return result;
+  }
+  *backend = static_cast<ma_data_source*>(vorbis);
+  return MA_SUCCESS;
+}
+
+void uninitVorbisBackend(void*, ma_data_source* backend,
+                         const ma_allocation_callbacks* allocationCallbacks) {
+  auto* vorbis = static_cast<ma_libvorbis*>(backend);
+  if (vorbis != nullptr) {
+    ma_libvorbis_uninit(vorbis, allocationCallbacks);
+    ma_free(vorbis, allocationCallbacks);
+  }
+}
+
+ma_decoding_backend_vtable gVorbisBackend = {
+    initVorbisBackend,
+    initVorbisFileBackend,
+    nullptr,
+    nullptr,
+    uninitVorbisBackend,
+};
+
+ma_decoding_backend_vtable* gCustomDecoders[] = {&gVorbisBackend};
+
+[[nodiscard]] std::string resultMessage(const char* stage,
+                                        const std::filesystem::path& path,
+                                        ma_result result) {
+  return std::string("audio ") + stage + " '" + path.string() + "': " +
+         ma_result_description(result) +
+         " (supported formats: WAV, OGG Vorbis, MP3, FLAC)";
+}
+
+void checkResult(ma_result result, const char* stage) {
+  if (result != MA_SUCCESS) {
+    throw std::runtime_error(std::string("audio ") + stage + " failed: " +
+                             ma_result_description(result));
+  }
+}
+
+void validateVolume(float volume) {
+  if (!std::isfinite(volume) || volume < 0.0f) {
+    throw std::invalid_argument("audio volume must be finite and non-negative");
+  }
+}
+
+[[nodiscard]] bool finiteVector(glm::vec3 v) {
+  return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+[[nodiscard]] float safeVolume(float volume) {
+  return std::clamp(volume, 0.0f, 1.0f);
+}
+
+}  // namespace
+
+struct AudioDevice::Impl {
+  struct Voice {
+    VoiceId id = 0;
+    ma_sound sound{};
+    bool initialized = false;
+  };
+
+  AudioDeviceConfig config;
+  ma_resource_manager resourceManager{};
+  ma_engine engine{};
+  ma_sound_group sfxGroup{};
+  ma_sound_group musicGroup{};
+  bool resourceManagerInitialized = false;
+  bool engineInitialized = false;
+  bool sfxGroupInitialized = false;
+  bool musicGroupInitialized = false;
+  bool headless = false;
+  float masterVolume = 1.0f;
+  float sfxVolume = 1.0f;
+  float musicVolume = 1.0f;
+  VoiceId nextVoiceId = 1;
+  std::vector<std::unique_ptr<Voice>> voices;
+
+  explicit Impl(AudioDeviceConfig requested) : config(requested) {
+    try {
+      if (config.sampleRate == 0) {
+        throw std::invalid_argument(
+            "audio sample rate must be greater than zero");
+      }
+
+      auto resourceConfig = ma_resource_manager_config_init();
+      resourceConfig.decodedFormat = ma_format_f32;
+      resourceConfig.decodedChannels = 0;
+      resourceConfig.decodedSampleRate = config.sampleRate;
+      resourceConfig.ppCustomDecodingBackendVTables = gCustomDecoders;
+      resourceConfig.customDecodingBackendCount = 1;
+      const auto resourceResult =
+          ma_resource_manager_init(&resourceConfig, &resourceManager);
+      if (resourceResult != MA_SUCCESS) {
+        throw std::runtime_error(
+            std::string("audio resource manager initialization failed: ") +
+            ma_result_description(resourceResult));
+      }
+      resourceManagerInitialized = true;
+
+      auto engineConfig = ma_engine_config_init();
+      engineConfig.pResourceManager = &resourceManager;
+      engineConfig.channels = 2;
+      engineConfig.sampleRate = config.sampleRate;
+      engineConfig.noDevice = config.headless ? MA_TRUE : MA_FALSE;
+
+      auto engineResult = ma_engine_init(&engineConfig, &engine);
+      if (engineResult != MA_SUCCESS && !config.headless &&
+          config.allowHeadlessFallback) {
+        engineConfig.noDevice = MA_TRUE;
+        engineResult = ma_engine_init(&engineConfig, &engine);
+        headless = engineResult == MA_SUCCESS;
+      } else {
+        headless = config.headless;
+      }
+      if (engineResult != MA_SUCCESS) {
+        throw std::runtime_error(
+            std::string("audio engine initialization failed") +
+            (config.headless ? " in headless mode: " : ": ") +
+            ma_result_description(engineResult));
+      }
+      engineInitialized = true;
+
+      auto groupResult =
+          ma_sound_group_init(&engine, 0, nullptr, &sfxGroup);
+      if (groupResult != MA_SUCCESS) {
+        throw std::runtime_error(
+            std::string("audio SFX bus initialization failed: ") +
+            ma_result_description(groupResult));
+      }
+      sfxGroupInitialized = true;
+
+      groupResult = ma_sound_group_init(&engine, 0, nullptr, &musicGroup);
+      if (groupResult != MA_SUCCESS) {
+        throw std::runtime_error(
+            std::string("audio music bus initialization failed: ") +
+            ma_result_description(groupResult));
+      }
+      musicGroupInitialized = true;
+    } catch (...) {
+      cleanup();
+      throw;
+    }
+  }
+
+  ~Impl() { cleanup(); }
+
+  void cleanup() noexcept {
+    for (auto& voice : voices) {
+      if (voice && voice->initialized) {
+        ma_sound_stop(&voice->sound);
+        ma_sound_uninit(&voice->sound);
+        voice->initialized = false;
+      }
+    }
+    voices.clear();
+    if (musicGroupInitialized) {
+      ma_sound_group_uninit(&musicGroup);
+    }
+    if (sfxGroupInitialized) {
+      ma_sound_group_uninit(&sfxGroup);
+    }
+    if (engineInitialized) {
+      ma_engine_uninit(&engine);
+    }
+    if (resourceManagerInitialized) {
+      ma_resource_manager_uninit(&resourceManager);
+      resourceManagerInitialized = false;
+    }
+  }
+
+  void removeVoice(std::size_t index) {
+    auto& voice = voices[index];
+    if (voice && voice->initialized) {
+      ma_sound_stop(&voice->sound);
+      ma_sound_uninit(&voice->sound);
+      voice->initialized = false;
+    }
+    voices.erase(voices.begin() + static_cast<std::ptrdiff_t>(index));
+  }
+
+  void removeFinishedVoices() {
+    for (std::size_t i = 0; i < voices.size();) {
+      if (!ma_sound_is_playing(&voices[i]->sound)) {
+        removeVoice(i);
+      } else {
+        ++i;
+      }
+    }
+  }
+};
+
+struct Sound::Impl {
+  std::shared_ptr<AudioDevice::Impl> owner;
+  ma_sound prototype{};
+  bool initialized = false;
+  std::filesystem::path sourcePath;
+  double lengthSeconds = 0.0;
+
+  ~Impl() {
+    if (initialized) {
+      ma_sound_uninit(&prototype);
+    }
+  }
+};
+
+struct Music::Impl {
+  std::shared_ptr<AudioDevice::Impl> owner;
+  ma_sound sound{};
+  bool initialized = false;
+  std::filesystem::path sourcePath;
+
+  ~Impl() {
+    if (initialized) {
+      ma_sound_stop(&sound);
+      ma_sound_uninit(&sound);
+    }
+  }
+};
+
+AudioDevice::AudioDevice(AudioDeviceConfig config)
+    : impl_(std::make_shared<Impl>(config)) {}
+
+AudioDevice::~AudioDevice() = default;
+AudioDevice::AudioDevice(AudioDevice&&) noexcept = default;
+AudioDevice& AudioDevice::operator=(AudioDevice&&) noexcept = default;
+
+bool AudioDevice::isHeadless() const noexcept {
+  return !impl_ || impl_->headless;
+}
+
+bool AudioDevice::isUsingDevice() const noexcept {
+  return impl_ && !impl_->headless;
+}
+
+void AudioDevice::update(double deltaSeconds) {
+  if (!impl_) {
+    throw std::logic_error("audio device has been moved from");
+  }
+  if (!std::isfinite(deltaSeconds) || deltaSeconds < 0.0) {
+    throw std::invalid_argument("audio update delta must be finite and non-negative");
+  }
+
+  if (impl_->headless && deltaSeconds > 0.0) {
+    const auto sampleRate = static_cast<double>(
+        ma_engine_get_sample_rate(&impl_->engine));
+    const auto framesAsDouble = std::ceil(deltaSeconds * sampleRate);
+    if (framesAsDouble >
+        static_cast<double>(std::numeric_limits<ma_uint64>::max())) {
+      throw std::invalid_argument("audio update delta is too large");
+    }
+    auto framesRemaining = static_cast<ma_uint64>(framesAsDouble);
+    constexpr ma_uint64 chunkFrames = 1024;
+    std::array<float, static_cast<std::size_t>(chunkFrames) * 2> output{};
+    while (framesRemaining > 0) {
+      const auto frames = std::min(framesRemaining, chunkFrames);
+      ma_uint64 framesRead = 0;
+      const auto result = ma_engine_read_pcm_frames(
+          &impl_->engine, output.data(), frames, &framesRead);
+      if (result != MA_SUCCESS) {
+        checkResult(result, "headless playback advancement");
+      }
+      if (framesRead == 0) {
+        break;
+      }
+      framesRemaining -= framesRead;
+    }
+  }
+
+  impl_->removeFinishedVoices();
+}
+
+void AudioDevice::setBusVolume(AudioBus bus, float volume) {
+  if (!impl_) {
+    throw std::logic_error("audio device has been moved from");
+  }
+  validateVolume(volume);
+  volume = safeVolume(volume);
+
+  switch (bus) {
+    case AudioBus::Master:
+      checkResult(ma_engine_set_volume(&impl_->engine, volume),
+                  "master bus volume update");
+      impl_->masterVolume = volume;
+      break;
+    case AudioBus::Sfx:
+      ma_sound_group_set_volume(&impl_->sfxGroup, volume);
+      impl_->sfxVolume = volume;
+      break;
+    case AudioBus::Music:
+      ma_sound_group_set_volume(&impl_->musicGroup, volume);
+      impl_->musicVolume = volume;
+      break;
+  }
+}
+
+float AudioDevice::busVolume(AudioBus bus) const {
+  if (!impl_) {
+    throw std::logic_error("audio device has been moved from");
+  }
+  switch (bus) {
+    case AudioBus::Master:
+      return impl_->masterVolume;
+    case AudioBus::Sfx:
+      return impl_->sfxVolume;
+    case AudioBus::Music:
+      return impl_->musicVolume;
+  }
+  return 1.0f;
+}
+
+void AudioDevice::setListener(glm::vec3 position, glm::vec3 forward,
+                              glm::vec3 up) {
+  if (!impl_) {
+    throw std::logic_error("audio device has been moved from");
+  }
+  if (!finiteVector(position) || !finiteVector(forward) || !finiteVector(up) ||
+      glm::length(forward) < 1.0e-6f || glm::length(up) < 1.0e-6f ||
+      glm::length(glm::cross(forward, up)) < 1.0e-6f) {
+    throw std::invalid_argument(
+        "audio listener position and orientation must be finite and non-degenerate");
+  }
+  forward = glm::normalize(forward);
+  up = glm::normalize(up);
+  ma_engine_listener_set_position(&impl_->engine, 0, position.x, position.y,
+                                  position.z);
+  ma_engine_listener_set_direction(&impl_->engine, 0, forward.x, forward.y,
+                                   forward.z);
+  ma_engine_listener_set_world_up(&impl_->engine, 0, up.x, up.y, up.z);
+}
+
+VoiceId AudioDevice::play(const Sound& sound, SoundParams params) {
+  if (!impl_) {
+    throw std::logic_error("audio device has been moved from");
+  }
+  if (!sound.impl_ || !sound.impl_->initialized) {
+    throw std::invalid_argument("cannot play an empty sound");
+  }
+  if (sound.impl_->owner.get() != impl_.get()) {
+    throw std::invalid_argument("sound was loaded by a different audio device");
+  }
+  validateVolume(params.volume);
+  if (!std::isfinite(params.pitch) || params.pitch <= 0.0f ||
+      !std::isfinite(params.pan) || !finiteVector(params.position) ||
+      !std::isfinite(params.minDistance) ||
+      !std::isfinite(params.maxDistance) || !std::isfinite(params.rolloff) ||
+      params.minDistance < 0.0f || params.maxDistance <= params.minDistance ||
+      params.rolloff < 0.0f) {
+    throw std::invalid_argument("invalid audio playback parameters");
+  }
+
+  impl_->removeFinishedVoices();
+  if (impl_->config.maxVoices > 0 &&
+      impl_->voices.size() >= impl_->config.maxVoices) {
+    impl_->removeVoice(0);
+  }
+
+  auto voice = std::make_unique<Impl::Voice>();
+  voice->id = impl_->nextVoiceId++;
+  if (impl_->nextVoiceId == 0) {
+    impl_->nextVoiceId = 1;
+  }
+  const auto result = ma_sound_init_copy(
+      &impl_->engine, &sound.impl_->prototype, 0, &impl_->sfxGroup,
+      &voice->sound);
+  if (result != MA_SUCCESS) {
+    throw std::runtime_error(resultMessage("voice creation failed",
+                                          sound.impl_->sourcePath, result));
+  }
+  voice->initialized = true;
+  try {
+    ma_sound_set_volume(&voice->sound, safeVolume(params.volume));
+    ma_sound_set_pitch(&voice->sound, params.pitch);
+    ma_sound_set_spatialization_enabled(&voice->sound,
+                                        params.spatial ? MA_TRUE : MA_FALSE);
+    if (params.spatial) {
+      ma_sound_set_position(&voice->sound, params.position.x, params.position.y,
+                            params.position.z);
+      ma_sound_set_min_distance(&voice->sound, params.minDistance);
+      ma_sound_set_max_distance(&voice->sound, params.maxDistance);
+      ma_sound_set_rolloff(&voice->sound, params.rolloff);
+      ma_sound_set_attenuation_model(&voice->sound,
+                                     ma_attenuation_model_inverse);
+    } else {
+      ma_sound_set_pan(&voice->sound, std::clamp(params.pan, -1.0f, 1.0f));
+    }
+    checkResult(ma_sound_start(&voice->sound), "voice playback start");
+  } catch (...) {
+    ma_sound_uninit(&voice->sound);
+    voice->initialized = false;
+    throw;
+  }
+  const auto id = voice->id;
+  impl_->voices.push_back(std::move(voice));
+  return id;
+}
+
+void AudioDevice::stop(VoiceId voice) {
+  if (!impl_) {
+    throw std::logic_error("audio device has been moved from");
+  }
+  for (std::size_t i = 0; i < impl_->voices.size(); ++i) {
+    if (impl_->voices[i]->id == voice) {
+      impl_->removeVoice(i);
+      return;
+    }
+  }
+}
+
+void AudioDevice::stopAll() {
+  if (!impl_) {
+    throw std::logic_error("audio device has been moved from");
+  }
+  while (!impl_->voices.empty()) {
+    impl_->removeVoice(impl_->voices.size() - 1);
+  }
+}
+
+bool AudioDevice::isPlaying(VoiceId voice) const {
+  if (!impl_) {
+    return false;
+  }
+  for (const auto& activeVoice : impl_->voices) {
+    if (activeVoice->id == voice) {
+      return ma_sound_is_playing(&activeVoice->sound) == MA_TRUE;
+    }
+  }
+  return false;
+}
+
+Sound::Sound(AudioDevice& device, const std::filesystem::path& path)
+    : impl_(std::make_unique<Impl>()) {
+  if (!device.impl_) {
+    throw std::logic_error("cannot load a sound from a moved-from audio device");
+  }
+  impl_->owner = device.impl_;
+  impl_->sourcePath = path;
+
+  const auto result = ma_sound_init_from_file(
+      &impl_->owner->engine, path.string().c_str(),
+      MA_SOUND_FLAG_DECODE | MA_SOUND_FLAG_WAIT_INIT |
+          MA_SOUND_FLAG_NO_SPATIALIZATION,
+      &impl_->owner->sfxGroup, nullptr, &impl_->prototype);
+  if (result != MA_SUCCESS) {
+    throw std::runtime_error(resultMessage("sound load failed", path, result));
+  }
+  impl_->initialized = true;
+  float lengthSeconds = 0.0f;
+  if (ma_sound_get_length_in_seconds(&impl_->prototype, &lengthSeconds) ==
+          MA_SUCCESS &&
+      std::isfinite(lengthSeconds) && lengthSeconds >= 0.0f) {
+    impl_->lengthSeconds = lengthSeconds;
+  }
+}
+
+Sound::~Sound() = default;
+Sound::Sound(Sound&&) noexcept = default;
+Sound& Sound::operator=(Sound&&) noexcept = default;
+
+Sound Sound::load(AudioDevice& device, const std::filesystem::path& path) {
+  return Sound(device, path);
+}
+
+double Sound::duration() const noexcept {
+  return impl_ ? impl_->lengthSeconds : 0.0;
+}
+
+const std::filesystem::path& Sound::path() const noexcept {
+  static const std::filesystem::path emptyPath;
+  return impl_ ? impl_->sourcePath : emptyPath;
+}
+
+Music::Music(AudioDevice& device, const std::filesystem::path& path)
+    : impl_(std::make_unique<Impl>()) {
+  if (!device.impl_) {
+    throw std::logic_error("cannot load music from a moved-from audio device");
+  }
+  impl_->owner = device.impl_;
+  impl_->sourcePath = path;
+  const auto result = ma_sound_init_from_file(
+      &impl_->owner->engine, path.string().c_str(),
+      MA_SOUND_FLAG_STREAM | MA_SOUND_FLAG_WAIT_INIT |
+          MA_SOUND_FLAG_NO_SPATIALIZATION,
+      &impl_->owner->musicGroup, nullptr, &impl_->sound);
+  if (result != MA_SUCCESS) {
+    throw std::runtime_error(resultMessage("music load failed", path, result));
+  }
+  impl_->initialized = true;
+}
+
+Music::~Music() = default;
+Music::Music(Music&&) noexcept = default;
+Music& Music::operator=(Music&&) noexcept = default;
+
+Music Music::load(AudioDevice& device, const std::filesystem::path& path) {
+  return Music(device, path);
+}
+
+void Music::play() {
+  if (!impl_ || !impl_->initialized) {
+    throw std::logic_error("cannot play an empty music stream");
+  }
+  checkResult(ma_sound_start(&impl_->sound), "music playback start");
+}
+
+void Music::pause() {
+  if (!impl_ || !impl_->initialized) {
+    return;
+  }
+  checkResult(ma_sound_stop(&impl_->sound), "music pause");
+}
+
+void Music::stop() {
+  if (!impl_ || !impl_->initialized) {
+    return;
+  }
+  checkResult(ma_sound_stop(&impl_->sound), "music stop");
+  checkResult(ma_sound_seek_to_pcm_frame(&impl_->sound, 0), "music rewind");
+}
+
+void Music::seek(double seconds) {
+  if (!impl_ || !impl_->initialized) {
+    throw std::logic_error("cannot seek an empty music stream");
+  }
+  if (!std::isfinite(seconds) || seconds < 0.0) {
+    throw std::invalid_argument("music seek position must be finite and non-negative");
+  }
+  const auto sampleRate = ma_engine_get_sample_rate(&impl_->owner->engine);
+  const auto frameAsDouble =
+      std::floor(seconds * static_cast<double>(sampleRate));
+  if (frameAsDouble >
+      static_cast<double>(std::numeric_limits<ma_uint64>::max())) {
+    throw std::invalid_argument("music seek position is too large");
+  }
+  checkResult(ma_sound_seek_to_pcm_frame(
+                  &impl_->sound, static_cast<ma_uint64>(frameAsDouble)),
+              "music seek");
+}
+
+void Music::setLooping(bool looping) {
+  if (!impl_ || !impl_->initialized) {
+    throw std::logic_error("cannot configure an empty music stream");
+  }
+  ma_sound_set_looping(&impl_->sound, looping ? MA_TRUE : MA_FALSE);
+}
+
+void Music::setVolume(float volume) {
+  if (!impl_ || !impl_->initialized) {
+    throw std::logic_error("cannot set the volume of an empty music stream");
+  }
+  validateVolume(volume);
+  ma_sound_set_volume(&impl_->sound, safeVolume(volume));
+}
+
+bool Music::isPlaying() const {
+  return impl_ && impl_->initialized &&
+         ma_sound_is_playing(&impl_->sound) == MA_TRUE;
+}
+
+double Music::position() const {
+  if (!impl_ || !impl_->initialized) {
+    return 0.0;
+  }
+  float cursor = 0.0f;
+  if (ma_sound_get_cursor_in_seconds(&impl_->sound, &cursor) != MA_SUCCESS ||
+      !std::isfinite(cursor)) {
+    return 0.0;
+  }
+  return cursor;
+}
+
+double Music::duration() const {
+  if (!impl_ || !impl_->initialized) {
+    return 0.0;
+  }
+  float lengthSeconds = 0.0f;
+  if (ma_sound_get_length_in_seconds(&impl_->sound, &lengthSeconds) !=
+          MA_SUCCESS ||
+      !std::isfinite(lengthSeconds) || lengthSeconds < 0.0f) {
+    return 0.0;
+  }
+  return lengthSeconds;
+}
+
+const std::filesystem::path& Music::path() const noexcept {
+  static const std::filesystem::path emptyPath;
+  return impl_ ? impl_->sourcePath : emptyPath;
+}
+
+}  // namespace wyrm::audio

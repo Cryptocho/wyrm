@@ -1,28 +1,20 @@
 #pragma once
 
 #include <wyrm/core/extent.hpp>
+#include <wyrm/core/input.hpp>
 
 #include <cstdint>
+#include <glm/vec2.hpp>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace wyrm::platform {
 
-enum class Key : std::uint8_t {
-  W,
-  A,
-  S,
-  D,
-  Q,
-  E,
-  Escape,
-  Left,
-  Right,
-  Up,
-  Down,
-  Shift,
-  R,
+enum class CursorMode : std::uint8_t {
+  Normal,
+  Hidden,
+  Locked,
 };
 
 struct WindowConfig final {
@@ -44,12 +36,19 @@ class Window final {
   Window(Window&&) = delete;
   Window& operator=(Window&&) = delete;
 
-  void pollEvents() const;
+  // Polls GLFW and sends pending keyboard, pointer, scroll, and text events to input.
+  // Pointer positions and deltas are in framebuffer pixels (top-left origin, +x right, +y down).
+  // GLFW client-area coordinates are scaled by framebufferScale() before entering InputState.
+  void pollEvents(core::InputState& input) const;
   [[nodiscard]] bool shouldClose() const noexcept;
   void requestClose() noexcept;
 
   [[nodiscard]] core::Extent2D extent() const noexcept;
   [[nodiscard]] core::Extent2D framebufferExtent() const noexcept;
+  // Ratio of framebuffer pixels to GLFW window coordinates; if either extent is zero, returns 1.
+  [[nodiscard]] glm::vec2 framebufferScale() const noexcept;
+  // GLFW's nominal content scale, useful for UI sizing; pointer coordinates use framebufferScale().
+  [[nodiscard]] glm::vec2 contentScale() const noexcept;
   void setSize(core::Extent2D extent);
   void setTitle(const std::string& title);
   // Request compositor/window-manager minimization and restoration. A compositor
@@ -57,11 +56,11 @@ class Window final {
   void minimize() noexcept;
   [[nodiscard]] bool isIconified() const noexcept;
   void restore() noexcept;
+  void setCursorMode(CursorMode mode) noexcept;
 
   // The returned GLFW-owned name pointers are borrowed until glfwTerminate; pass the list
   // to Device during construction while this Window is alive.
   [[nodiscard]] std::vector<const char*> requiredVulkanInstanceExtensions() const;
-  [[nodiscard]] bool keyDown(Key key) const noexcept;
 
  private:
   friend class VulkanPresenter;
