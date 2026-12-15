@@ -92,6 +92,8 @@ struct BodyDef {
   std::uint8_t layer{};
   bool isSensor{};
   bool allowSleep{true};
+  // Locks all angular degrees of freedom for this body at creation.
+  bool fixedRotation{};
 };
 
 struct QueryFilter {

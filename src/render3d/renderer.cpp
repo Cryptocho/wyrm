@@ -591,8 +591,12 @@ struct Renderer::Impl final {
       const float upCenter = std::round(glm::dot(center, lightUp) / texel) * texel;
       const glm::vec3 snappedCenter = lightRight * rightCenter + lightUp * upCenter +
                                       direction * glm::dot(center, direction);
-      const float depthRange = 2.0f * radius + std::max(light.shadowFar, 10.0f);
-      const glm::vec3 lightPosition = snappedCenter - direction * (radius + light.shadowNear);
+      // Extend toward the light as well as beyond the receiver slice: off-frustum
+      // casters must remain in the cascade's depth range to cast onto visible receivers.
+      const float casterDepthPadding = std::max(light.shadowFar, 10.0f);
+      const float depthRange = 2.0f * radius + 2.0f * casterDepthPadding;
+      const glm::vec3 lightPosition =
+          snappedCenter - direction * (radius + light.shadowNear + casterDepthPadding);
       glm::mat4 projection = glm::orthoRH_ZO(-radius, radius, -radius, radius,
                                                light.shadowNear, depthRange);
       projection[1][1] *= -1.0f;
@@ -623,8 +627,8 @@ struct Renderer::Impl final {
     frame.directionalDirectionIntensity = glm::vec4(direction, directional.intensity);
     frame.directionalColor = glm::vec4(directional.color, 1.0f);
     frame.pointLightCount = static_cast<std::uint32_t>(scene.lighting.pointLights.size());
-    frame.pointLightsAddress = frame.pointLightCount == 0 ? 0 : context.gpuAddress(slot.lightBuffer);
-    frame.jointMatricesAddress = slot.prepared.jointMatrices.empty() ? 0 : context.gpuAddress(slot.jointBuffer);
+    frame.pointLightsAddress = context.gpuAddress(slot.lightBuffer);
+    frame.jointMatricesAddress = context.gpuAddress(slot.jointBuffer);
     frame.linearSampler = linearSampler.index();
     frame.shadowMapSize = checkedTextureSize(directional.shadowMapSize);
     const float fogDensity = std::max(scene.sky.fogDensity, 0.0f);
@@ -902,11 +906,13 @@ struct Renderer::Impl final {
         slot.prepared.objectData.size() * sizeof(ObjectGpu),
         slot.objectBufferName);
     ensureStorageBuffer(slot.jointBuffer, slot.jointCapacity,
-        slot.prepared.jointMatrices.size() * sizeof(glm::mat4),
+        std::max<std::size_t>(sizeof(glm::mat4),
+                              slot.prepared.jointMatrices.size() * sizeof(glm::mat4)),
         slot.jointBufferName);
     slot.pointLightData.resize(scene.lighting.pointLights.size());
     const std::size_t lightBytes = slot.pointLightData.size() * sizeof(gpu::PointLightData);
-    ensureStorageBuffer(slot.lightBuffer, slot.lightCapacity, lightBytes,
+    ensureStorageBuffer(slot.lightBuffer, slot.lightCapacity,
+        std::max<std::size_t>(sizeof(gpu::PointLightData), lightBytes),
         slot.lightBufferName);
     if (!slot.prepared.objectData.empty()) {
       requireResult(context.upload(slot.objectBuffer, slot.prepared.objectData.data(),
@@ -917,6 +923,10 @@ struct Renderer::Impl final {
       requireResult(context.upload(slot.jointBuffer, slot.prepared.jointMatrices.data(),
                                    slot.prepared.jointMatrices.size() * sizeof(glm::mat4)),
                     "LVK upload joint palette");
+    } else {
+      const glm::mat4 safeJointMatrix(1.0f);
+      requireResult(context.upload(slot.jointBuffer, &safeJointMatrix, sizeof(safeJointMatrix)),
+                    "LVK initialize empty joint palette");
     }
     if (!slot.pointLightData.empty()) {
       // Filled below after validating the complete light list.
@@ -933,6 +943,10 @@ struct Renderer::Impl final {
       }
       requireResult(context.upload(slot.lightBuffer, slot.pointLightData.data(), lightBytes),
                     "LVK upload point-light data");
+    } else {
+      const gpu::PointLightData safePointLight{};
+      requireResult(context.upload(slot.lightBuffer, &safePointLight, sizeof(safePointLight)),
+                    "LVK initialize empty point-light storage");
     }
 
     if (renderSettings.ibl) {

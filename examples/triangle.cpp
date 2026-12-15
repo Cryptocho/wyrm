@@ -6,6 +6,16 @@
 #include <stdexcept>
 #include <string>
 
+#ifndef WYRM_VERTEX_SPIRV_HEADER
+#error WYRM_VERTEX_SPIRV_HEADER must be provided by CMake
+#endif
+#ifndef WYRM_FRAGMENT_SPIRV_HEADER
+#error WYRM_FRAGMENT_SPIRV_HEADER must be provided by CMake
+#endif
+
+#include WYRM_VERTEX_SPIRV_HEADER
+#include WYRM_FRAGMENT_SPIRV_HEADER
+
 namespace wyrm::examples {
 namespace {
 
@@ -18,13 +28,13 @@ void requireResult(const lvk::Result& result, const char* operation) {
 }  // namespace
 
 struct TriangleRenderer::Impl final {
-  Impl(graphics::Device& device, std::span<const std::uint32_t> vertexSpirv,
-       std::span<const std::uint32_t> fragmentSpirv)
-      : device(device), ctx(graphics::context(device)) {
+  explicit Impl(graphics::Device& device) : device(device), ctx(graphics::context(device)) {
     vertexShader =
-        graphics::createShaderModule(ctx, vertexSpirv, lvk::Stage_Vert, "wyrm-triangle-vertex");
+        graphics::createShaderModule(ctx, wyrm::embedded::WYRM_VERTEX_SPIRV, lvk::Stage_Vert,
+                                     "wyrm-triangle-vertex");
     fragmentShader =
-        graphics::createShaderModule(ctx, fragmentSpirv, lvk::Stage_Frag, "wyrm-triangle-fragment");
+        graphics::createShaderModule(ctx, wyrm::embedded::WYRM_FRAGMENT_SPIRV, lvk::Stage_Frag,
+                                     "wyrm-triangle-fragment");
 
     lvk::Result result;
     lvk::RenderPipelineDesc pipelineDesc;
@@ -72,12 +82,8 @@ struct TriangleRenderer::Impl final {
   lvk::Holder<lvk::RenderPipelineHandle> pipeline;
 };
 
-TriangleRenderer::TriangleRenderer(graphics::Device& device, std::span<const std::uint32_t> vertexSpirv,
-                                   std::span<const std::uint32_t> fragmentSpirv) {
-  if (vertexSpirv.empty() || fragmentSpirv.empty()) {
-    throw std::invalid_argument("vertex and fragment SPIR-V modules must be set");
-  }
-  impl_ = std::make_unique<Impl>(device, vertexSpirv, fragmentSpirv);
+TriangleRenderer::TriangleRenderer(graphics::Device& device) {
+  impl_ = std::make_unique<Impl>(device);
 }
 
 TriangleRenderer::~TriangleRenderer() = default;

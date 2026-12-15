@@ -86,16 +86,16 @@ if(TARGET wyrm::graphics)
   endif()
 endif()
 
-if(TARGET wyrm_headless)
-  add_executable(wyrm_headless_test
-    headless_test.cpp
-    ../examples/triangle.cpp)
-  target_include_directories(wyrm_headless_test PRIVATE "${_WYRM_SOURCE_DIR}/examples")
-  target_link_libraries(wyrm_headless_test PRIVATE wyrm::graphics wyrm_headless_shaders)
-  wyrm_add_render_test(wyrm_headless_test)
+if(TARGET wyrm_example_triangle)
+  add_executable(wyrm_headless_test headless_test.cpp)
+  target_link_libraries(wyrm_headless_test PRIVATE wyrm_example_triangle)
+  target_compile_features(wyrm_headless_test PRIVATE cxx_std_20)
+  wyrm_enable_warnings(wyrm_headless_test)
   wyrm_add_test(headless_pixels "$<TARGET_FILE:wyrm_headless_test>"
     ${_wyrm_validation_argument})
+endif()
 
+if(TARGET wyrm_headless)
   set(_headless_arguments --frames 1 ${_wyrm_validation_argument})
   wyrm_add_png_determinism_test(headless_png_deterministic wyrm_headless headless-png
     ${_headless_arguments})

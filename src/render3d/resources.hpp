@@ -47,7 +47,7 @@ struct DrawItem final {
   std::uint32_t objectIndex = 0;
   bool mirrored = false;
   AlphaMode alphaMode = AlphaMode::Opaque;
-  double cameraDistanceSquared = 0.0;
+  double cameraDepth = 0.0;
 };
 
 struct PreparedDraws final {

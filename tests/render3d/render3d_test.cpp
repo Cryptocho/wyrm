@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -36,6 +37,16 @@ MeshData quad(float halfWidth = 0.7f, float halfHeight = 0.7f) {
                    {{halfWidth, -halfHeight, 0.0f}, {0, 0, 1}, {1, 0}},
                    {{halfWidth, halfHeight, 0.0f}, {0, 0, 1}, {1, 1}},
                    {{-halfWidth, halfHeight, 0.0f}, {0, 0, 1}, {0, 1}}};
+  mesh.indices = {0, 1, 2, 0, 2, 3};
+  return mesh;
+}
+
+MeshData horizontalPlane(float halfExtent) {
+  MeshData mesh;
+  mesh.vertices = {{{-halfExtent, 0.0f, -halfExtent}, {0, 1, 0}, {0, 0}},
+                   {{-halfExtent, 0.0f, halfExtent}, {0, 1, 0}, {0, 1}},
+                   {{halfExtent, 0.0f, halfExtent}, {0, 1, 0}, {1, 1}},
+                   {{halfExtent, 0.0f, -halfExtent}, {0, 1, 0}, {1, 0}}};
   mesh.indices = {0, 1, 2, 0, 2, 3};
   return mesh;
 }
@@ -78,6 +89,20 @@ graphics::Pixel pixelAt(const graphics::Device& device, std::uint32_t x, std::ui
   const auto pixels = device.pixels();
   require(x < extent.width && y < extent.height, "pixel sample must remain inside the current device extent");
   return pixels[static_cast<std::size_t>(y) * extent.width + x];
+}
+
+std::array<std::uint32_t, 2> projectedPixel(const Camera& camera, core::Extent2D extent, glm::vec3 point) {
+  const glm::mat4 viewProjection =
+      camera.projection(static_cast<float>(extent.width) / static_cast<float>(extent.height)) * camera.view();
+  const glm::vec4 clip = viewProjection * glm::vec4(point, 1.0f);
+  const glm::vec2 ndc = glm::vec2(clip) / clip.w;
+  const auto x = static_cast<std::uint32_t>(std::clamp(
+      (ndc.x * 0.5f + 0.5f) * static_cast<float>(extent.width), 0.0f,
+      static_cast<float>(extent.width - 1)));
+  const auto y = static_cast<std::uint32_t>(std::clamp(
+      (0.5f + ndc.y * 0.5f) * static_cast<float>(extent.height), 0.0f,
+      static_cast<float>(extent.height - 1)));
+  return {x, y};
 }
 
 void testPublicCameraAndBuiltins() {
@@ -188,6 +213,68 @@ void testDepthAlphaAndLights(bool validation) {
           "all 64 supported point lights must contribute to visible PBR pixels");
 }
 
+void testTransparentViewDepthAndZeroScale(bool validation) {
+  constexpr core::Extent2D extent{64, 64};
+  graphics::Device device({.extent = extent, .enableValidation = validation});
+  Renderer renderer(device);
+  setSimpleOutput(renderer);
+
+  const MeshHandle surface = renderer.createMesh(quad(4.0f, 1.5f));
+  MaterialDesc zeroScaleDesc = emissive({0.0f, 8.0f, 0.0f});
+  const MaterialHandle zeroScaleMat = renderer.createMaterial(zeroScaleDesc);
+  MaterialDesc nearDesc = emissive({1.0f, 0.0f, 0.0f});
+  nearDesc.baseColor.a = 0.5f;
+  nearDesc.alphaMode = AlphaMode::Blend;
+  const MaterialHandle nearMat = renderer.createMaterial(nearDesc);
+  MaterialDesc farDesc = emissive({0.0f, 0.0f, 1.0f});
+  farDesc.baseColor.a = 0.5f;
+  farDesc.alphaMode = AlphaMode::Blend;
+  const MaterialHandle farMat = renderer.createMaterial(farDesc);
+
+  Scene scene = blackScene();
+  const glm::vec3 nearCenter{3.0f, 0.0f, -4.0f};
+  const glm::vec3 farCenter{0.0f, 0.0f, -4.5f};
+  require(glm::length(nearCenter) > glm::length(farCenter) &&
+              std::abs(nearCenter.z) < std::abs(farCenter.z),
+          "transparent fixture must separate radial distance from view depth");
+  const glm::mat4 collapsed = glm::translate(glm::mat4(1.0f), {0.0f, 0.0f, -2.0f}) *
+                              glm::scale(glm::mat4(1.0f), glm::vec3(0.0f));
+  scene.objects = {{surface, zeroScaleMat, collapsed},
+                   {surface, nearMat, glm::translate(glm::mat4(1.0f), nearCenter)},
+                   {surface, farMat, glm::translate(glm::mat4(1.0f), farCenter)}};
+  renderer.renderFrame(scene);
+  const graphics::Pixel center = pixelAt(device, extent.width / 2, extent.height / 2);
+  require(center.r > center.b + 20 && center.r > 150 && center.g < 10,
+          "view-depth sorting must put the nearer translucent quad on top of the farther one");
+}
+
+void testSkinnedMirroredCancellation(bool validation) {
+  constexpr core::Extent2D extent{64, 64};
+  graphics::Device device({.extent = extent, .enableValidation = validation});
+  Renderer renderer(device);
+  setSimpleOutput(renderer);
+
+  MeshData source = quad();
+  for (Vertex& vertex : source.vertices) {
+    vertex.joints = glm::uvec4(0);
+    vertex.weights = {1.0f, 0.0f, 0.0f, 0.0f};
+  }
+  const MeshHandle mesh = renderer.createMesh(source);
+  MaterialDesc desc = emissive({0.0f, 4.0f, 0.0f});
+  desc.doubleSided = false;
+  const MaterialHandle material = renderer.createMaterial(desc);
+  const glm::mat4 reflection = glm::scale(glm::mat4(1.0f), {-1.0f, 1.0f, 1.0f});
+  Scene scene = blackScene();
+  SceneObject skinned{mesh, material, glm::translate(glm::mat4(1.0f), {0.0f, 0.0f, -2.0f}) * reflection};
+  skinned.joints = {reflection};
+  scene.objects.push_back(std::move(skinned));
+
+  renderer.renderFrame(scene);
+  const graphics::Pixel center = pixelAt(device, extent.width / 2, extent.height / 2);
+  require(center.g > 200 && center.r < 10 && center.b < 10,
+          "mirrored mesh transform canceled by its skin palette must keep the non-mirrored draw winding");
+}
+
 void testCullingShadowsAndDebugLines(bool validation) {
   constexpr core::Extent2D extent{128, 96};
   graphics::Device device({.extent = extent, .enableValidation = validation});
@@ -240,6 +327,57 @@ void testCullingShadowsAndDebugLines(bool validation) {
     return pixel.g > 180 && pixel.g > pixel.r * 2 && pixel.g > pixel.b * 2;
   });
   require(greenLineVisible, "DebugDraw3D line geometry must produce visible output pixels");
+}
+
+void testOffscreenRoofShadowWithCascades(bool validation) {
+  constexpr core::Extent2D extent{96, 96};
+  graphics::Device device({.extent = extent, .enableValidation = validation});
+  Renderer renderer(device);
+  setSimpleOutput(renderer, ToneMap::ACES);
+
+  const MeshHandle plane = renderer.createMesh(horizontalPlane(3.0f));
+  const MeshHandle roof = renderer.createMesh(horizontalPlane(1.8f));
+  MaterialDesc groundDesc;
+  groundDesc.baseColor = {0.85f, 0.85f, 0.85f, 1.0f};
+  groundDesc.roughness = 1.0f;
+  const MaterialHandle groundMat = renderer.createMaterial(groundDesc);
+  const MaterialHandle roofMat = renderer.createMaterial(groundDesc);
+
+  Scene scene = blackScene();
+  scene.camera.verticalFovRadians = glm::radians(45.0f);
+  scene.camera.nearPlane = 0.1f;
+  scene.camera.farPlane = 20.0f;
+  scene.lighting.ambientColor = glm::vec3(0.025f);
+  scene.lighting.directional.direction = {0.0f, -1.0f, 0.0f};
+  scene.lighting.directional.color = glm::vec3(1.0f);
+  scene.lighting.directional.intensity = 5.0f;
+  scene.lighting.directional.shadowExtent = 10.0f;
+  scene.lighting.directional.shadowNear = 0.1f;
+  scene.lighting.directional.shadowFar = 20.0f;
+  scene.lighting.directional.shadowMapSize = 256;
+  scene.lighting.directional.shadowCascades = 2;
+  const glm::vec3 groundPoint{0.0f, -1.0f, -4.0f};
+  const glm::vec3 roofCenter{0.0f, 5.0f, -4.0f};
+  const glm::vec4 roofClip =
+      scene.camera.projection(1.0f) * scene.camera.view() * glm::vec4(roofCenter, 1.0f);
+  require(std::abs(roofClip.y / roofClip.w) > 1.0f,
+          "horizontal roof fixture must lie outside the camera frustum");
+
+  scene.objects = {{plane, groundMat, glm::translate(glm::mat4(1.0f), {0.0f, -1.0f, -4.0f})},
+                   {roof, roofMat, glm::translate(glm::mat4(1.0f), roofCenter)}};
+  const auto sample = projectedPixel(scene.camera, extent, groundPoint);
+  renderer.renderFrame(scene);
+  const graphics::Pixel shadowed = pixelAt(device, sample[0], sample[1]);
+  scene.objects.pop_back();
+  renderer.renderFrame(scene);
+  const graphics::Pixel lit = pixelAt(device, sample[0], sample[1]);
+  if (lit.r <= shadowed.r + 15) {
+    throw std::runtime_error(
+        "off-frustum roof shadow comparison failed: lit RGB(" + std::to_string(lit.r) + "," +
+        std::to_string(lit.g) + "," + std::to_string(lit.b) + "), shadowed RGB(" +
+        std::to_string(shadowed.r) + "," + std::to_string(shadowed.g) + "," +
+        std::to_string(shadowed.b) + ")");
+  }
 }
 
 void testToneMappingAndPointHalo(bool validation) {
@@ -400,7 +538,10 @@ void testFrameSlotsResizeAndRelease(bool validation) {
 void run(const char* outputPath, bool validation) {
   testPublicCameraAndBuiltins();
   testDepthAlphaAndLights(validation);
+  testTransparentViewDepthAndZeroScale(validation);
+  testSkinnedMirroredCancellation(validation);
   testCullingShadowsAndDebugLines(validation);
+  testOffscreenRoofShadowWithCascades(validation);
   testToneMappingAndPointHalo(validation);
 #ifdef WYRM_TEST_HAS_RENDER2D
   testRealHudAfterToneMap();

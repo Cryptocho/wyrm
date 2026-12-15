@@ -20,6 +20,7 @@ namespace wyrm::test::assets {
 enum class FixtureKind {
   Nominal,
   AlphaModes,
+  NormalizedShortRotation,
   MissingTexture,
   UnsupportedRequired,
   InvalidIndex,
@@ -50,6 +51,7 @@ struct Accessor final {
   std::size_t count;
   std::string min;
   std::string max;
+  bool normalized = false;
 };
 
 inline std::uint32_t crc32(const std::uint8_t* data, std::size_t size) {
@@ -147,12 +149,13 @@ class GlbBuilder final {
 
   template <typename T>
   std::size_t addAccessor(const std::vector<T>& values, int componentType, std::string type, std::size_t count,
-                          std::string min = {}, std::string max = {}, int target = 34962) {
+                          std::string min = {}, std::string max = {}, int target = 34962,
+                          bool normalized = false) {
     auto data = std::vector<std::uint8_t>{};
     appendRaw(data, values);
     const auto view = addView(std::move(data), target);
     const auto index = accessors_.size();
-    accessors_.push_back({view, componentType, std::move(type), count, std::move(min), std::move(max)});
+    accessors_.push_back({view, componentType, std::move(type), count, std::move(min), std::move(max), normalized});
     return index;
   }
 
@@ -161,6 +164,10 @@ class GlbBuilder final {
   void write(const std::filesystem::path& path, FixtureKind kind) {
     if (kind == FixtureKind::AlphaModes) {
       writeAlphaModes(path);
+      return;
+    }
+    if (kind == FixtureKind::NormalizedShortRotation) {
+      writeNormalizedShortRotation(path);
       return;
     }
     if (kind == FixtureKind::InvalidWeights || kind == FixtureKind::InvalidSkin ||
@@ -338,6 +345,7 @@ class GlbBuilder final {
       const auto& accessor = accessors[i];
       json << R"({"bufferView":)" << accessor.view << R"(,"componentType":)" << accessor.componentType
            << R"(,"count":)" << accessor.count << R"(,"type":")" << accessor.type << '"';
+      if (accessor.normalized) json << R"(,"normalized":true)";
       if (!accessor.min.empty()) json << R"(,"min":)" << accessor.min;
       if (!accessor.max.empty()) json << R"(,"max":)" << accessor.max;
       json << '}';
@@ -369,6 +377,21 @@ class GlbBuilder final {
          << R"({"name":"blend-receiver","mesh":3,"translation":[1.5,0,-3]},)"
          << R"({"name":"blend","mesh":2,"translation":[1,0,-2]}],)"
          << R"("scenes":[{"nodes":[0,1,2,3]}],"scene":0})";
+    writeGlbChunks(path, json.str(), binary_, true);
+  }
+
+  void writeNormalizedShortRotation(const std::filesystem::path& path) {
+    const auto input = addAccessor(std::vector<float>{0.0f, 1.0f}, 5126, "SCALAR", 2, {}, {}, 0);
+    const auto output = addAccessor(std::vector<std::int16_t>{0, 0, 0, 32767,
+                                                               0, 0, 23170, 23170},
+                                   5122, "VEC4", 2, {}, {}, 0, true);
+    std::ostringstream json;
+    json << R"({"asset":{"version":"2.0","generator":"wyrm-normalized-short-rotation-test"},)";
+    emitBufferData(json, binary_.size(), views_, accessors_);
+    json << R"("animations":[{"name":"normalized-short-rotation","samplers":[{"input":)"
+         << input << R"(,"output":)" << output
+         << R"(,"interpolation":"LINEAR"}],"channels":[{"sampler":0,"target":{"node":0,"path":"rotation"}}]}],)"
+         << R"("nodes":[{"name":"rotating-node"}],"scenes":[{"nodes":[0]}],"scene":0})";
     writeGlbChunks(path, json.str(), binary_, true);
   }
 

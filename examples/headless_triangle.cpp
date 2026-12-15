@@ -10,16 +10,6 @@
 #include <string>
 #include <string_view>
 
-#ifndef WYRM_VERTEX_SPIRV_HEADER
-#error WYRM_VERTEX_SPIRV_HEADER must be provided by CMake
-#endif
-#ifndef WYRM_FRAGMENT_SPIRV_HEADER
-#error WYRM_FRAGMENT_SPIRV_HEADER must be provided by CMake
-#endif
-
-#include WYRM_VERTEX_SPIRV_HEADER
-#include WYRM_FRAGMENT_SPIRV_HEADER
-
 namespace {
 
 std::uint32_t parseFrames(std::string_view text) {
@@ -71,8 +61,7 @@ int main(int argc, char** argv) {
 
     constexpr wyrm::core::Extent2D extent{64, 64};
     wyrm::graphics::Device device({.extent = extent, .enableValidation = validation});
-    wyrm::examples::TriangleRenderer triangle(device, wyrm::embedded::WYRM_VERTEX_SPIRV,
-                                             wyrm::embedded::WYRM_FRAGMENT_SPIRV);
+    wyrm::examples::TriangleRenderer triangle(device);
     for (std::uint32_t frame = 0; frame < frames; ++frame) {
       triangle.render();
     }

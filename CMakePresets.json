@@ -67,6 +67,23 @@
         "WYRM_BUILD_DESKTOP": "ON",
         "WYRM_BUILD_GAME_2D": "ON"
       }
+    },
+    {
+      "name": "game-3d",
+      "displayName": "Wyrm 3D game with desktop support",
+      "inherits": "core",
+      "binaryDir": "${sourceDir}/build/game-3d",
+      "cacheVariables": {
+        "WYRM_BUILD_EXAMPLES": "ON",
+        "WYRM_BUILD_2D": "ON",
+        "WYRM_BUILD_3D": "ON",
+        "WYRM_BUILD_UI": "ON",
+        "WYRM_BUILD_ASSETS": "ON",
+        "WYRM_BUILD_AUDIO": "ON",
+        "WYRM_BUILD_PHYSICS3D": "ON",
+        "WYRM_BUILD_DESKTOP": "ON",
+        "WYRM_BUILD_GAME_3D": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -77,7 +94,8 @@
     { "name": "3d", "configurePreset": "3d" },
     { "name": "mixed", "configurePreset": "mixed" },
     { "name": "desktop", "configurePreset": "desktop" },
-    { "name": "game-2d", "configurePreset": "game-2d" }
+    { "name": "game-2d", "configurePreset": "game-2d" },
+    { "name": "game-3d", "configurePreset": "game-3d" }
   ],
   "testPresets": [
     { "name": "core", "configurePreset": "core", "output": { "outputOnFailure": true } },
@@ -87,6 +105,7 @@
     { "name": "3d", "configurePreset": "3d", "output": { "outputOnFailure": true } },
     { "name": "mixed", "configurePreset": "mixed", "output": { "outputOnFailure": true } },
     { "name": "desktop", "configurePreset": "desktop", "output": { "outputOnFailure": true } },
-    { "name": "game-2d", "configurePreset": "game-2d", "output": { "outputOnFailure": true } }
+    { "name": "game-2d", "configurePreset": "game-2d", "output": { "outputOnFailure": true } },
+    { "name": "game-3d", "configurePreset": "game-3d", "output": { "outputOnFailure": true } }
   ]
 }

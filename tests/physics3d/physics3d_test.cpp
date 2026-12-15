@@ -106,6 +106,42 @@ void safeRemovalAndMotion() {
   const auto moved = world.transform(moving);
   require(moved && near(moved->position.x, 3.0f) && near(moved->position.y, 1.0f),
           "kinematic body missed its target");
+
+  PhysicsWorld3D grounded;
+  BodyDef ground;
+  ground.type = BodyType::Static;
+  ground.shape = BoxShape{{10.0f, 0.5f, 10.0f}};
+  ground.transform.position.y = -0.5f;
+  require(static_cast<bool>(grounded.createBody(ground)),
+          "fixed-rotation ground creation failed");
+
+  BodyDef upright;
+  upright.type = BodyType::Dynamic;
+  upright.shape = CapsuleShape{0.35f, 0.65f};
+  upright.transform.position.y = 1.0f;
+  upright.fixedRotation = true;
+  const BodyId uprightBody = grounded.createBody(upright);
+  require(static_cast<bool>(uprightBody), "fixed-rotation body creation failed");
+  for (int step = 0; step < 60; ++step) {
+    const auto current = grounded.transform(uprightBody);
+    require(current.has_value(), "fixed-rotation body pose unavailable");
+    require(grounded.setLinearVelocity(uprightBody, {1.0f, 0.0f, 0.0f}),
+            "fixed-rotation steering failed");
+    require(grounded.applyImpulse(
+                uprightBody, {0.1f, 0.0f, 0.0f},
+                {current->position.x, current->position.y + 0.5f,
+                 current->position.z}),
+            "fixed-rotation off-center impulse failed");
+    grounded.step(1.0f / 60.0f);
+  }
+  const auto uprightPose = grounded.transform(uprightBody);
+  require(uprightPose && std::abs(uprightPose->rotation.x) < 1.0e-3f &&
+              std::abs(uprightPose->rotation.y) < 1.0e-3f &&
+              std::abs(uprightPose->rotation.z) < 1.0e-3f &&
+              std::abs(uprightPose->rotation.w - 1.0f) < 1.0e-3f,
+          "fixedRotation body tipped under steering and off-center impulses");
+  require(glm::length(grounded.angularVelocity(uprightBody)) < 1.0e-3f,
+          "fixedRotation body retained angular velocity");
 }
 
 void layersQueriesAndSweep() {

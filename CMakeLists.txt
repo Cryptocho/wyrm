@@ -31,6 +31,7 @@ option(WYRM_BUILD_AUDIO "Build the optional audio module" OFF)
 option(WYRM_BUILD_PHYSICS2D "Build the optional 2D physics module" OFF)
 option(WYRM_BUILD_PHYSICS3D "Build the optional 3D physics module" OFF)
 option(WYRM_BUILD_GAME_2D "Build the optional 2D game example" OFF)
+option(WYRM_BUILD_GAME_3D "Build the optional 3D game example" OFF)
 option(WYRM_BUILD_EXAMPLES "Build selected Wyrm examples" ${_WYRM_STANDALONE})
 option(WYRM_ENABLE_VALIDATION "Use Vulkan validation by default in examples" OFF)
 
@@ -111,7 +112,7 @@ if(WYRM_BUILD_IMGUI)
 endif()
 
 set(_WYRM_CJK_FONT "")
-if((WYRM_BUILD_GAME_2D AND WYRM_BUILD_EXAMPLES) OR
+if(((WYRM_BUILD_GAME_2D OR WYRM_BUILD_GAME_3D) AND WYRM_BUILD_EXAMPLES) OR
    (_WYRM_STANDALONE AND BUILD_TESTING AND
      (WYRM_BUILD_2D OR WYRM_BUILD_MIXED OR WYRM_BUILD_UI)))
   set(_WYRM_CJK_FONT "${WYRM_FONT}")
@@ -133,20 +134,23 @@ if((WYRM_BUILD_GAME_2D AND WYRM_BUILD_EXAMPLES) OR
 endif()
 
 if(WYRM_BUILD_HEADLESS AND (WYRM_BUILD_EXAMPLES OR (_WYRM_STANDALONE AND BUILD_TESTING)))
-  add_library(wyrm_headless_shaders INTERFACE)
-  wyrm_compile_slang_shader(wyrm_headless_shaders "${_WYRM_SOURCE_DIR}/shaders/triangle.slang"
+  add_library(wyrm_example_triangle STATIC "${_WYRM_SOURCE_DIR}/examples/triangle.cpp")
+  target_compile_features(wyrm_example_triangle PUBLIC cxx_std_20)
+  target_include_directories(wyrm_example_triangle PUBLIC
+    "$<BUILD_INTERFACE:${_WYRM_SOURCE_DIR}/examples>")
+  target_link_libraries(wyrm_example_triangle PUBLIC wyrm::graphics)
+  wyrm_add_lvk_access(wyrm_example_triangle)
+  wyrm_enable_warnings(wyrm_example_triangle)
+  wyrm_compile_slang_shader(wyrm_example_triangle "${_WYRM_SOURCE_DIR}/shaders/triangle.slang"
     vertexMain vertex WYRM_VERTEX_SPIRV)
-  wyrm_compile_slang_shader(wyrm_headless_shaders "${_WYRM_SOURCE_DIR}/shaders/triangle.slang"
+  wyrm_compile_slang_shader(wyrm_example_triangle "${_WYRM_SOURCE_DIR}/shaders/triangle.slang"
     fragmentMain fragment WYRM_FRAGMENT_SPIRV)
 
   if(WYRM_BUILD_EXAMPLES)
     add_executable(wyrm_headless "${_WYRM_SOURCE_DIR}/examples/headless_triangle.cpp")
     add_executable(wyrm::headless ALIAS wyrm_headless)
     target_compile_features(wyrm_headless PRIVATE cxx_std_20)
-    target_include_directories(wyrm_headless PRIVATE "${_WYRM_SOURCE_DIR}/examples")
-    target_sources(wyrm_headless PRIVATE "${_WYRM_SOURCE_DIR}/examples/triangle.cpp")
-    target_link_libraries(wyrm_headless PRIVATE wyrm::graphics wyrm_headless_shaders)
-    wyrm_add_lvk_access(wyrm_headless)
+    target_link_libraries(wyrm_headless PRIVATE wyrm_example_triangle)
     wyrm_set_default_validation(wyrm_headless)
     wyrm_enable_warnings(wyrm_headless)
   endif()
@@ -178,37 +182,74 @@ if(WYRM_BUILD_EXAMPLES AND WYRM_BUILD_MIXED)
   wyrm_add_showcase(wyrm_showcase_mixed "mixed")
 endif()
 
-if(WYRM_BUILD_GAME_2D AND WYRM_BUILD_EXAMPLES)
-  foreach(_required_target IN ITEMS wyrm::render2d wyrm::ui wyrm::physics2d wyrm::audio)
+function(wyrm_add_game target alias build_option)
+  cmake_parse_arguments(PARSE_ARGV 3 GAME "" "" "SOURCES;MODULES")
+  foreach(_required_target IN LISTS GAME_MODULES)
     if(NOT TARGET "${_required_target}")
       message(FATAL_ERROR
-        "WYRM_BUILD_GAME_2D requires ${_required_target}; enable the matching Wyrm module")
+        "${build_option} requires ${_required_target}; enable the matching Wyrm module")
     endif()
   endforeach()
 
-  add_executable(wyrm_game_2d "${_WYRM_SOURCE_DIR}/examples/game_2d.cpp")
-  add_executable(wyrm::game_2d ALIAS wyrm_game_2d)
-  target_compile_features(wyrm_game_2d PRIVATE cxx_std_20)
-  target_include_directories(wyrm_game_2d PRIVATE "${_WYRM_SOURCE_DIR}/examples")
-  target_link_libraries(wyrm_game_2d PRIVATE
-    wyrm::render2d wyrm::ui wyrm::physics2d wyrm::audio)
+  add_executable("${target}" ${GAME_SOURCES})
+  add_executable("${alias}" ALIAS "${target}")
+  target_compile_features("${target}" PRIVATE cxx_std_20)
+  target_include_directories("${target}" PRIVATE "${_WYRM_SOURCE_DIR}/examples")
+  target_link_libraries("${target}" PRIVATE ${GAME_MODULES})
   if(WYRM_BUILD_DESKTOP)
-    target_compile_definitions(wyrm_game_2d PRIVATE WYRM_GAME_DESKTOP=1)
-    target_link_libraries(wyrm_game_2d PRIVATE wyrm::platform)
+    target_compile_definitions("${target}" PRIVATE WYRM_GAME_DESKTOP=1)
+    target_link_libraries("${target}" PRIVATE wyrm::platform)
   endif()
   if(_WYRM_CJK_FONT)
-    target_compile_definitions(wyrm_game_2d PRIVATE
+    target_compile_definitions("${target}" PRIVATE
       "WYRM_EXAMPLE_FONT=\"${_WYRM_CJK_FONT}\"")
   endif()
-  add_custom_command(TARGET wyrm_game_2d POST_BUILD
-    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:wyrm_game_2d>/data"
+  wyrm_set_default_validation("${target}")
+  wyrm_enable_warnings("${target}")
+endfunction()
+
+if(WYRM_BUILD_GAME_2D AND WYRM_BUILD_EXAMPLES)
+  wyrm_add_game(wyrm_game_2d wyrm::game_2d WYRM_BUILD_GAME_2D
+    SOURCES "${_WYRM_SOURCE_DIR}/examples/game_2d.cpp"
+    MODULES wyrm::render2d wyrm::ui wyrm::physics2d wyrm::audio)
+endif()
+
+if(WYRM_BUILD_GAME_3D AND WYRM_BUILD_EXAMPLES)
+  wyrm_add_game(wyrm_game_3d wyrm::game_3d WYRM_BUILD_GAME_3D
+    SOURCES
+      "${_WYRM_SOURCE_DIR}/examples/game_3d.cpp"
+      "${_WYRM_SOURCE_DIR}/examples/bell_view.cpp"
+    MODULES
+      wyrm::render2d wyrm::ui wyrm::render3d wyrm::assets wyrm::physics3d wyrm::audio)
+endif()
+
+if(TARGET wyrm_game_2d OR TARGET wyrm_game_3d)
+  if(TARGET wyrm_game_2d)
+    set(_wyrm_game_data_dir "$<TARGET_FILE_DIR:wyrm_game_2d>/data")
+  else()
+    set(_wyrm_game_data_dir "$<TARGET_FILE_DIR:wyrm_game_3d>/data")
+  endif()
+  set(_wyrm_game_data_commands
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_wyrm_game_data_dir}"
     COMMAND "${CMAKE_COMMAND}" -E copy_directory
-      "${_WYRM_SOURCE_DIR}/examples/data/moon" "$<TARGET_FILE_DIR:wyrm_game_2d>/data/moon"
-    COMMAND "${CMAKE_COMMAND}" -E copy_directory
-      "${_WYRM_SOURCE_DIR}/examples/data/sound" "$<TARGET_FILE_DIR:wyrm_game_2d>/data/sound"
-    VERBATIM)
-  wyrm_set_default_validation(wyrm_game_2d)
-  wyrm_enable_warnings(wyrm_game_2d)
+      "${_WYRM_SOURCE_DIR}/examples/data/sound" "${_wyrm_game_data_dir}/sound")
+  if(TARGET wyrm_game_2d)
+    list(APPEND _wyrm_game_data_commands
+      COMMAND "${CMAKE_COMMAND}" -E copy_directory
+        "${_WYRM_SOURCE_DIR}/examples/data/moon" "${_wyrm_game_data_dir}/moon")
+  endif()
+  if(TARGET wyrm_game_3d)
+    list(APPEND _wyrm_game_data_commands
+      COMMAND "${CMAKE_COMMAND}" -E copy_directory
+        "${_WYRM_SOURCE_DIR}/examples/data/bell" "${_wyrm_game_data_dir}/bell")
+  endif()
+  add_custom_target(wyrm_game_data ${_wyrm_game_data_commands} VERBATIM)
+  if(TARGET wyrm_game_2d)
+    add_dependencies(wyrm_game_2d wyrm_game_data)
+  endif()
+  if(TARGET wyrm_game_3d)
+    add_dependencies(wyrm_game_3d wyrm_game_data)
+  endif()
 endif()
 
 if(_WYRM_STANDALONE AND BUILD_TESTING)

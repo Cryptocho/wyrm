@@ -3,12 +3,12 @@
 #include <wyrm/assets.hpp>
 #include <wyrm/graphics/device.hpp>
 #include <wyrm/render3d.hpp>
+#include <wyrm/render3d/animation.hpp>
 
 #include <glm/gtc/matrix_inverse.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -128,7 +128,7 @@ std::size_t pixelIndex(glm::vec3 world, const wyrm::render3d::Camera& camera, wy
   const glm::mat4 viewProjection = camera.projection(static_cast<float>(extent.width) / extent.height) * camera.view();
   const glm::vec4 clip = viewProjection * glm::vec4(world, 1.0f);
   const float x = (clip.x / clip.w * 0.5f + 0.5f) * static_cast<float>(extent.width);
-  const float y = (1.0f - clip.y / clip.w) * 0.5f * static_cast<float>(extent.height);
+  const float y = (clip.y / clip.w * 0.5f + 0.5f) * static_cast<float>(extent.height);
   const auto px = static_cast<std::uint32_t>(std::clamp(std::floor(x), 0.0f, static_cast<float>(extent.width - 1)));
   const auto py = static_cast<std::uint32_t>(std::clamp(std::floor(y), 0.0f, static_cast<float>(extent.height - 1)));
   return static_cast<std::size_t>(py) * extent.width + px;
@@ -245,6 +245,26 @@ void checkInstancedParent(const std::filesystem::path& path) {
           "child transform must accumulate through mirrored/nonuniform parent exactly once");
 }
 
+void checkNormalizedShortRotation(const std::filesystem::path& path) {
+  const ModelData model = wyrm::assets::loadGlb(path);
+  require(model.animations.size() == 1 && model.animations.front().channels.size() == 1,
+          "normalized SHORT rotation fixture must import one typed animation channel");
+  const auto& clip = model.animations.front();
+  const auto& channel = clip.channels.front();
+  require(channel.path == wyrm::render3d::AnimationPath::Rotation &&
+              channel.interpolation == wyrm::render3d::AnimationInterpolation::Linear &&
+              channel.keys.size() == 2 && close(clip.duration, 1.0f),
+          "normalized SHORT quaternion keys must retain the rotation channel timing and interpolation");
+  require(close(channel.keys[0].value.w, 1.0f, 0.002f) &&
+              close(channel.keys[1].value.z, 0.7071f, 0.002f) &&
+              close(channel.keys[1].value.w, 0.7071f, 0.002f),
+          "normalized SHORT quaternion output must decode into glTF XYZW float components");
+  const auto halfway = wyrm::render3d::sampleAnimation(model.skeleton, clip, 0.5f);
+  const auto rotation = halfway.localTransforms.at(0).rotation;
+  require(close(rotation.z, 0.382683f, 0.003f) && close(rotation.w, 0.92388f, 0.003f),
+          "sampling the imported normalized SHORT channel must slerp to the halfway quaternion");
+}
+
 void checkHardEdge(const std::filesystem::path& path) {
   const ModelData model = wyrm::assets::loadGlb(path);
   const auto& vertices = nodeMesh(model, nodeIndex(model, "hard-edge-node"));
@@ -304,9 +324,9 @@ void checkTextureRender(Renderer& renderer, Device& device, const ModelData& mod
   setEffectsOff(settings);
   renderer.setSettings(settings);
   renderer.renderFrame(scene);
-  const Pixel pngGreen = sampleAt(device, scene, {0.64f, -0.1f, -3.0f});
-  const Pixel pngRed = sampleAt(device, scene, {1.18f, -0.1f, -3.0f});
-  const Pixel jpegGreen = sampleAt(device, scene, {-0.78f, -0.1f, -3.0f});
+  const Pixel pngGreen = sampleAt(device, scene, {0.64f, 0.1f, -3.0f});
+  const Pixel pngRed = sampleAt(device, scene, {1.18f, 0.1f, -3.0f});
+  const Pixel jpegGreen = sampleAt(device, scene, {-0.78f, 0.1f, -3.0f});
   requireDominant(pngGreen, 'g', "actual GLB render must sample the PNG green UV texel");
   requireDominant(pngRed, 'r', "actual mirrored GLB render must sample the PNG red UV texel");
   requireDominant(jpegGreen, 'g', "actual GLB render must sample the embedded JPEG UV texel");
@@ -331,13 +351,13 @@ void checkMirroredUvTangentRender(Renderer& renderer, Device& device,
   setEffectsOff(settings);
   renderer.setSettings(settings);
   renderer.renderFrame(scene);
-  const Pixel mappedFirst = sampleAt(device, scene, {-0.3f, -0.2f, -3.0f});
-  const Pixel mappedSecond = sampleAt(device, scene, {0.3f, 0.2f, -3.0f});
+  const Pixel mappedFirst = sampleAt(device, scene, {-0.3f, 0.2f, -3.0f});
+  const Pixel mappedSecond = sampleAt(device, scene, {0.3f, -0.2f, -3.0f});
 
   scene.objects = flat.objects;
   renderer.renderFrame(scene);
-  const Pixel flatFirst = sampleAt(device, scene, {-0.3f, -0.2f, -3.0f});
-  const Pixel flatSecond = sampleAt(device, scene, {0.3f, 0.2f, -3.0f});
+  const Pixel flatFirst = sampleAt(device, scene, {-0.3f, 0.2f, -3.0f});
+  const Pixel flatSecond = sampleAt(device, scene, {0.3f, -0.2f, -3.0f});
   require(pixelDistance(mappedFirst, flatFirst) > 12 || pixelDistance(mappedSecond, flatSecond) > 12,
           "mirrored UV normal map must change lit pixels vs no normal texture" +
               pixelValues(mappedFirst) + pixelValues(mappedSecond));
@@ -415,12 +435,15 @@ void run() {
     const auto hardEdge = fixtureDir / "missing-normal-hard-edge.glb";
     const auto mirroredUv = fixtureDir / "mirrored-uv-seam.glb";
     const auto alphaModes = fixtureDir / "alpha-modes.glb";
+    const auto shortRotation = fixtureDir / "normalized-short-rotation.glb";
     wyrm::test::assets::GlbBuilder{}.write(instances, FixtureKind::InstancedParent);
     wyrm::test::assets::GlbBuilder{}.write(nestedExtension, FixtureKind::NestedRequiredExtension);
     wyrm::test::assets::GlbBuilder{}.write(hardEdge, FixtureKind::HardEdge);
     wyrm::test::assets::GlbBuilder{}.write(mirroredUv, FixtureKind::MirroredUv);
     wyrm::test::assets::GlbBuilder{}.write(alphaModes, FixtureKind::AlphaModes);
+    wyrm::test::assets::GlbBuilder{}.write(shortRotation, FixtureKind::NormalizedShortRotation);
     checkInstancedParent(instances);
+    checkNormalizedShortRotation(shortRotation);
     checkHardEdge(hardEdge);
     checkMirroredUvTangents(mirroredUv);
     require(wyrm::assets::loadGlb(nestedExtension).nodes.size() == 1,

@@ -3,6 +3,7 @@
 #include <wyrm/render3d.hpp>
 #include <wyrm/render3d/animation.hpp>
 
+#include <glm/gtc/matrix_inverse.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <algorithm>
@@ -15,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -114,7 +116,7 @@ std::optional<std::size_t> projectPixel(const wyrm::render3d::Camera& camera,
                          camera.view() * glm::vec4(point, 1.0f);
   if (!(clip.w > 0.0f && std::isfinite(clip.w))) return std::nullopt;
   const float x = (clip.x / clip.w * 0.5f + 0.5f) * static_cast<float>(extent.width);
-  const float y = (1.0f - clip.y / clip.w) * 0.5f * static_cast<float>(extent.height);
+  const float y = (clip.y / clip.w * 0.5f + 0.5f) * static_cast<float>(extent.height);
   if (!(x >= 0.0f && x < extent.width && y >= 0.0f && y < extent.height)) return std::nullopt;
   return static_cast<std::size_t>(y) * extent.width + static_cast<std::size_t>(x);
 }
@@ -177,6 +179,141 @@ void validateCpuModel(const ModelData& model, std::size_t run, std::size_t idle)
           "runner GLB must import weighted vertex attributes on a skinned primitive");
 }
 
+float matrixDistance(const glm::mat4& a, const glm::mat4& b) {
+  float maximum = 0.0f;
+  for (int column = 0; column < 4; ++column) {
+    for (int row = 0; row < 4; ++row) {
+      maximum = std::max(maximum, std::abs(a[column][row] - b[column][row]));
+    }
+  }
+  return maximum;
+}
+
+struct SkinnedNode final {
+  std::uint32_t node = 0;
+  std::uint32_t skin = wyrm::assets::kNoIndex;
+};
+
+SkinnedNode findOneSidedSkinnedNode(const ModelData& model) {
+  for (std::uint32_t nodeIndex = 0; nodeIndex < model.nodes.size(); ++nodeIndex) {
+    for (const auto& instance : model.nodes[nodeIndex].primitives) {
+      if (instance.skin == wyrm::assets::kNoIndex) continue;
+      const auto& primitive = model.primitives.at(instance.primitive);
+      if (!model.materials.at(primitive.material).doubleSided) {
+        return {nodeIndex, instance.skin};
+      }
+    }
+  }
+  throw std::runtime_error("runner GLB must provide a one-sided skinned draw for mirrored-palette coverage");
+}
+
+ModelData mirroredMeshInstance(const ModelData& model, const SkinnedNode& source,
+                               std::uint32_t& mirroredNodeIndex) {
+  ModelData mirrored = model;
+  auto meshNode = model.nodes.at(source.node);
+  meshNode.name = "mirrored-skin-instance";
+  auto meshRest = model.skeleton.nodes.at(source.node);
+  meshRest.parent = -1;
+  const float scaleX = std::abs(meshRest.rest.scale.x);
+  meshRest.rest.scale.x = scaleX > 1.0e-5f ? -scaleX : -1.0f;
+
+  mirroredNodeIndex = static_cast<std::uint32_t>(mirrored.nodes.size());
+  mirrored.nodes.push_back(std::move(meshNode));
+  mirrored.skeleton.nodes.push_back(meshRest);
+  mirrored.sceneRoots = {mirroredNodeIndex};
+  return mirrored;
+}
+
+void checkMirroredPaletteCancellation(const ModelData& model, const ModelData& mirrored,
+                                     const SkinnedNode& source, std::uint32_t mirroredNodeIndex) {
+  const AnimationClip restClip{};
+  const SkeletonPose originalPose = wyrm::render3d::sampleAnimation(model.skeleton, restClip, 0.0f);
+  const SkeletonPose mirroredPose = wyrm::render3d::sampleAnimation(mirrored.skeleton, restClip, 0.0f);
+  const auto& skin = model.skeleton.skins.at(source.skin);
+  for (const std::uint32_t joint : skin.joints) {
+    require(matrixDistance(originalPose.nodeWorldMatrices.at(joint),
+                           mirroredPose.nodeWorldMatrices.at(joint)) < 1.0e-5f,
+            "mirroring the mesh node must leave actor joint world matrices unchanged");
+  }
+
+  const auto originalPalette =
+      wyrm::render3d::jointPalette(model.skeleton, originalPose, source.skin, source.node);
+  const auto mirroredPalette =
+      wyrm::render3d::jointPalette(mirrored.skeleton, mirroredPose, source.skin, mirroredNodeIndex);
+  require(originalPalette.size() == mirroredPalette.size() && !originalPalette.empty(),
+          "mirrored and original mesh instances must retain matching skin palettes");
+  require(glm::determinant(glm::mat3(mirroredPose.nodeWorldMatrices.at(mirroredNodeIndex))) < 0.0f,
+          "mirrored mesh node must have negative world determinant");
+  for (std::size_t joint = 0; joint < originalPalette.size(); ++joint) {
+    const glm::mat4 originalMeshLocalJoint =
+        originalPose.nodeWorldMatrices.at(source.node) * originalPalette[joint];
+    const glm::mat4 mirroredMeshLocalJoint =
+        mirroredPose.nodeWorldMatrices.at(mirroredNodeIndex) * mirroredPalette[joint];
+    require(matrixDistance(originalMeshLocalJoint, mirroredMeshLocalJoint) < 2.0e-4f,
+            "inverse mesh-node transform in the palette must cancel the mirrored mesh transform");
+  }
+}
+
+struct ScreenRect final {
+  std::uint32_t left = 0;
+  std::uint32_t top = 0;
+  std::uint32_t right = 0;
+  std::uint32_t bottom = 0;
+};
+
+ScreenRect projectedBounds(const Bounds& bounds, const glm::mat4& world,
+                           const wyrm::render3d::Camera& camera, wyrm::core::Extent2D extent) {
+  float minimumX = static_cast<float>(extent.width);
+  float minimumY = static_cast<float>(extent.height);
+  float maximumX = 0.0f;
+  float maximumY = 0.0f;
+  bool found = false;
+  const glm::mat4 viewProjection =
+      camera.projection(static_cast<float>(extent.width) / extent.height) * camera.view();
+  for (int corner = 0; corner < 8; ++corner) {
+    const glm::vec3 local{
+        (corner & 1) ? bounds.maximum.x : bounds.minimum.x,
+        (corner & 2) ? bounds.maximum.y : bounds.minimum.y,
+        (corner & 4) ? bounds.maximum.z : bounds.minimum.z};
+    const glm::vec4 clip = viewProjection * world * glm::vec4(local, 1.0f);
+    if (!(clip.w > 0.0f && std::isfinite(clip.w))) continue;
+    const float x = (clip.x / clip.w * 0.5f + 0.5f) * static_cast<float>(extent.width);
+    const float y = (clip.y / clip.w * 0.5f + 0.5f) * static_cast<float>(extent.height);
+    minimumX = std::min(minimumX, x);
+    maximumX = std::max(maximumX, x);
+    minimumY = std::min(minimumY, y);
+    maximumY = std::max(maximumY, y);
+    found = true;
+  }
+  require(found, "mirrored runner bounds must project in front of the camera");
+  const auto clampX = [&](float value) {
+    return static_cast<std::uint32_t>(std::clamp(value, 0.0f, static_cast<float>(extent.width - 1)));
+  };
+  const auto clampY = [&](float value) {
+    return static_cast<std::uint32_t>(std::clamp(value, 0.0f, static_cast<float>(extent.height - 1)));
+  };
+  return {clampX(std::floor(minimumX)), clampY(std::floor(minimumY)),
+          clampX(std::ceil(maximumX)), clampY(std::ceil(maximumY))};
+}
+
+int pixelDistance(Pixel a, Pixel b) {
+  return std::abs(static_cast<int>(a.r) - static_cast<int>(b.r)) +
+         std::abs(static_cast<int>(a.g) - static_cast<int>(b.g)) +
+         std::abs(static_cast<int>(a.b) - static_cast<int>(b.b));
+}
+
+bool oneSidedGeometryVisible(const std::vector<Pixel>& frame, const std::vector<Pixel>& receiverOnly,
+                             ScreenRect rect, wyrm::core::Extent2D extent) {
+  const std::uint32_t bodyBottom = rect.top + (rect.bottom - rect.top) * 4u / 5u;
+  for (std::uint32_t y = rect.top; y <= bodyBottom; ++y) {
+    for (std::uint32_t x = rect.left; x <= rect.right; ++x) {
+      const std::size_t pixel = static_cast<std::size_t>(y) * extent.width + x;
+      if (pixelDistance(frame.at(pixel), receiverOnly.at(pixel)) > 18) return true;
+    }
+  }
+  return false;
+}
+
 std::vector<Pixel> renderPose(Renderer& renderer, Device& device,
                               wyrm::assets::UploadedModel& uploaded,
                               std::size_t clip, float time, const glm::mat4& world,
@@ -196,6 +333,10 @@ void run(const std::filesystem::path& modelPath, bool validation) {
   validateCpuModel(model, runClip, idleClip);
   const Bounds bounds = modelBounds(model);
   const glm::mat4 world = actorWorld(bounds);
+  const SkinnedNode skinnedNode = findOneSidedSkinnedNode(model);
+  std::uint32_t mirroredNodeIndex = 0;
+  const ModelData mirroredModel = mirroredMeshInstance(model, skinnedNode, mirroredNodeIndex);
+  checkMirroredPaletteCancellation(model, mirroredModel, skinnedNode, mirroredNodeIndex);
 
   constexpr wyrm::core::Extent2D extent{320, 240};
   Device device({.extent = extent, .enableValidation = validation});
@@ -291,6 +432,13 @@ void run(const std::filesystem::path& modelPath, bool validation) {
   require(shadowed, "animated runner must cast a real directional shadow onto its receiver");
   require(dynamicShadowMoved,
           "runner animation at distinct times must move its shadow across the receiver pixels");
+
+  auto mirroredUploaded = wyrm::assets::uploadModel(renderer, mirroredModel);
+  const std::vector<Pixel> mirroredFrame = renderPose(renderer, device, mirroredUploaded, runClip, 0.0f,
+                                                       world, ground, scene);
+  const ScreenRect actorRect = projectedBounds(bounds, world, scene.camera, extent);
+  require(oneSidedGeometryVisible(mirroredFrame, receiverOnly, actorRect, extent),
+          "one-sided runner geometry must remain visible when its mesh node is mirrored");
 
   const auto idlePose = wyrm::render3d::sampleAnimation(model.skeleton, model.animations.at(idleClip),
                                                         model.animations.at(idleClip).duration * 0.31f, true);

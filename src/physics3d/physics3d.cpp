@@ -801,6 +801,11 @@ BodyId PhysicsWorld3D::createBody(const BodyDef& definition) {
   bodySettings.mAngularDamping = std::max(0.0f, definition.angularDamping);
   bodySettings.mIsSensor = definition.isSensor;
   bodySettings.mAllowSleeping = definition.allowSleep;
+  if (definition.fixedRotation) {
+    bodySettings.mAllowedDOFs = JPH::EAllowedDOFs::TranslationX |
+                                JPH::EAllowedDOFs::TranslationY |
+                                JPH::EAllowedDOFs::TranslationZ;
+  }
 
   JPH::BodyInterface& bodyInterface = impl_->system.GetBodyInterface();
   JPH::Body* body = bodyInterface.CreateBody(bodySettings);

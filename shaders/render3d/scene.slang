@@ -38,6 +38,29 @@ float4x4 skinMatrix(FrameData frame, ObjectData object, VertexInput input) {
     return totalWeight > 1.0e-6 ? result / totalWeight : float4x4(1.0);
 }
 
+float3 skinNormal(float4x4 skin, float3 normal) {
+    float3x3 linear = (float3x3)skin;
+    float3 axisX = mul(linear, float3(1.0, 0.0, 0.0));
+    float3 axisY = mul(linear, float3(0.0, 1.0, 0.0));
+    float3 axisZ = mul(linear, float3(0.0, 0.0, 1.0));
+    float3 cofactorX = cross(axisY, axisZ);
+    float3 cofactorY = cross(axisZ, axisX);
+    float3 cofactorZ = cross(axisX, axisY);
+    float determinant = dot(axisX, cofactorX);
+    bool nonsingular = isfinite(determinant) && abs(determinant) > 1.0e-8;
+    float safeAbsDeterminant = max(isfinite(determinant) ? abs(determinant) : 0.0, 1.0e-8);
+    float determinantSign = determinant < 0.0 ? -1.0 : 1.0;
+    float3 inverseTransposeNormal =
+        (cofactorX * normal.x + cofactorY * normal.y + cofactorZ * normal.z) *
+        (determinantSign / safeAbsDeterminant);
+    float3 fallback = mul(linear, normal);
+    float fallbackLengthSquared = dot(fallback, fallback);
+    fallback = fallbackLengthSquared > 1.0e-8
+                   ? fallback * rsqrt(fallbackLengthSquared)
+                   : normal;
+    return select(nonsingular, inverseTransposeNormal, fallback);
+}
+
 float materialAlpha(FrameData frame, ObjectData object, float2 texCoord) {
     float alpha = object.baseColor.a;
     if (object.textureIds.x != 0xffffffffu) {
@@ -64,7 +87,7 @@ VertexOutput scene_vertex(VertexInput input) {
     if (object.extraTextureIds.z != 0u) {
         float4x4 skin = skinMatrix(frame, object, input);
         localPosition = mul(skin, localPosition);
-        localNormal = mul((float3x3)skin, localNormal);
+        localNormal = skinNormal(skin, localNormal);
         localTangent = mul((float3x3)skin, localTangent);
     }
     float4 world = mul(object.model, localPosition);
@@ -250,7 +273,7 @@ PrepassOutput prepass_vertex(VertexInput input) {
     if (object.extraTextureIds.z != 0u) {
         float4x4 skin = skinMatrix(frame, object, input);
         localPosition = mul(skin, localPosition);
-        localNormal = mul((float3x3)skin, localNormal);
+        localNormal = skinNormal(skin, localNormal);
         localTangent = mul((float3x3)skin, localTangent);
     }
     float4 world = mul(object.model, localPosition);

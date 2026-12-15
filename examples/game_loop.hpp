@@ -229,7 +229,7 @@ int runDesktop(Game& game, wyrm::graphics::Device& device, wyrm::audio::AudioDev
 }  // namespace detail
 
 template <class Game>
-int run(int argc, char** argv, const char* title) {
+int run(int argc, char** argv, const char* title, float fontPixelHeight = 24.0f) {
   try {
 #ifndef WYRM_GAME_DESKTOP
     (void)title;
@@ -277,7 +277,7 @@ int run(int argc, char** argv, const char* title) {
     const auto fontPath = detail::configuredFont(options);
     if (fontPath) {
       try {
-        font.emplace(wyrm::render2d::Font::load(*device, *fontPath, 24.0f));
+        font.emplace(wyrm::render2d::Font::load(*device, *fontPath, fontPixelHeight));
       } catch (const std::exception& error) {
         if (!options.font.empty())
           throw std::runtime_error("could not load requested font '" + fontPath->string() +

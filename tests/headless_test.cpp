@@ -9,16 +9,6 @@
 #include <string_view>
 #include <vector>
 
-#ifndef WYRM_VERTEX_SPIRV_HEADER
-#error WYRM_VERTEX_SPIRV_HEADER must be provided by CMake
-#endif
-#ifndef WYRM_FRAGMENT_SPIRV_HEADER
-#error WYRM_FRAGMENT_SPIRV_HEADER must be provided by CMake
-#endif
-
-#include WYRM_VERTEX_SPIRV_HEADER
-#include WYRM_FRAGMENT_SPIRV_HEADER
-
 namespace {
 
 using wyrm::graphics::Pixel;
@@ -36,8 +26,7 @@ void require(bool condition, std::string_view message) {
 std::vector<Pixel> renderAndCheck(bool validation) {
   constexpr wyrm::core::Extent2D extent{64, 64};
   wyrm::graphics::Device device({.extent = extent, .enableValidation = validation});
-  wyrm::examples::TriangleRenderer triangle(device, wyrm::embedded::WYRM_VERTEX_SPIRV,
-                                           wyrm::embedded::WYRM_FRAGMENT_SPIRV);
+  wyrm::examples::TriangleRenderer triangle(device);
   triangle.render();
   const auto pixels = device.pixels();
   const Pixel foreground = pixels[(extent.height / 2) * extent.width + extent.width / 2];

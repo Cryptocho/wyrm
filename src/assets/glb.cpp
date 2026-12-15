@@ -1171,9 +1171,20 @@ struct Importer final {
                                         sourcePath, "animation input", clip.name);
         const auto& values = getAccessor(gltf, sampler.outputAccessor, valueType,
                                          sourcePath, "animation output", clip.name);
-        if (input.componentType != fastgltf::ComponentType::Float || input.normalized ||
-            values.componentType != fastgltf::ComponentType::Float || values.normalized) {
-          fail(sourcePath, "animations", "animation input/output accessors must use unnormalized FLOAT data", clip.name);
+        const bool floatInput =
+            input.componentType == fastgltf::ComponentType::Float && !input.normalized;
+        const bool floatOutput =
+            values.componentType == fastgltf::ComponentType::Float && !values.normalized;
+        const bool normalizedRotationOutput =
+            path == render3d::AnimationPath::Rotation && values.normalized &&
+            (values.componentType == fastgltf::ComponentType::Byte ||
+             values.componentType == fastgltf::ComponentType::UnsignedByte ||
+             values.componentType == fastgltf::ComponentType::Short ||
+             values.componentType == fastgltf::ComponentType::UnsignedShort);
+        if (!floatInput || (!floatOutput && !normalizedRotationOutput)) {
+          fail(sourcePath, "animations",
+               "animation times must use unnormalized FLOAT and outputs must be FLOAT or normalized integer rotations",
+               clip.name);
         }
         if (input.count == 0) fail(sourcePath, "animations", "animation sampler has no keyframes", clip.name);
         const std::size_t valuesPerKey =

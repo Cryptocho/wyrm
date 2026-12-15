@@ -360,7 +360,16 @@ void prepareDraws(const Scene& scene, const graphics::Device& device,
       scene.objects.size() > std::numeric_limits<std::size_t>::max() / sizeof(gpu::ObjectData)) {
     throw std::invalid_argument("scene has too many renderable objects for the object buffer");
   }
-  if (!finite(scene.camera.position)) throw std::invalid_argument("render3d camera position must be finite");
+  if (!finite(scene.camera.position) || !finite(scene.camera.target)) {
+    throw std::invalid_argument("render3d camera position and target must be finite");
+  }
+  const glm::dvec3 cameraPosition(scene.camera.position);
+  const glm::dvec3 forward = glm::dvec3(scene.camera.target) - cameraPosition;
+  const double forwardLength = glm::length(forward);
+  if (!std::isfinite(forwardLength) || forwardLength < 1e-8) {
+    throw std::invalid_argument("render3d camera view direction must be finite and non-zero");
+  }
+  const glm::dvec3 viewForward = forward / forwardLength;
   const std::array<Plane, 6> planes = frustumPlanes(viewProjection);
   prepared.objectData.clear();
   prepared.jointMatrices.clear();
@@ -383,15 +392,27 @@ void prepareDraws(const Scene& scene, const graphics::Device& device,
     if (!finite(object.transform)) {
       throw std::invalid_argument("scene object transform must be finite and invertible");
     }
-    const float determinant = glm::determinant(object.transform);
-    if (!std::isfinite(determinant) || std::abs(determinant) < 1e-8f) {
-      throw std::invalid_argument("scene object transform must be finite and invertible");
-    }
     if (std::abs(object.transform[0][3]) > 1e-6f ||
         std::abs(object.transform[1][3]) > 1e-6f ||
         std::abs(object.transform[2][3]) > 1e-6f ||
         std::abs(object.transform[3][3] - 1.0f) > 1e-6f) {
       throw std::invalid_argument("scene object transform must be affine");
+    }
+    const bool collapsed = object.transform[0][0] == 0.0f &&
+                           object.transform[0][1] == 0.0f &&
+                           object.transform[0][2] == 0.0f &&
+                           object.transform[1][0] == 0.0f &&
+                           object.transform[1][1] == 0.0f &&
+                           object.transform[1][2] == 0.0f &&
+                           object.transform[2][0] == 0.0f &&
+                           object.transform[2][1] == 0.0f &&
+                           object.transform[2][2] == 0.0f;
+    // GLTF uses an all-zero scale to hide a non-skinned node. Keep the
+    // SceneObject's resource bindings untouched, but emit no GPU draw record.
+    if (object.joints.empty() && collapsed) continue;
+    const float determinant = glm::determinant(object.transform);
+    if (!std::isfinite(determinant) || std::abs(determinant) < 1e-8f) {
+      throw std::invalid_argument("scene object transform must be finite and invertible");
     }
     if (object.joints.size() > std::numeric_limits<std::uint32_t>::max() ||
         prepared.jointMatrices.size() > std::numeric_limits<std::uint32_t>::max() - object.joints.size()) {
@@ -409,6 +430,7 @@ void prepareDraws(const Scene& scene, const graphics::Device& device,
       prepared.jointMatrices.push_back(joint);
     }
 
+    const std::uint32_t objectIndex = static_cast<std::uint32_t>(prepared.objectData.size());
     gpu::ObjectData objectGpu = material.packed;
     objectGpu.model = object.transform;
     objectGpu.normalMatrix = glm::transpose(glm::inverse(object.transform));
@@ -420,11 +442,25 @@ void prepareDraws(const Scene& scene, const graphics::Device& device,
     prepared.objectData.push_back(objectGpu);
 
     const core::Sphere worldBounds = transformedBounds(mesh.bounds, object.transform);
-    DrawItem draw{object.mesh, object.material, static_cast<std::uint32_t>(index),
-                  determinant < 0.0f, material.desc.alphaMode, 0.0f};
-    const glm::dvec3 offset = glm::dvec3(worldBounds.center) - glm::dvec3(scene.camera.position);
-    draw.cameraDistanceSquared = glm::dot(offset, offset);
-    if (!std::isfinite(draw.cameraDistanceSquared)) {
+    float effectiveDeterminant = determinant;
+    if (!object.joints.empty()) {
+      // Inverse(meshNodeWorld) in the palette cancels mesh-node handedness.
+      // The first palette entry represents the common skin handedness while
+      // preserving an independently mirrored actorWorld transform.
+      const glm::mat4 effectiveTransform = object.transform * object.joints.front();
+      if (!finite(effectiveTransform)) {
+        throw std::invalid_argument("scene object effective skinned transform must be finite");
+      }
+      effectiveDeterminant = glm::determinant(effectiveTransform);
+      if (!std::isfinite(effectiveDeterminant)) {
+        throw std::invalid_argument("scene object effective skinned transform determinant must be finite");
+      }
+    }
+    DrawItem draw{object.mesh, object.material, objectIndex,
+                  effectiveDeterminant < 0.0f, material.desc.alphaMode, 0.0};
+    const glm::dvec3 centerFromCamera = glm::dvec3(worldBounds.center) - cameraPosition;
+    draw.cameraDepth = glm::dot(centerFromCamera, viewForward);
+    if (!std::isfinite(draw.cameraDepth)) {
       throw std::invalid_argument("scene object transparent sort distance is non-finite");
     }
     if (material.desc.alphaMode != AlphaMode::Blend) prepared.all.push_back(draw);
@@ -447,8 +483,8 @@ void prepareDraws(const Scene& scene, const graphics::Device& device,
                                         });
   std::sort(prepared.visible.begin(), blendStart, pipelineThenIndex);
   std::sort(blendStart, prepared.visible.end(), [](const DrawItem& lhs, const DrawItem& rhs) {
-    if (lhs.cameraDistanceSquared != rhs.cameraDistanceSquared) {
-      return lhs.cameraDistanceSquared > rhs.cameraDistanceSquared;
+    if (lhs.cameraDepth != rhs.cameraDepth) {
+      return lhs.cameraDepth > rhs.cameraDepth;
     }
     return lhs.objectIndex < rhs.objectIndex;
   });

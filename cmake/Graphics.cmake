@@ -83,19 +83,13 @@ function(wyrm_compile_slang_shader target source entry stage output_variable)
       -P "${_embed_script}"
     DEPENDS "${_output}" "${_embed_script}"
     VERBATIM)
-  get_target_property(_target_type "${target}" TYPE)
-  if(_target_type STREQUAL "INTERFACE_LIBRARY")
-    set(_target_scope INTERFACE)
-  else()
-    set(_target_scope PRIVATE)
-  endif()
   get_target_property(_has_shader_include "${target}" WYRM_HAS_GENERATED_SHADER_INCLUDE)
   if(NOT _has_shader_include)
-    target_include_directories("${target}" ${_target_scope} "${_generated_dir}")
+    target_include_directories("${target}" PRIVATE "${_generated_dir}")
     set_property(TARGET "${target}" PROPERTY WYRM_HAS_GENERATED_SHADER_INCLUDE TRUE)
   endif()
-  target_sources("${target}" ${_target_scope} "${_header}")
-  target_compile_definitions("${target}" ${_target_scope}
+  target_sources("${target}" PRIVATE "${_header}")
+  target_compile_definitions("${target}" PRIVATE
     "${output_variable}_HEADER=\"${output_variable}.hpp\"")
 endfunction()
 

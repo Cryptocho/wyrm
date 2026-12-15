@@ -25,7 +25,7 @@ add_library(wyrm::platform ALIAS wyrm_platform)
 wyrm_add_render_module(wyrm_platform)
 target_link_libraries(wyrm_platform PUBLIC wyrm::core PRIVATE "${_wyrm_glfw_target}" wyrm::graphics)
 
-if(WYRM_BUILD_EXAMPLES AND TARGET wyrm::render3d)
+if(WYRM_BUILD_DESKTOP AND WYRM_BUILD_EXAMPLES AND TARGET wyrm::render3d)
   add_executable(wyrm_desktop
     "${_wyrm_desktop_root}/examples/desktop.cpp"
     "${_wyrm_desktop_root}/examples/observatory.cpp")
