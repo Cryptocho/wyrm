@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the Sun Archive GLBs from source in a clean Blender 4.5 process.
+"""Build the Sun Archive GLBs from source in a clean Blender process.
 
 The launcher needs only Python's standard library. Paths are relative to the
 repository root. To edit one dial in place for a live reload, use
@@ -20,8 +20,8 @@ COMPONENTS = ("meridian", "orbits", "shrine", "arcade", "dressing")
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--blender", default="blender", help="Blender 4.5 executable (also looks for blender-4.5)")
-    parser.add_argument("--output", required=True, type=Path, help="directory for component.glb and component.json")
+    parser.add_argument("--blender", default="blender", help="Blender executable (default: blender on PATH)")
+    parser.add_argument("--output", required=True, type=Path, help="directory for component.glb files")
     parser.add_argument("--component", choices=COMPONENTS, help="rebuild only this component (default: all)")
     parser.add_argument("--tick-width", type=float,
                         help="meridian tick width in metres, 0.010 to 0.045 (default: 0.023)")
@@ -32,11 +32,9 @@ def main() -> int:
         parser.error("--tick-width only applies to meridian")
     if not 0.010 <= args.tick_width <= 0.045:
         parser.error("--tick-width must be between 0.010 and 0.045 metres")
-    blender = shutil.which(args.blender)
-    if not blender and args.blender == "blender":
-        blender = shutil.which("blender-4.5")
+    blender = shutil.which(str(args.blender))
     if not blender:
-        parser.error(f"--blender {args.blender}: executable not found (requires Blender 4.5)")
+        parser.error(f"Blender executable not found: {args.blender!r} (install Blender or pass --blender PATH)")
 
     output = (ROOT / args.output).resolve()
     names = (args.component,) if args.component else COMPONENTS
@@ -60,7 +58,7 @@ def main() -> int:
             result = subprocess.run(cmd, cwd=ROOT, env=env)
             if result.returncode:
                 parser.error(f"Blender failed building {', '.join(names)} (exit {result.returncode})")
-            files = [f"{name}.{ext}" for name in names for ext in ("glb", "json")]
+            files = [f"{name}.glb" for name in names]
             for filename in files:
                 if not (stage / filename).is_file():
                     parser.error(f"Blender did not produce {filename}")
