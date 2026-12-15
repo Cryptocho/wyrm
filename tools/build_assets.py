@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-COMPONENTS = ("meridian",)
+COMPONENTS = ("meridian", "orbits", "shrine", "arcade", "dressing")
 
 
 def main() -> int:
@@ -23,9 +23,13 @@ def main() -> int:
     parser.add_argument("--blender", default="blender", help="Blender 4.5 executable (also looks for blender-4.5)")
     parser.add_argument("--output", required=True, type=Path, help="directory for component.glb and component.json")
     parser.add_argument("--component", choices=COMPONENTS, help="rebuild only this component (default: all)")
-    parser.add_argument("--tick-width", type=float, default=0.023,
+    parser.add_argument("--tick-width", type=float,
                         help="meridian tick width in metres, 0.010 to 0.045 (default: 0.023)")
     args = parser.parse_args()
+    if args.tick_width is None:
+        args.tick_width = 0.023
+    elif args.component not in (None, "meridian"):
+        parser.error("--tick-width only applies to meridian")
     if not 0.010 <= args.tick_width <= 0.045:
         parser.error("--tick-width must be between 0.010 and 0.045 metres")
     blender = shutil.which(args.blender)
@@ -46,8 +50,11 @@ def main() -> int:
                 env.pop(key, None)
             for key in ("CONFIG", "SCRIPTS", "EXTENSIONS", "DATAFILES"):
                 env["BLENDER_USER_" + key] = str(stage / key)
-            env["PYTHONHASHSEED"] = "0"
+            # Parallel tangent reduction can straddle Blender's glTF rounding
+            # boundary on smooth cloth. Keep this offline build single-threaded.
+            env.update(PYTHONHASHSEED="0", OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
             cmd = [Path(blender).absolute(), "--background", "--factory-startup", "--disable-autoexec",
+                   "--threads", "1",
                    "--python-exit-code", "1", "--python", ROOT / "tools/blender/export.py", "--",
                    stage, str(args.tick_width), *names]
             result = subprocess.run(cmd, cwd=ROOT, env=env)

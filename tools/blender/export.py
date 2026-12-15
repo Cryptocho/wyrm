@@ -13,7 +13,7 @@ sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from finishes import SEED
+from finishes import FABRIC, RADIANCE, SEED
 
 
 def _bounds():
@@ -55,6 +55,13 @@ def _inspect(blob):
         if not ("baseColorTexture" in pbr and "normalTexture" in mat and
                 pbr["metallicRoughnessTexture"]["index"] == mat["occlusionTexture"]["index"]):
             raise ValueError(f"{mat['name']}: expected base colour, normal and packed ORM")
+        if mat["name"] in FABRIC and not mat.get("doubleSided"):
+            raise ValueError(f"{mat['name']}: missing reverse fabric face")
+        if mat["name"] in RADIANCE:
+            extension = mat.get("extensions", {}).get("KHR_materials_emissive_strength", {})
+            radiance = np.array(mat.get("emissiveFactor", [0, 0, 0])) * extension.get("emissiveStrength", 1)
+            if not np.allclose(radiance, RADIANCE[mat["name"]], atol=1e-6):
+                raise ValueError(f"{mat['name']}: incorrect exported radiance {radiance}")
     triangles = primitives = 0
     for node in doc["nodes"]:
         if "mesh" not in node:

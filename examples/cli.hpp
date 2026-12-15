@@ -77,6 +77,9 @@ struct CommandLine final {
   std::optional<float> exposure;
 };
 
+inline constexpr std::array<std::string_view, 5> kAssetComponentNames{
+    "meridian", "orbits", "shrine", "arcade", "dressing"};
+
 
 inline std::string shaderHashesJson() { return WYRM_SHADER_HASHES_JSON; }
 inline std::string sourceCommit() { return WYRM_SOURCE_COMMIT; }
@@ -163,8 +166,9 @@ inline CommandLine parseCommandLine(int argc, char** argv, std::string_view defa
     } else if (argument == "--component") {
       requireRendererSettings(argument);
       options.component = valueFor(index, argument);
-      if (options.component != "meridian")
-        throw std::invalid_argument("--component currently supports only the C1 meridian asset");
+      if (std::find(kAssetComponentNames.begin(), kAssetComponentNames.end(), options.component) ==
+          kAssetComponentNames.end())
+        throw std::invalid_argument("--component must be one of meridian, orbits, shrine, arcade, dressing");
     } else if (argument == "--reload") {
       requireRendererSettings(argument);
       options.reloads.emplace_back(valueFor(index, argument));
@@ -209,7 +213,7 @@ inline CommandLine parseCommandLine(int argc, char** argv, std::string_view defa
       std::cout << argv[0] << " [--scene " << defaultScene << "] [--shots FILE] [--camera hero|detail|ground|reverse|path]"
                 << " [--frame N] [--width W --height H] [--frames N] [--screenshot PNG] [--metadata JSON]"
                 << " [--sequence-dir DIR] [--play-path] [--benchmark JSON]"
-                << " [--assets DIR --component meridian] [--reload meridian.glb] [--reload-snapshots DIR]";
+                << " [--assets DIR [--component NAME]] [--reload /path/NAME.glb] [--reload-snapshots DIR]";
       if (has3DRenderer) std::cout << " [--validation-sync]";
       std::cout << '\n'
                 << "离屏序列每帧以 60 Hz 固定步长导出；桌面示例未指定帧数时运行至窗口关闭。\n";
@@ -270,13 +274,13 @@ inline CommandLine parseCommandLine(int argc, char** argv, std::string_view defa
     throw std::invalid_argument("--benchmark is desktop-only");
   if (!options.sequenceDir.empty() && !options.screenshot.empty())
     throw std::invalid_argument("--sequence-dir and --screenshot cannot be used together");
-  if (options.assets.empty() != options.component.empty())
-    throw std::invalid_argument("--assets DIR and --component NAME must be supplied together");
+  if (!options.component.empty() && options.assets.empty())
+    throw std::invalid_argument("--component NAME requires --assets DIR");
   if (!options.reloads.empty() && options.assets.empty())
-    throw std::invalid_argument("--reload requires --assets DIR --component meridian");
+    throw std::invalid_argument("--reload requires --assets DIR");
   if (!options.reloadSnapshots.empty()) {
     if (options.assets.empty() || options.reloads.empty())
-      throw std::invalid_argument("--reload-snapshots requires --assets, --component and at least one --reload");
+      throw std::invalid_argument("--reload-snapshots requires --assets and at least one --reload");
     if (!options.headless)
       throw std::invalid_argument("--reload-snapshots requires --headless");
   }

@@ -9,6 +9,8 @@
 #include <cstddef>
 #include <span>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace wyrm::examples::procedural_spans {
 
@@ -30,17 +32,18 @@ inline constexpr std::array<Span, 5> kOrbits{
 inline constexpr std::array<Span, 6> kShrine{
     Span{0, 26208, 6336}, Span{1, 13056, 26568}, Span{2, 9600, 432},
     Span{3, 0, 10152}, Span{4, 0, 4968}, Span{5, 0, 432}};
-inline constexpr std::array<Span, 5> kArcade{
+inline constexpr std::array<Span, 7> kArcade{
     Span{1, 39624, 2670}, Span{1, 43614, 3726}, Span{1, 48660, 1080},
-    Span{3, 10152, 6168}, Span{4, 4968, 2340}};
+    Span{3, 10152, 6168}, Span{4, 4968, 2340}, Span{4, 11628, 2880},
+    Span{8, 2688, 384}};
 inline constexpr std::array<Span, 9> kDressing{
     Span{0, 32544, 3480}, Span{1, 42294, 1320}, Span{1, 47340, 1320},
     Span{1, 49740, 768}, Span{3, 16320, 240}, Span{4, 14508, 288},
     Span{6, 0, 360}, Span{8, 4632, 96}, Span{8, 5232, 96}};
 
-inline constexpr std::array<Span, 6> kRetainedHorizonAndSparks{
-    Span{4, 7308, 7200}, Span{8, 2688, 384}, Span{7, 11904, 912},
-    Span{8, 3072, 1560}, Span{8, 4728, 504}, Span{8, 5328, 504}};
+inline constexpr std::array<Span, 5> kRetainedHorizonAndSparks{
+    Span{4, 7308, 4320}, Span{7, 11904, 912}, Span{8, 3072, 1560},
+    Span{8, 4728, 504}, Span{8, 5328, 504}};
 inline std::span<const Span> spansFor(std::string_view component) {
   if (component == "meridian") return kMeridian;
   if (component == "orbits") return kOrbits;
@@ -55,37 +58,32 @@ inline bool validateSpanManifest() {
       std::span<const Span>{kMeridian}, std::span<const Span>{kOrbits},
       std::span<const Span>{kShrine}, std::span<const Span>{kArcade},
       std::span<const Span>{kDressing}};
-  for (std::size_t groupIndex = 0; groupIndex < groups.size(); ++groupIndex) {
-    const auto group = groups[groupIndex];
-    for (std::size_t i = 0; i < group.size(); ++i) {
-      const auto& span = group[i];
-      if (span.objectIndex >= kFrozenIndexCounts.size() || span.indexCount == 0 ||
-          span.firstIndex % 3 != 0 || span.indexCount % 3 != 0 ||
-          span.firstIndex > kFrozenIndexCounts[span.objectIndex] ||
-          span.indexCount > kFrozenIndexCounts[span.objectIndex] - span.firstIndex)
-        return false;
-      for (std::size_t j = i + 1; j < group.size(); ++j) {
-        const auto& other = group[j];
-        if (span.objectIndex == other.objectIndex &&
-            span.firstIndex < other.firstIndex + other.indexCount &&
-            other.firstIndex < span.firstIndex + span.indexCount)
-          return false;
-      }
-      for (std::size_t otherGroupIndex = groupIndex + 1; otherGroupIndex < groups.size(); ++otherGroupIndex)
-        for (const auto& other : groups[otherGroupIndex])
-          if (span.objectIndex == other.objectIndex &&
-              span.firstIndex < other.firstIndex + other.indexCount &&
-              other.firstIndex < span.firstIndex + span.indexCount)
-            return false;
-    }
-  }
+  std::array<std::vector<std::pair<std::size_t, std::size_t>>, kFrozenIndexCounts.size()> coverage;
+  const auto add = [&](const Span& span) {
+    if (span.objectIndex >= kFrozenIndexCounts.size() || span.indexCount == 0 ||
+        span.firstIndex % 3 != 0 || span.indexCount % 3 != 0 ||
+        span.firstIndex > kFrozenIndexCounts[span.objectIndex] ||
+        span.indexCount > kFrozenIndexCounts[span.objectIndex] - span.firstIndex)
+      return false;
+    coverage[span.objectIndex].emplace_back(span.firstIndex, span.firstIndex + span.indexCount);
+    return true;
+  };
   for (const auto group : groups)
     for (const auto& span : group)
-      for (const auto& retained : kRetainedHorizonAndSparks)
-        if (span.objectIndex == retained.objectIndex &&
-            span.firstIndex < retained.firstIndex + retained.indexCount &&
-            retained.firstIndex < span.firstIndex + span.indexCount)
-          return false;
+      if (!add(span)) return false;
+  for (const auto& span : kRetainedHorizonAndSparks)
+    if (!add(span)) return false;
+
+  for (auto& objectRanges : coverage) {
+    std::sort(objectRanges.begin(), objectRanges.end());
+    std::size_t next = 0;
+    for (const auto& [first, end] : objectRanges) {
+      if (first != next || end <= first) return false;
+      next = end;
+    }
+    const auto index = static_cast<std::size_t>(&objectRanges - coverage.data());
+    if (next != kFrozenIndexCounts[index]) return false;
+  }
   return true;
 }
 

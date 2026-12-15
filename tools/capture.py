@@ -15,7 +15,7 @@ from typing import Any
 
 from capture_support import (
     BASELINE_COMMIT, BUILD, ROOT, atomic_json, canonical_json, clean_child_environment,
-    equipment_info, git_commit_exists, git_info,
+    equipment_info, git_commit_exists, git_info, inspect_glb,
     parse_cmake_cache, png_dimensions, run_logged, sha256_bytes, sha256_file, sha256_tree,
     shader_hashes, utc_now,
 )
@@ -27,6 +27,13 @@ DEBUG_VIEWS = ("linear", "normal", "roughness", "depth", "shadow", "ao", "bloom"
 EFFECTS = ("ibl", "ao", "volume", "bloom", "aa")
 OPTIONAL_EFFECTS = ("point-glow", "fog")
 EFFECT_FIELDS = {"point-glow": "point_glow", "fog": "fog"}
+COMPONENTS = ("meridian", "orbits", "shrine", "arcade", "dressing")
+ASSET_STATS = ("nodes", "primitives", "triangles", "materials", "images")
+RUNTIME_ENVIRONMENT = {
+    "DISPLAY": None, "WAYLAND_DISPLAY": None, "WAYLAND_SOCKET": None, "XDG_RUNTIME_DIR": None,
+    "XDG_SESSION_TYPE": None, "WYRM_SOURCE_CACHE_DIR": "/var/cache/distfiles",
+    "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/radeon_icd.x86_64.json",
+}
 
 
 class CaptureError(RuntimeError):
@@ -34,20 +41,20 @@ class CaptureError(RuntimeError):
 
 
 def parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--stage", required=True, choices=("A", "B", "C"))
     ap.add_argument("--output", required=True, type=Path, help="Evidence directory; formal runs use build/evidence/{A,B,C}")
     ap.add_argument("--shots", type=Path, default=Path("examples/archive/shots.json"))
     ap.add_argument("--executable", type=Path, help="Override the stage's canonical Wyrm binary")
-    ap.add_argument("--assets", type=Path, help="C asset directory under build/; C1 is preview-only")
-    ap.add_argument("--component", choices=("meridian",), help="C1 preview-only explicit component")
+    ap.add_argument("--assets", type=Path, help="C asset directory under build/; C requires all five components")
+    ap.add_argument("--component", choices=COMPONENTS, help="Preview only this C component; omit to preview the full composition")
     ap.add_argument("--reload", action="append", type=Path, default=[],
-                    help="C1 preview-only GLB path, repeatable for same-process replacement")
+                    help="Preview-only GLB path for same-process replacement of --component")
     ap.add_argument("--reload-snapshots", type=Path,
-                    help="C1 preview-only empty directory for before/after frames for each reload")
+                    help="Preview-only empty directory for before/after frames for each reload")
     ap.add_argument("--baseline-commit", help=f"A baseline (defaults to frozen {BASELINE_COMMIT})")
-    ap.add_argument("--preview", action="store_true", help="Run a subset into build/previews, never formal evidence")
-    ap.add_argument("--camera", choices=(*FINAL_CAMERAS, "path"), help="Single camera; preview-only")
+    ap.add_argument("--preview", action="store_true", help="Write a one-shot or full capture preview under build/previews/")
+    ap.add_argument("--camera", choices=(*FINAL_CAMERAS, "path"), help="Single camera; preview-only (omit for all formal views)")
     ap.add_argument("--frame", type=int, help="Single requested frame; preview-only")
     ap.add_argument("--width", type=int, help="Preview width")
     ap.add_argument("--height", type=int, help="Preview height")
@@ -60,7 +67,6 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--exposure", type=float, help="Preview exposure EV; B/C only")
     ap.add_argument("--dry-run", action="store_true", help="Print exact planned argv without creating evidence or launching Wyrm")
     return ap
-
 
 def parse_resolution(arg: argparse.Namespace, shots: dict[str, Any], *, preview: bool) -> tuple[int, int]:
     configured = shots.get("resolution")
@@ -199,27 +205,29 @@ def validate_args(args: argparse.Namespace) -> None:
     if args.stage == "C":
         if args.assets is None:
             raise CaptureError("stage C requires --assets DIR")
-        if args.preview and args.component is None:
-            raise CaptureError("C1 preview requires explicit --component meridian")
         if not args.preview and args.component is not None:
-            raise CaptureError("--component is preview-only; formal stage C uses all component assets after C2")
-        if not args.preview:
-            raise CaptureError("formal stage C is gated until C2; use --preview --component meridian for C1")
+            raise CaptureError("--component is preview-only; formal stage C loads all five component assets")
     elif args.assets is not None or args.component is not None:
         raise CaptureError("--assets and --component are only valid for stage C")
     if args.stage != "C" and (args.reload or args.reload_snapshots is not None):
-        raise CaptureError("--reload and --reload-snapshots are only valid for a C1 preview")
+        raise CaptureError("--reload and --reload-snapshots are only valid for a C component preview")
     if args.reload and not args.preview:
-        raise CaptureError("--reload is only valid for a C1 preview")
+        raise CaptureError("--reload is only valid for a C component preview")
+    if args.reload and args.component is None:
+        raise CaptureError("--reload requires an explicit --component preview so the replacement target is unambiguous")
     if args.reload and args.reload_snapshots is None:
-        raise CaptureError("C1 preview --reload requires --reload-snapshots to preserve before/after screenshots")
+        raise CaptureError("C preview --reload requires --reload-snapshots to preserve before/after screenshots")
     if args.reload_snapshots is not None and (not args.preview or not args.reload):
-        raise CaptureError("--reload-snapshots requires a C1 preview with at least one --reload")
+        raise CaptureError("--reload-snapshots requires a C preview with at least one --reload")
+    if args.reload and args.camera is None:
+        raise CaptureError("--reload requires a single-camera preview so same-process replacement has one unambiguous capture")
     if args.preview:
-        if args.camera is None:
-            raise CaptureError("--preview requires --camera; previews are deliberate subsets")
         if args.frame is not None and args.frame < 0:
             raise CaptureError("--frame must be a non-negative integer")
+        if args.camera is None and args.frame is not None:
+            raise CaptureError("--frame requires a single --camera; omit both for the full capture preview")
+        if args.camera is None and (args.debug is not None or args.disable or args.enable or args.exposure is not None):
+            raise CaptureError("debug/effect/exposure options require a single-camera preview")
         if args.camera != "path" and args.frame not in (None, 0):
             raise CaptureError("fixed-camera preview frame must be 0; only path previews accept frame selection")
     elif any(value is not None for value in (args.camera, args.frame, args.width, args.height, args.resolution,
@@ -548,12 +556,13 @@ def verify_native_metadata(path: Path, *, stage: str, camera: str, frame: int, w
                            geometry_source_sha256: str, expected_camera_spec: dict[str, Any] | None,
                            scene_data: dict[str, Any], debug: str, disabled: list[str], enabled: list[str],
                            exposure: float | None, defaults: dict[str, Any] | None,
-                           asset_identity: list[dict[str, Any]] | None = None) -> tuple[dict[str, Any], dict[str, Any], str]:
+                           asset_identity: list[dict[str, Any]] | None = None,
+                           expected_asset_components: tuple[str, ...] | None = None) -> tuple[dict[str, Any], dict[str, Any], str]:
     if not path.is_file():
         raise CaptureError(f"native application did not write metadata sidecar: {path}")
     try:
         metadata = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise CaptureError(f"invalid native metadata {path}: {exc}") from exc
     if not isinstance(metadata, dict) or metadata.get("schemaVersion") != 1:
         raise CaptureError("native sidecar schemaVersion must be 1")
@@ -577,29 +586,49 @@ def verify_native_metadata(path: Path, *, stage: str, camera: str, frame: int, w
         if actual_asset is not None:
             raise CaptureError("non-C native sidecar unexpectedly reports an asset replacement")
     else:
-        if not isinstance(actual_asset, dict):
-            raise CaptureError("C native sidecar is missing assetIdentity")
-        try:
-            actual_path = Path(actual_asset.get("path", ""))
-            if not actual_path.is_absolute():
-                actual_path = ROOT / actual_path
-            actual_path = actual_path.resolve()
-        except (OSError, TypeError, ValueError) as exc:
-            raise CaptureError(f"native assetIdentity path is invalid: {exc}") from exc
-        matched = next((candidate for candidate in asset_identity
-                        if actual_asset.get("component") == candidate["component"] and
-                        actual_asset.get("sha256") == candidate["sha256"] and
-                        actual_path == Path(candidate["runtime_path"]).resolve()), None)
-        if matched is None:
-            raise CaptureError("native asset identity is not one of the requested same-process C1 inputs")
-        actual_stats = actual_asset.get("stats")
-        expected_stats = matched.get("stats")
-        if not isinstance(actual_stats, dict):
-            raise CaptureError("native assetIdentity statistics are missing")
-        if expected_stats is not None:
-            for key in ("nodes", "primitives", "triangles", "materials", "images"):
-                if actual_stats.get(key) != expected_stats.get(key):
-                    raise CaptureError(f"native asset statistics differ from validated asset metadata at {key}")
+        if not expected_asset_components or not asset_identity:
+            raise CaptureError("C capture wrapper lacks expected component asset identities")
+        if len(expected_asset_components) == 1:
+            if not isinstance(actual_asset, dict):
+                raise CaptureError("single-component C preview must report object assetIdentity")
+            actual_assets = [actual_asset]
+        else:
+            if not isinstance(actual_asset, list):
+                raise CaptureError("full C sidecar must report an assetIdentity array")
+            actual_assets = actual_asset
+        if len(actual_assets) != len(expected_asset_components):
+            raise CaptureError("native assetIdentity component count does not match requested C composition")
+        for expected_component, actual in zip(expected_asset_components, actual_assets):
+            if not isinstance(actual, dict) or set(actual) != {"component", "path", "sha256", "stats"}:
+                raise CaptureError("native assetIdentity entries must contain exactly component/path/sha256/stats")
+            if actual.get("component") != expected_component:
+                raise CaptureError("native assetIdentity entries are not in canonical component order")
+            path_text, digest = actual.get("path"), actual.get("sha256")
+            if not isinstance(path_text, str) or not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+                raise CaptureError(f"native assetIdentity for {expected_component} has invalid path or SHA-256")
+            try:
+                actual_path = Path(path_text)
+                if not actual_path.is_absolute():
+                    raise ValueError("path must be absolute")
+                actual_path = actual_path.resolve()
+                if path_text != str(actual_path):
+                    raise ValueError("path must be normalized")
+            except (OSError, TypeError, ValueError) as exc:
+                raise CaptureError(f"native assetIdentity path for {expected_component} is invalid: {exc}") from exc
+            matched = next((candidate for candidate in asset_identity
+                            if actual.get("component") == candidate["component"] and
+                            digest == candidate["sha256"] and
+                            actual_path == Path(candidate["runtime_path"]).resolve()), None)
+            if matched is None:
+                raise CaptureError(f"native assetIdentity for {expected_component} is not a requested C input version")
+            actual_stats = actual.get("stats")
+            expected_stats = matched.get("stats")
+            if not isinstance(actual_stats, dict) or set(actual_stats) != set(ASSET_STATS):
+                raise CaptureError(f"native assetIdentity statistics for {expected_component} are missing or malformed")
+            for key in ASSET_STATS:
+                checked_int(actual_stats[key], f"native {expected_component} assetIdentity.stats.{key}", positive=True)
+                if actual_stats[key] != expected_stats[key]:
+                    raise CaptureError(f"native {expected_component} asset statistics differ from validated GLB at {key}")
     build = metadata.get("buildIdentity")
     if not isinstance(build, dict):
         raise CaptureError("native sidecar is missing buildIdentity")
@@ -645,11 +674,7 @@ def make_tasks(stage: str, shots: dict[str, Any], *, preview_camera: str | None,
                 "debug": debug, "disabled": list(preview_disabled), "enabled": list(preview_enabled),
                 "exposure": preview_exposure}
         return [task]
-    resolution = shots["resolution"]
-    if isinstance(resolution, dict):
-        w, h = resolution["width"], resolution["height"]
-    else:
-        w, h = resolution
+    w, h = width, height
     tasks: list[dict[str, Any]] = []
     for camera in FINAL_CAMERAS:
         tasks.append({"id": camera, "camera": camera, "frame": 0, "width": w, "height": h,
@@ -662,22 +687,22 @@ def make_tasks(stage: str, shots: dict[str, Any], *, preview_camera: str | None,
     return tasks
 
 
-def variant_tasks(defaults: dict[str, Any]) -> list[dict[str, Any]]:
+def variant_tasks(defaults: dict[str, Any], *, width: int = 1280, height: int = 720) -> list[dict[str, Any]]:
     tasks: list[dict[str, Any]] = []
     for view in DEBUG_VIEWS:
-        tasks.append({"id": f"hero-debug:{view}", "camera": "hero", "frame": 0, "width": 1280, "height": 720,
+        tasks.append({"id": f"hero-debug:{view}", "camera": "hero", "frame": 0, "width": width, "height": height,
                       "kind": "debug", "variant": f"debug:{view}", "debug": view, "disabled": [], "exposure": None})
     for effect in EFFECTS:
-        tasks.append({"id": f"hero-effect:{effect}-off", "camera": "hero", "frame": 0, "width": 1280, "height": 720,
+        tasks.append({"id": f"hero-effect:{effect}-off", "camera": "hero", "frame": 0, "width": width, "height": height,
                       "kind": "effect", "variant": f"effect:{effect}-off", "debug": "final", "disabled": [effect], "exposure": None})
     for effect in OPTIONAL_EFFECTS:
         key = EFFECT_FIELDS[effect]
         if defaults.get(key) is True:
-            tasks.append({"id": f"hero-effect:{effect}-off", "camera": "hero", "frame": 0, "width": 1280, "height": 720,
+            tasks.append({"id": f"hero-effect:{effect}-off", "camera": "hero", "frame": 0, "width": width, "height": height,
                           "kind": "effect", "variant": f"effect:{effect}-off", "debug": "final", "disabled": [effect], "exposure": None})
     if defaults.get("point_glow") is False:
         # This is an explicitly labeled experiment. Native CLI adds --enable point-glow.
-        tasks.append({"id": "hero-effect:point-glow-on", "camera": "hero", "frame": 0, "width": 1280, "height": 720,
+        tasks.append({"id": "hero-effect:point-glow-on", "camera": "hero", "frame": 0, "width": width, "height": height,
                       "kind": "effect", "variant": "effect:point-glow-on", "debug": "final", "disabled": [],
                       "enabled": ["point-glow"], "exposure": None})
     return tasks
@@ -724,6 +749,18 @@ def verify_prior_render_config(prior: dict[str, Any] | None, current: dict[str, 
         raise CaptureError("stage C default render_settings differ from frozen B")
     if prior.get("config_sha256") != sha256_bytes(canonical_json(current)):
         raise CaptureError("stage C default config_sha256 differs from frozen B")
+
+
+def verify_prior_runtime_environment(prior: dict[str, Any], current: dict[str, Any]) -> None:
+    previous = prior.get("runtime_environment")
+    if not isinstance(previous, dict):
+        raise CaptureError("completed B manifest lacks its runtime_environment identity")
+    for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XDG_RUNTIME_DIR",
+                "WYRM_SOURCE_CACHE_DIR", "VK_DRIVER_FILES"):
+        if key not in previous or previous[key] != current[key]:
+            raise CaptureError(f"C runtime environment {key} differs from frozen B")
+    if "XDG_SESSION_TYPE" in previous and previous["XDG_SESSION_TYPE"] != current["XDG_SESSION_TYPE"]:
+        raise CaptureError("C runtime environment XDG_SESSION_TYPE differs from frozen B")
 
 
 def command_recipe(stage: str) -> dict[str, list[str]]:
@@ -818,6 +855,261 @@ def build_equipment(output: Path, build_dir: Path) -> dict[str, Any]:
     return equipment
 
 
+def checked_int(value: Any, label: str, *, positive: bool = False) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < (1 if positive else 0):
+        raise CaptureError(f"{label} must be a {'positive' if positive else 'non-negative'} integer")
+    return value
+
+
+def validate_component_asset(glb_path: Path, component: str, *, enforce_current_sources: bool = True,
+                             source_diagnostics: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    if component not in COMPONENTS:
+        raise CaptureError(f"unsupported C component: {component}")
+    no_symlink_components(glb_path)
+    glb_path = glb_path.resolve()
+    try:
+        glb_path.relative_to(BUILD.resolve())
+    except ValueError as exc:
+        raise CaptureError(f"component GLBs must stay under build/: {glb_path}") from exc
+    if glb_path.name != f"{component}.glb" or not glb_path.is_file():
+        raise CaptureError(f"missing regular component GLB {component}.glb: {glb_path}")
+    sidecar_path = glb_path.with_suffix(".json")
+    no_symlink_components(sidecar_path)
+    if not sidecar_path.is_file():
+        raise CaptureError(f"component {component} is missing matching sidecar {sidecar_path.name}")
+    try:
+        sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise CaptureError(f"invalid component metadata {sidecar_path}: {exc}") from exc
+    if not isinstance(sidecar, dict):
+        raise CaptureError(f"component metadata root must be an object: {sidecar_path}")
+    try:
+        actual = inspect_glb(glb_path)
+    except ValueError as exc:
+        raise CaptureError(f"invalid component GLB {glb_path}: {exc}") from exc
+    digest = actual["sha256"]
+    version = sidecar.get("version")
+    byte_count = sidecar.get("bytes")
+    if (isinstance(version, bool) or version != 1 or sidecar.get("component") != component or
+            sidecar.get("file") != glb_path.name or sidecar.get("sha256") != digest or
+            isinstance(byte_count, bool) or not isinstance(byte_count, int) or byte_count != actual["bytes"]):
+        raise CaptureError(f"component {component} sidecar does not match the exact GLB file bytes/version")
+    if not isinstance(actual.get("generator"), str) or not actual["generator"] or sidecar.get("generator") != actual["generator"]:
+        raise CaptureError(f"component {component} sidecar generator does not match the embedded glTF")
+    if not (actual["nodes"] > 0 and actual["meshes"] > 0 and actual["primitives"] > 0 and
+            actual["triangles"] > 0 and actual["materials"] > 0 and actual["textures"]):
+        raise CaptureError(f"component {component} GLB is missing required mesh/material/texture content")
+    for key in ("nodes", "meshes", "primitives", "triangles", "materials"):
+        reported = checked_int(sidecar.get(key), f"{component} sidecar {key}", positive=True)
+        if reported != actual[key]:
+            raise CaptureError(f"component {component} sidecar {key}={reported} differs from GLB content {actual[key]}")
+    sidecar_textures = sidecar.get("textures")
+    if not isinstance(sidecar_textures, list) or len(sidecar_textures) != len(actual["textures"]):
+        raise CaptureError(f"component {component} sidecar textures do not match embedded GLB images")
+    for index, (reported, embedded) in enumerate(zip(sidecar_textures, actual["textures"])):
+        if not isinstance(reported, dict) or not isinstance(reported.get("name"), str) or not reported["name"]:
+            raise CaptureError(f"component {component} sidecar texture {index} has no name")
+        for key in ("width", "height", "bytes"):
+            value = checked_int(reported.get(key), f"{component} sidecar texture {index} {key}", positive=True)
+            if value != embedded[key]:
+                raise CaptureError(f"component {component} sidecar texture {index} {key} differs from embedded PNG")
+        if reported["name"] != embedded["name"] or reported.get("source") != "tools/blender/finishes.py":
+            raise CaptureError(f"component {component} texture {index} name/provenance differs from embedded PNG")
+    if sidecar.get("coordinates") != "metres; right-handed, +Y up; world origin at plaza centre":
+        raise CaptureError(f"component {component} sidecar coordinate contract is missing or unsupported")
+    if sidecar.get("provenance") != "Original procedural artwork for Wyrm Sun Archive; no third-party assets.":
+        raise CaptureError(f"component {component} sidecar provenance is missing or unsupported")
+    checked_int(sidecar.get("seed"), f"{component} sidecar seed")
+    if not isinstance(sidecar.get("parameters"), dict):
+        raise CaptureError(f"component {component} sidecar parameters must be an object")
+    bounds = sidecar.get("bounds")
+    if not isinstance(bounds, dict) or set(bounds) != {"min", "max"}:
+        raise CaptureError(f"component {component} sidecar bounds must contain min/max")
+    for bound in ("min", "max"):
+        values = bounds[bound]
+        if (not isinstance(values, list) or len(values) != 3 or
+                any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+                    for value in values)):
+            raise CaptureError(f"component {component} sidecar bounds.{bound} must contain three finite numbers")
+    if any(bounds["min"][axis] >= bounds["max"][axis] for axis in range(3)):
+        raise CaptureError(f"component {component} sidecar bounds must have positive extent on all axes")
+    blender_version = sidecar.get("blender")
+    numpy_version = sidecar.get("numpy")
+    if not isinstance(blender_version, str) or not blender_version.startswith("4.5"):
+        raise CaptureError(f"component {component} sidecar must record the Blender 4.5 exporter version")
+    if not isinstance(numpy_version, str) or not numpy_version.strip():
+        raise CaptureError(f"component {component} sidecar numpy version is missing")
+    expected_sources = {
+        "tools/build_assets.py", "tools/blender/export.py", "tools/blender/atelier.py",
+        "tools/blender/finishes.py", f"tools/blender/{component}.py",
+    }
+    sources = sidecar.get("sources")
+    if not isinstance(sources, dict) or set(sources) != expected_sources:
+        raise CaptureError(f"component {component} sidecar source list is incomplete or unexpected")
+    if any(not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None
+           for value in sources.values()):
+        raise CaptureError(f"component {component} sidecar source hashes must be lowercase SHA-256 values")
+    current_sources: dict[str, str | None] = {}
+    source_drift: dict[str, dict[str, str | None]] = {}
+    for relative, expected_hash in sources.items():
+        source_path = ROOT / relative
+        no_symlink_components(source_path)
+        try:
+            current_hash = sha256_file(source_path) if source_path.is_file() else None
+        except OSError:
+            current_hash = None
+        current_sources[relative] = current_hash
+        if current_hash != expected_hash:
+            source_drift[relative] = {"sidecar_sha256": expected_hash, "current_sha256": current_hash}
+    if source_drift:
+        diagnostic = {
+            "component": component, "asset_path": glb_path.relative_to(ROOT).as_posix(),
+            "metadata_path": sidecar_path.relative_to(ROOT).as_posix(),
+            "sidecar_sources": dict(sources), "current_sources": current_sources,
+            "source_drift": source_drift,
+        }
+        if source_diagnostics is not None:
+            source_diagnostics.append(diagnostic)
+        if enforce_current_sources:
+            first = next(iter(source_drift))
+            raise CaptureError(f"component {component} sidecar source hash is stale: {first}; rebuild the GLB")
+    stats = {"nodes": actual["nodes"], "primitives": actual["primitives"],
+             "triangles": actual["triangles"], "materials": actual["materials"],
+             "images": len(actual["textures"])}
+    if any(value <= 0 for value in stats.values()):
+        raise CaptureError(f"component {component} has non-positive GLB statistics")
+    relative_glb = glb_path.relative_to(ROOT).as_posix()
+    relative_sidecar = sidecar_path.relative_to(ROOT).as_posix()
+    return {
+        "component": component, "path": relative_glb, "sha256": digest,
+        "metadata_path": relative_sidecar, "metadata_sha256": sha256_file(sidecar_path),
+        "stats": stats,
+    }
+
+
+def validate_asset_directory(assets_path: Path, required_components: tuple[str, ...],
+                             *, formal: bool,
+                             source_diagnostics: list[dict[str, Any]] | None = None) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    if not required_components or len(set(required_components)) != len(required_components) or any(
+            component not in COMPONENTS for component in required_components):
+        raise CaptureError("requested C component set is empty, duplicated, or unsupported")
+    if formal and required_components != COMPONENTS:
+        raise CaptureError("formal C must request all five components in canonical order")
+    no_symlink_components(assets_path)
+    assets_path = assets_path.resolve()
+    if not assets_path.is_dir():
+        raise CaptureError(f"C asset directory does not exist: {assets_path}")
+    try:
+        assets_path.relative_to(BUILD.resolve())
+    except ValueError as exc:
+        raise CaptureError("C assets must be kept under build/ so generated binary assets stay local and are not committed") from exc
+    expected_names = {f"{name}.{suffix}" for name in COMPONENTS for suffix in ("glb", "json")}
+    present_files: set[str] = set()
+    for path in sorted(assets_path.rglob("*")):
+        if path.is_symlink():
+            raise CaptureError(f"C asset directory contains a symbolic link: {path}")
+        if path.is_dir():
+            raise CaptureError(f"C asset directory must be flat; unexpected subdirectory: {path}")
+        if path.is_file():
+            relative = path.relative_to(assets_path)
+            if len(relative.parts) != 1 or relative.name not in expected_names:
+                raise CaptureError(f"unexpected file in C asset directory: {relative.as_posix()}")
+            present_files.add(relative.name)
+    present_components = []
+    for component in COMPONENTS:
+        expected = {f"{component}.glb", f"{component}.json"}
+        found = expected & present_files
+        if found and found != expected:
+            raise CaptureError(f"C component {component} must have both {component}.glb and {component}.json")
+        if found:
+            present_components.append(component)
+    missing = [component for component in required_components if component not in present_components]
+    if missing:
+        raise CaptureError(f"C asset directory is missing component GLB/sidecar pair(s): {', '.join(missing)}")
+    if formal and tuple(present_components) != COMPONENTS:
+        raise CaptureError("formal C requires exactly all five components: " + ", ".join(COMPONENTS))
+    if formal and present_files != expected_names:
+        raise CaptureError("formal C asset directory must contain exactly the five GLBs and their five JSON sidecars")
+    identities = {
+        component: validate_component_asset(
+            assets_path / f"{component}.glb", component, enforce_current_sources=formal,
+            source_diagnostics=source_diagnostics)
+        for component in required_components
+    }
+    tree_hash, files = sha256_tree(assets_path)
+    return identities, {"path": assets_path.relative_to(ROOT).as_posix(), "sha256": tree_hash, "files": files}
+
+
+def verify_reload_log(log_path: Path, component: str, initial: dict[str, Any],
+                      reload_inputs: list[dict[str, Any]], snapshots_dir: Path) -> dict[str, Any]:
+    try:
+        text = log_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise CaptureError(f"cannot read native reload log {log_path}: {exc}") from exc
+
+    def events(marker: str) -> list[dict[str, Any]]:
+        parsed: list[dict[str, Any]] = []
+        for line in text.splitlines():
+            if marker not in line:
+                continue
+            try:
+                value = json.loads(line.split(marker, 1)[1].strip())
+            except json.JSONDecodeError as exc:
+                raise CaptureError(f"invalid {marker} event in native reload log: {exc}") from exc
+            if not isinstance(value, dict):
+                raise CaptureError(f"{marker} native reload events must be JSON objects")
+            parsed.append(value)
+        return parsed
+
+    def event_path(value: Any, label: str) -> Path:
+        if not isinstance(value, str) or not value:
+            raise CaptureError(f"native reload log {label} path is missing")
+        path = Path(value)
+        if not path.is_absolute():
+            path = ROOT / path
+        return path.resolve()
+
+    reload_events = events("ASSET_RELOAD_JSON ")
+    if len(reload_events) != len(reload_inputs) + 1:
+        raise CaptureError(f"native reload log has {len(reload_events)} asset events, expected {len(reload_inputs) + 1}")
+    active = {"component": component, "path": initial["runtime_path"],
+              "sha256": initial["sha256"], "stats": initial["stats"]}
+    first = reload_events[0]
+    if (first.get("status") != "committed" or first.get("component") != component or
+            event_path(first.get("path"), "initial asset") != Path(active["path"]).resolve() or
+            first.get("sha256") != active["sha256"]):
+        raise CaptureError("native reload log initial component identity does not match the validated GLB")
+    for index, (item, event) in enumerate(zip(reload_inputs, reload_events[1:])):
+        attempted_path = (ROOT / item["path"]).resolve()
+        if (event.get("component") != component or
+                event_path(event.get("path"), f"reload {index}") != attempted_path):
+            raise CaptureError(f"native reload event {index} does not identify the attempted component/path")
+        if item["valid_glb"]:
+            active = {"component": component, "path": str(attempted_path),
+                      "sha256": item["sha256"], "stats": item["stats"]}
+            if event.get("status") != "committed":
+                raise CaptureError(f"native reload event {index} failed to commit a valid GLB")
+        else:
+            if event.get("status") != "retained_previous":
+                raise CaptureError(f"native reload event {index} did not retain the previous component after corrupt GLB")
+            if not isinstance(event.get("error"), str) or not event["error"]:
+                raise CaptureError(f"native reload event {index} lacks the failure reason for retained_previous")
+        if event.get("sha256") != active["sha256"]:
+            raise CaptureError(f"native reload event {index} active SHA does not match the committed/retained component")
+
+    snapshot_events = events("RELOAD_SNAPSHOT_JSON ")
+    if len(snapshot_events) != len(reload_inputs):
+        raise CaptureError(f"native reload log has {len(snapshot_events)} snapshot events, expected {len(reload_inputs)}")
+    for index, event in enumerate(snapshot_events):
+        before = snapshots_dir / f"reload-{index:03d}-before.png"
+        after = snapshots_dir / f"reload-{index:03d}-after.png"
+        if (event.get("attempt") != index or
+                event_path(event.get("before"), f"reload {index} before") != before.resolve(strict=False) or
+                event_path(event.get("after"), f"reload {index} after") != after.resolve(strict=False)):
+            raise CaptureError(f"native reload snapshot event {index} does not match the requested before/after paths")
+    return {"component": component, "path": active["path"], "sha256": active["sha256"], "stats": active["stats"]}
+
+
 def formal_required_ids(stage: str, defaults: dict[str, Any] | None) -> set[str]:
     required = set(FINAL_CAMERAS) | {"hero-2560"} | {f"path-{n:03d}" for n in PATH_FRAMES}
     if stage in ("B", "C"):
@@ -878,81 +1170,64 @@ def execute(args: argparse.Namespace) -> int:
         baseline = None
     assets_path: Path | None = None
     asset_version: dict[str, Any] | None = None
-    asset_identity: dict[str, Any] | None = None
+    asset_identity: list[dict[str, Any]] | None = None
     native_asset_identity: list[dict[str, Any]] | None = None
+    asset_components: tuple[str, ...] | None = None
     reload_paths: list[Path] = []
     reload_snapshot_path: Path | None = None
     reload_asset_inputs: list[dict[str, Any]] = []
+    asset_source_diagnostics: list[dict[str, Any]] = []
     if args.stage == "C":
         assets_input = (args.assets if args.assets.is_absolute() else ROOT / args.assets).absolute()
         no_symlink_components(assets_input)
-        assets_path = assets_input.resolve()
-        try:
-            assets_path.relative_to(BUILD.resolve())
-        except ValueError as exc:
-            raise CaptureError("C assets must be kept under build/ so generated binary assets stay local and are not committed") from exc
-        asset_glb = assets_path / f"{args.component}.glb"
-        asset_sidecar = assets_path / f"{args.component}.json"
-        no_symlink_components(asset_glb)
-        no_symlink_components(asset_sidecar)
-        if not asset_glb.is_file() or not asset_sidecar.is_file():
-            raise CaptureError(f"C1 component requires both {asset_glb.name} and {asset_sidecar.name}")
-        try:
-            sidecar_data = json.loads(asset_sidecar.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise CaptureError(f"invalid component metadata {asset_sidecar}: {exc}") from exc
-        if not isinstance(sidecar_data, dict):
-            raise CaptureError("component metadata root must be a JSON object")
-        asset_sha256 = sha256_file(asset_glb)
-        if (sidecar_data.get("version") != 1 or sidecar_data.get("component") != args.component or
-                sidecar_data.get("file") != asset_glb.name or sidecar_data.get("sha256") != asset_sha256 or
-                sidecar_data.get("bytes") != asset_glb.stat().st_size):
-            raise CaptureError(f"component metadata does not match {asset_glb.name} bytes, component, or version")
-        textures = sidecar_data.get("textures")
-        if not isinstance(textures, list):
-            raise CaptureError("component metadata textures must be a list")
-        stats = {key: sidecar_data.get(source) for key, source in (
-            ("nodes", "nodes"), ("primitives", "primitives"), ("triangles", "triangles"),
-            ("materials", "materials"))}
-        stats["images"] = len(textures)
-        if any(isinstance(value, bool) or not isinstance(value, int) or value < 0 for value in stats.values()):
-            raise CaptureError("component metadata has incomplete or invalid asset statistics")
-        asset_identity = {
-            "component": args.component, "path": str(asset_glb.relative_to(ROOT)), "sha256": asset_sha256,
-            "metadata_path": str(asset_sidecar.relative_to(ROOT)), "metadata_sha256": sha256_file(asset_sidecar),
-            "stats": stats,
-        }
-        native_asset_identity = [{**asset_identity, "runtime_path": str(asset_glb)}]
+        assets_path = assets_input.resolve(strict=False)
+        if not args.preview and assets_path != (BUILD / "assets").resolve():
+            raise CaptureError("formal C assets must use the frozen build/assets directory")
+        asset_components = (args.component,) if args.component else COMPONENTS
+        component_records, asset_version = validate_asset_directory(
+            assets_path, asset_components, formal=not args.preview,
+            source_diagnostics=asset_source_diagnostics)
+        asset_identity = [component_records[name] for name in asset_components]
+        native_asset_identity = [{**record, "runtime_path": str((ROOT / record["path"]).resolve())}
+                                 for record in asset_identity]
+        initial_identity = {item["component"]: item for item in native_asset_identity}
         for requested in args.reload:
             reload_input = (requested if requested.is_absolute() else ROOT / requested).absolute()
             no_symlink_components(reload_input)
-            reload_path = reload_input.resolve()
+            reload_path = reload_input.resolve(strict=False)
+            if reload_path.name != f"{args.component}.glb" or not reload_path.is_file():
+                raise CaptureError(f"C reload path must be an existing {args.component}.glb file: {reload_path}")
             try:
-                relative_reload = reload_path.relative_to(BUILD.resolve())
+                reload_path.relative_to(BUILD.resolve())
             except ValueError as exc:
-                raise CaptureError("C1 reload inputs must be kept under build/") from exc
-            if reload_path.stem != args.component or reload_path.suffix != ".glb":
-                raise CaptureError(f"C1 reload path must be named {args.component}.glb: {reload_path}")
+                raise CaptureError("C reload inputs must be kept under build/") from exc
+            reload_sha = sha256_file(reload_path)
+            try:
+                inspect_glb(reload_path)
+            except ValueError as exc:
+                reload_record = None
+                invalid_reason = str(exc)
+            else:
+                reload_record = validate_component_asset(
+                    reload_path, args.component, enforce_current_sources=False,
+                    source_diagnostics=asset_source_diagnostics)
+                invalid_reason = None
+                native_asset_identity.append({**reload_record, "runtime_path": str(reload_path)})
             reload_paths.append(reload_path)
-            reload_sha = sha256_file(reload_path) if reload_path.is_file() else None
-            reload_asset_inputs.append({"path": relative_reload.as_posix(), "sha256": reload_sha})
-            if reload_sha is not None and all(
-                candidate["runtime_path"] != str(reload_path) or candidate["sha256"] != reload_sha
-                for candidate in native_asset_identity
-            ):
-                native_asset_identity.append({
-                    "component": args.component, "path": relative_reload.as_posix(),
-                    "runtime_path": str(reload_path), "sha256": reload_sha, "stats": None,
-                })
-        asset_identity["reload_candidates"] = [
-            {"path": str(reload_path.relative_to(ROOT)), "sha256": item["sha256"]}
-            for reload_path, item in zip(reload_paths, reload_asset_inputs)
-        ]
+            reload_asset_inputs.append({
+                "component": args.component, "path": reload_path.relative_to(ROOT).as_posix(),
+                "sha256": reload_sha, "valid_glb": reload_record is not None,
+                "expected_status": "committed" if reload_record is not None else "retained_previous",
+                "metadata_path": reload_record["metadata_path"] if reload_record else None,
+                "metadata_sha256": reload_record["metadata_sha256"] if reload_record else None,
+                "stats": reload_record["stats"] if reload_record else None,
+                "invalid_reason": invalid_reason,
+            })
         if args.reload_snapshots is not None:
             snapshots_input = (args.reload_snapshots if args.reload_snapshots.is_absolute()
                                else ROOT / args.reload_snapshots).absolute()
             no_symlink_components(snapshots_input)
-            reload_snapshot_path = snapshots_input.resolve()
+            reload_snapshot_path = snapshots_input.resolve(strict=False)
             try:
                 reload_snapshot_path.relative_to(BUILD.resolve())
             except ValueError as exc:
@@ -969,9 +1244,24 @@ def execute(args: argparse.Namespace) -> int:
                 pass
             else:
                 raise CaptureError("--reload-snapshots must not be a parent of the asset input directory")
-        assets_hash, files = sha256_tree(assets_path)
-        asset_version = {"path": str(assets_path.relative_to(ROOT)), "sha256": assets_hash, "files": files}
+            try:
+                reload_snapshot_path.relative_to(output)
+            except ValueError:
+                pass
+            else:
+                raise CaptureError("--reload-snapshots must not be inside the preview output directory")
+            try:
+                output.relative_to(reload_snapshot_path)
+            except ValueError:
+                pass
+            else:
+                raise CaptureError("--reload-snapshots must not be a parent of the preview output directory")
+            if reload_snapshot_path.exists():
+                if not reload_snapshot_path.is_dir() or any(reload_snapshot_path.iterdir()):
+                    raise CaptureError("--reload-snapshots must be missing or an existing empty directory")
     prior = None if args.preview else validate_previous_stage(args.stage, inputs, shots_hash, baseline)
+    if args.stage == "C" and prior is not None:
+        verify_prior_runtime_environment(prior, RUNTIME_ENVIRONMENT)
     prior_scene_parameters = (prior_hero_scene_parameters(prior)
                               if args.stage == "B" and prior is not None else None)
     if prior is not None and args.stage in ("B", "C"):
@@ -1013,19 +1303,21 @@ def execute(args: argparse.Namespace) -> int:
     if args.dry_run:
         plan_tasks = list(task_list)
         conditional: list[dict[str, Any]] = []
-        if not args.preview and args.stage in ("B", "C"):
-            plan_tasks.extend(task for task in variant_tasks({"point_glow": False, "fog": False})
+        full_preview = args.preview and args.camera is None
+        if (not args.preview or full_preview) and args.stage in ("B", "C"):
+            plan_tasks.extend(task for task in variant_tasks({"point_glow": False, "fog": False},
+                                                             width=width, height=height)
                               if not task["id"].startswith("hero-effect:point-glow-on"))
             for effect in OPTIONAL_EFFECTS:
                 key = EFFECT_FIELDS[effect]
                 optional = {"id": f"hero-effect:{effect}-off", "camera": "hero", "frame": 0,
-                            "width": 1280, "height": 720, "kind": "effect",
+                            "width": width, "height": height, "kind": "effect",
                             "variant": f"effect:{effect}-off", "debug": "final", "disabled": [effect], "exposure": None}
                 conditional.append({"condition": f"render_settings.{key} is true",
                                     "argv": native_argv(binary, args.stage, shots_path, output, optional, assets_path, args.component,
                                                         reload_paths, reload_snapshot_path)})
             enabled = {"id": "hero-effect:point-glow-on", "camera": "hero", "frame": 0,
-                       "width": 1280, "height": 720, "kind": "effect", "variant": "effect:point-glow-on",
+                       "width": width, "height": height, "kind": "effect", "variant": "effect:point-glow-on",
                        "debug": "final", "disabled": [], "enabled": ["point-glow"], "exposure": None}
             conditional.append({"condition": "render_settings.point_glow is false",
                                 "argv": native_argv(binary, args.stage, shots_path, output, enabled, assets_path, args.component,
@@ -1037,6 +1329,7 @@ def execute(args: argparse.Namespace) -> int:
                           "baseline_commit": baseline, "source_commit": current_git["commit"],
                           "build_source_commit": source_commit, "build_stage_identity": build_stage_identity,
                           "baseline_source_hashes": baseline_source_hashes,
+                          "asset_source_diagnostics": asset_source_diagnostics,
                           "configure": recipe["configure"], "build": recipe["build"],
                           "orchestrator": [sys.executable, *sys.argv], "capture_argv": planned,
                           "conditional_capture_argv": conditional},
@@ -1076,15 +1369,15 @@ def execute(args: argparse.Namespace) -> int:
         "equipment": {},
         "toolchain": {},
         "cmake_cache": build_cache,
-        "runtime_environment": {"DISPLAY": None, "WAYLAND_DISPLAY": None, "WAYLAND_SOCKET": None,
-                                "XDG_RUNTIME_DIR": None, "WYRM_SOURCE_CACHE_DIR": "/var/cache/distfiles",
-                                "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/radeon_icd.x86_64.json"},
+        "runtime_environment": dict(RUNTIME_ENVIRONMENT),
         "commands": {**recipe, "capture": [], "orchestrator": [sys.executable, *sys.argv]},
         "runs": [],
         "captures": [],
         "unsupported_variants": [],
         "errors": [],
     }
+    if args.stage == "C":
+        manifest["asset_source_diagnostics"] = asset_source_diagnostics
     manifest_path = output / "manifest.json"
     atomic_json(manifest_path, manifest)
     try:
@@ -1126,6 +1419,15 @@ def execute(args: argparse.Namespace) -> int:
             atomic_json(manifest_path, manifest)
             if run["exit_code"] != 0:
                 raise CaptureError(f"native capture {task['id']} failed with exit {run['exit_code']}; see {run_entry['log']}")
+            expected_reload_identity = None
+            if reload_paths:
+                assert args.component is not None and reload_snapshot_path is not None
+                expected_reload_identity = verify_reload_log(
+                    log_path, args.component, initial_identity[args.component], reload_asset_inputs,
+                    reload_snapshot_path / slug)
+                run_entry["reload_events_verified"] = {
+                    "attempts": len(reload_paths), "final_identity": expected_reload_identity,
+                }
             raw_sidecar_sha = preserve_and_enrich_metadata(metadata_path, raw_metadata_path,
                                                            shots_hash=shots_hash, binary_hash=binary_sha,
                                                            compiled_shader_hashes=actual_shaders)
@@ -1151,7 +1453,9 @@ def execute(args: argparse.Namespace) -> int:
                 geometry_source_sha256=geometry_source_sha256, expected_camera_spec=expected_camera_spec,
                 scene_data=inputs, debug=task.get("debug", "final"), disabled=task.get("disabled", []),
                 enabled=task.get("enabled", []), exposure=task.get("exposure"), defaults=task_defaults,
-                asset_identity=native_asset_identity)
+                asset_identity=native_asset_identity, expected_asset_components=asset_components)
+            if expected_reload_identity is not None and metadata_obj.get("assetIdentity") != expected_reload_identity:
+                raise CaptureError("native assetIdentity does not reflect the ordered committed/retained reload sequence")
             native_geometry_sha = metadata_obj["buildIdentity"]["geometrySourceSha256"]
             if args.stage == "B" and prior_scene_parameters is not None:
                 live_scene_parameters = metadata_obj.get("liveSceneParameters")
@@ -1206,10 +1510,12 @@ def execute(args: argparse.Namespace) -> int:
                     raise CaptureError(f"native B/C metadata for {task['id']} is missing the actual renderGraph dump")
                 try:
                     raw_metadata = json.loads(raw_metadata_path.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError) as exc:
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                     raise CaptureError(f"cannot read raw native metadata for {task['id']}: {exc}") from exc
                 if not isinstance(raw_metadata, dict) or raw_metadata.get("renderGraph") != graph_dump:
                     raise CaptureError(f"renderGraph for {task['id']} differs between native and enriched metadata")
+                if args.stage == "C" and raw_metadata.get("assetIdentity") != metadata_obj.get("assetIdentity"):
+                    raise CaptureError(f"assetIdentity for {task['id']} differs between raw native and enriched metadata")
                 try:
                     graph_obj = json.loads(graph_dump)
                 except json.JSONDecodeError as exc:
@@ -1255,9 +1561,9 @@ def execute(args: argparse.Namespace) -> int:
             capture.update(graph_info)
             manifest["captures"].append(capture)
             atomic_json(manifest_path, manifest)
-            if task["id"] == "hero" and not args.preview and args.stage in ("B", "C"):
+            if task["id"] == "hero" and args.stage in ("B", "C") and (not args.preview or args.camera is None):
                 assert defaults is not None
-                pending.extend(variant_tasks(defaults))
+                pending.extend(variant_tasks(defaults, width=width, height=height))
             index += 1
         if sha256_file(binary) != binary_sha:
             raise CaptureError("capture executable changed during the stage invocation")
@@ -1277,12 +1583,24 @@ def execute(args: argparse.Namespace) -> int:
             if after_assets_hash != asset_version["sha256"]:
                 raise CaptureError("C asset inputs changed during the stage invocation")
         for item in reload_asset_inputs:
-            reload_path = BUILD / item["path"]
-            if item["sha256"] is None:
-                if reload_path.exists():
-                    raise CaptureError(f"C1 reload input appeared during capture: {reload_path}")
-            elif not reload_path.is_file() or sha256_file(reload_path) != item["sha256"]:
-                raise CaptureError(f"C1 reload input changed during capture: {reload_path}")
+            reload_path = ROOT / item["path"]
+            no_symlink_components(reload_path)
+            if not reload_path.is_file() or sha256_file(reload_path) != item["sha256"]:
+                raise CaptureError(f"C reload input changed during capture: {reload_path}")
+            if item["valid_glb"]:
+                component = item["component"]
+                reload_record = validate_component_asset(
+                    reload_path, component, enforce_current_sources=False)
+                if (reload_record["metadata_sha256"] != item["metadata_sha256"] or
+                        reload_record["stats"] != item["stats"]):
+                    raise CaptureError(f"C reload metadata changed during capture: {reload_path}")
+            else:
+                try:
+                    inspect_glb(reload_path)
+                except ValueError:
+                    pass
+                else:
+                    raise CaptureError(f"corrupt C reload input became a valid GLB during capture: {reload_path}")
         if args.preview:
             # Preview manifests are intentionally noncanonical and never satisfy report coverage.
             manifest["status"] = "preview"

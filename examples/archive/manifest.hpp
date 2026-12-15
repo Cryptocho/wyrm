@@ -20,6 +20,8 @@
 #include <string_view>
 #include <variant>
 #include <vector>
+#include <span>
+#include <iostream>
 
 namespace wyrm::examples::archive {
 struct AssetIdentityMetadata final {
@@ -404,6 +406,11 @@ inline std::string escape(std::string_view text) {
   }
   result.push_back('"'); return result;
 }
+
+inline void emitFinalCaptureEvent(const std::filesystem::path& image) {
+  if (!image.empty())
+    std::cout << "CAPTURE_FINAL_JSON {\"screenshot\":" << escape(image.generic_string()) << "}\n";
+}
 inline std::string serialize(const JsonValue& value) {
   if (std::holds_alternative<std::nullptr_t>(value.data)) return "null";
   if (const auto* b = std::get_if<bool>(&value.data)) return *b ? "true" : "false";
@@ -415,6 +422,29 @@ inline std::string serialize(const JsonValue& value) {
   const auto& object = std::get<JsonValue::Object>(value.data); std::string out = "{"; bool first = true;
   for (const auto& [key, entry] : object) { if (!first) out += ','; first = false; out += escape(key) + ':' + serialize(entry); }
   return out + '}';
+}
+
+inline JsonValue assetIdentityValue(const AssetIdentityMetadata& asset) {
+  JsonValue::Object stats;
+  stats.emplace("images", JsonValue{double(asset.images)});
+  stats.emplace("materials", JsonValue{double(asset.materials)});
+  stats.emplace("nodes", JsonValue{double(asset.nodes)});
+  stats.emplace("primitives", JsonValue{double(asset.primitives)});
+  stats.emplace("triangles", JsonValue{double(asset.triangles)});
+  JsonValue::Object identity;
+  identity.emplace("component", JsonValue{asset.component});
+  identity.emplace("path", JsonValue{asset.path});
+  identity.emplace("sha256", JsonValue{asset.sha256});
+  identity.emplace("stats", JsonValue{std::move(stats)});
+  return JsonValue{std::move(identity)};
+}
+
+inline JsonValue assetIdentitiesValue(std::span<const AssetIdentityMetadata> assets) {
+  if (assets.size() == 1) return assetIdentityValue(assets.front());
+  JsonValue::Array identities;
+  identities.reserve(assets.size());
+  for (const auto& asset : assets) identities.push_back(assetIdentityValue(asset));
+  return JsonValue{std::move(identities)};
 }
 
 inline std::string renderGraphLabelsJson(std::string_view graphJson) {
@@ -486,7 +516,7 @@ inline void writeMetadata(const std::filesystem::path& path, const ShotManifest&
                           std::string_view geometrySha256, std::string_view cameraName, std::uint32_t frame,
                           std::uint32_t width, std::uint32_t height, const wyrm::Scene& scene,
                           const std::filesystem::path& image, const wyrm::render3d::Renderer* renderer = nullptr,
-                          const AssetIdentityMetadata* asset = nullptr) {
+                          std::span<const AssetIdentityMetadata> assets = {}) {
   const auto& camera = scene.camera;
   const auto view = camera.view();
   const auto projection = camera.projection(float(width) / float(height));
@@ -536,29 +566,18 @@ inline void writeMetadata(const std::filesystem::path& path, const ShotManifest&
       << "  \"sceneInputs\": " << serialize(manifest.sceneInputs) << ",\n"
       << "  \"liveSceneParameters\": " << sceneParametersJson(scene) << ",\n"
       << "  \"renderSettings\": " << renderSettings << ",\n";
-  if (asset) {
-    JsonValue::Object stats;
-    stats.emplace("images", JsonValue{double(asset->images)});
-    stats.emplace("materials", JsonValue{double(asset->materials)});
-    stats.emplace("nodes", JsonValue{double(asset->nodes)});
-    stats.emplace("primitives", JsonValue{double(asset->primitives)});
-    stats.emplace("triangles", JsonValue{double(asset->triangles)});
-    JsonValue::Object identity;
-    identity.emplace("component", JsonValue{asset->component});
-    identity.emplace("path", JsonValue{asset->path});
-    identity.emplace("sha256", JsonValue{asset->sha256});
-    identity.emplace("stats", JsonValue{std::move(stats)});
-    out << "  \"assetIdentity\": " << serialize(JsonValue{std::move(identity)}) << ",\n";
-  }
+  if (!assets.empty())
+    out << "  \"assetIdentity\": " << serialize(assetIdentitiesValue(assets)) << ",\n";
   if (stage != "A" && renderer) out << "  \"renderGraph\": " << escape(renderer->lastGraph()) << ",\n";
   out << "  \"image\": " << escape(image.generic_string()) << "\n}\n";
   if (!out) throw std::runtime_error("failed while writing metadata: " + path.string());
 }
 inline void enrichBenchmarkAssetIdentity(const std::filesystem::path& path,
-                                         const AssetIdentityMetadata& asset,
+                                         std::span<const AssetIdentityMetadata> assets,
                                          std::string_view sourceShaderHashesJson,
                                          std::string_view effectiveSettingsJson,
                                          std::string_view renderGraphJson) {
+  if (assets.empty()) throw std::invalid_argument("benchmark asset identity list is empty");
   std::ifstream input(path, std::ios::binary);
   if (!input) throw std::runtime_error("cannot read benchmark JSON: " + path.string());
   const std::string bytes{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
@@ -571,25 +590,13 @@ inline void enrichBenchmarkAssetIdentity(const std::filesystem::path& path,
   (void)JsonParser(std::string(renderGraphJson)).parse();
   (void)JsonParser(std::string(sourceShaderHashesJson)).parse();
 
-  JsonValue::Object stats;
-  stats.emplace("images", JsonValue{double(asset.images)});
-  stats.emplace("materials", JsonValue{double(asset.materials)});
-  stats.emplace("nodes", JsonValue{double(asset.nodes)});
-  stats.emplace("primitives", JsonValue{double(asset.primitives)});
-  stats.emplace("triangles", JsonValue{double(asset.triangles)});
-  JsonValue::Object identity;
-  identity.emplace("component", JsonValue{asset.component});
-  identity.emplace("path", JsonValue{asset.path});
-  identity.emplace("sha256", JsonValue{asset.sha256});
-  identity.emplace("stats", JsonValue{std::move(stats)});
-
   auto insertion = bytes.find_last_not_of(" \t\r\n");
   if (insertion == std::string::npos || bytes[insertion] != '}')
     throw std::runtime_error("benchmark JSON does not end with an object");
   while (insertion > 0 && (bytes[insertion - 1] == ' ' || bytes[insertion - 1] == '\t' ||
                            bytes[insertion - 1] == '\r' || bytes[insertion - 1] == '\n'))
     --insertion;
-  std::string enrichment = ",\n  \"assetIdentity\":" + serialize(JsonValue{std::move(identity)});
+  std::string enrichment = ",\n  \"assetIdentity\":" + serialize(assetIdentitiesValue(assets));
   enrichment += ",\n  \"effectiveRenderSettings\":" + std::string(effectiveSettingsJson);
   enrichment += ",\n  \"renderGraph\":" + std::string(renderGraphJson);
   enrichment += ",\n  \"sourceShaderHashes\":" + std::string(sourceShaderHashesJson);

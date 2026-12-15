@@ -10,7 +10,7 @@ import math
 import bpy
 from mathutils import Matrix
 
-from finishes import material
+from finishes import STONE, material
 
 
 _TO_BLENDER = Matrix(((1, 0, 0, 0), (0, 0, -1, 0), (0, 1, 0, 0), (0, 0, 0, 1)))
@@ -102,6 +102,7 @@ def lathe(name, parent, profile, finish, *, sides=144, transform=None):
 
     finish can be one key per profile edge. Split normals keep profile creases
     crisp but remove radial facets. Angle zero lies on +Z as in observatory.cpp.
+    Horizontal stone faces use planar metric UVs so veins cross the axis.
     """
     if sides < 3 or len(profile) < 2 or any(r < 0 for r, h in profile):
         raise ValueError(f"{name}: invalid lathe profile or side count")
@@ -124,7 +125,9 @@ def lathe(name, parent, profile, finish, *, sides=144, transform=None):
     v = 0
     for j, ((r, h), (s, k), key) in enumerate(zip(profile[:-1], profile[1:], finish, strict=True)):
         length = math.hypot(k - h, s - r)
-        if not length or not (r or s):
+        if r == 0 and s == 0 and length:
+            continue
+        if not length:
             raise ValueError(f"{name}: collapsed profile edge {j}")
         dr, dy = (s - r) / length, (k - h) / length
         n = [(x * dy, -dr, z * dy) for x, z in radial]
@@ -145,6 +148,8 @@ def lathe(name, parent, profile, finish, *, sides=144, transform=None):
                 faces.append((a[i], a[t], b[t], b[i]))
                 normals.append((n[i], n[t], n[t], n[i]))
                 uvs.append(((u, v), (w, v), (w, v + length), (u, v + length)))
+            if key in STONE and k == h:
+                uvs[-1] = [(vertices[p][0], vertices[p][2]) for p in faces[-1]]
             keys.append(key)
         v += length
     return mesh(name, parent, vertices, faces, keys, uvs=uvs, normals=normals, smooth=True, transform=transform)

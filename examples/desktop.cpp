@@ -18,6 +18,8 @@
 #include <stdexcept>
 #include <thread>
 #include <optional>
+#include <span>
+#include <vector>
 
 namespace {
 using wyrm::platform::Key;
@@ -80,9 +82,10 @@ int main(int argc, char** argv) try {
 #ifdef WYRM_WITH_ASSETS
   std::optional<wyrm::examples::SceneAssetRuntime> assetRuntime;
   if (!options.assets.empty()) {
-    assetRuntime.emplace(wyrm::examples::attachSceneComponent(
-        scene, renderer, options.component, options.assets, wyrm::examples::geometrySourceSha256()));
-    wyrm::examples::emitAssetReloadEvent("committed", assetRuntime->current.path, *assetRuntime);
+    assetRuntime.emplace(wyrm::examples::attachSceneAssets(
+        scene, renderer, options.assets, options.component, wyrm::examples::geometrySourceSha256()));
+    for (std::size_t index = 0; index < assetRuntime->components.size(); ++index)
+      wyrm::examples::emitAssetReloadEvent("committed", assetRuntime->logicalPaths[index], *assetRuntime);
     for (const auto& path : options.reloads) {
       std::string error;
       if (wyrm::examples::reloadSceneComponent(*assetRuntime, scene, renderer, path, &error))
@@ -95,12 +98,14 @@ int main(int argc, char** argv) try {
   const auto reloadOnRisingEdge = [&] {
     const bool isDown = window.keyDown(Key::R);
     if (isDown && !reloadKeyWasDown && assetRuntime) {
-      const auto path = assetRuntime->current.path;
-      std::string error;
-      if (wyrm::examples::reloadSceneComponent(*assetRuntime, scene, renderer, path, &error))
-        wyrm::examples::emitAssetReloadEvent("committed", path, *assetRuntime);
-      else
-        wyrm::examples::emitAssetReloadEvent("retained_previous", path, *assetRuntime, error);
+      const auto targets = wyrm::examples::desktopReloadTargets(*assetRuntime, options.reloads);
+      for (const auto& path : targets) {
+        std::string error;
+        if (wyrm::examples::reloadSceneComponent(*assetRuntime, scene, renderer, path, &error))
+          wyrm::examples::emitAssetReloadEvent("committed", path, *assetRuntime);
+        else
+          wyrm::examples::emitAssetReloadEvent("retained_previous", path, *assetRuntime, error);
+      }
     }
     reloadKeyWasDown = isDown;
   };
@@ -148,10 +153,12 @@ int main(int argc, char** argv) try {
     recorder->writeJson(options.benchmark, options.version, extent.width, extent.height, 120, 600, 0,
                         settingsJson, graphJson);
 #ifdef WYRM_WITH_ASSETS
-    if (assetRuntime)
+    if (assetRuntime) {
+      const auto identities = wyrm::examples::assetIdentityMetadata(*assetRuntime);
       wyrm::examples::archive::enrichBenchmarkAssetIdentity(
-          options.benchmark, wyrm::examples::assetIdentityMetadata(*assetRuntime),
-          wyrm::examples::shaderHashesJson(), renderer.settingsJson(), renderer.lastGraph());
+          options.benchmark, identities, wyrm::examples::shaderHashesJson(),
+          renderer.settingsJson(), renderer.lastGraph());
+    }
 #endif
   } else if (options.playPath) {
     std::cout << "Playing the fixed 480-frame camera path at 60 Hz.\n";
@@ -171,7 +178,7 @@ int main(int argc, char** argv) try {
     }
   } else {
 #ifdef WYRM_WITH_ASSETS
-    if (assetRuntime) std::cout << "按 R 重新加载当前 GLB；失败时保留上一有效版本。\n";
+    if (assetRuntime) std::cout << "按 R 重新加载启动时配置的 GLB 文件；未配置 --reload 时重载全部当前组件。失败时保留上一有效版本。\n";
 #endif
     std::cout << "WASD 移动，Q/E 升降，方向键转动视角，Shift 加速，Esc 退出。\n";
     auto last = std::chrono::steady_clock::now();
@@ -191,19 +198,18 @@ int main(int argc, char** argv) try {
     }
   }
   if (!options.screenshot.empty()) device.savePng(options.screenshot);
-  wyrm::examples::emitFinalCaptureEvent(options.screenshot);
+  wyrm::examples::archive::emitFinalCaptureEvent(options.screenshot);
   if (!options.metadata.empty()) {
-    const wyrm::examples::archive::AssetIdentityMetadata* assetMetadata = nullptr;
+    std::vector<wyrm::examples::archive::AssetIdentityMetadata> assetMetadata;
 #ifdef WYRM_WITH_ASSETS
-    std::optional<wyrm::examples::archive::AssetIdentityMetadata> assetMetadataStorage;
-    if (assetRuntime) assetMetadataStorage = wyrm::examples::assetIdentityMetadata(*assetRuntime);
-    if (assetMetadataStorage) assetMetadata = &*assetMetadataStorage;
+    if (assetRuntime) assetMetadata = wyrm::examples::assetIdentityMetadata(*assetRuntime);
 #endif
+    const std::span<const wyrm::examples::archive::AssetIdentityMetadata> assets{assetMetadata};
     wyrm::examples::archive::writeMetadata(
         options.metadata, manifest, options.version, wyrm::examples::sourceCommit(),
         wyrm::examples::shaderHashesJson(), wyrm::examples::geometrySourceSha256(),
         options.camera, finalFrame, device.extent().width, device.extent().height, scene, options.screenshot,
-        options.version == "A" ? nullptr : &renderer, assetMetadata);
+        options.version == "A" ? nullptr : &renderer, assets);
   }
   return 0;
 } catch (const std::exception& error) {

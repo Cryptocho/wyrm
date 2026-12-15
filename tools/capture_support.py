@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import struct
 import os
 import platform
 import shutil
@@ -51,6 +52,192 @@ def sha256_tree(root: Path) -> tuple[str, list[dict[str, Any]]]:
     if not entries:
         raise ValueError(f"asset directory contains no files: {root}")
     return sha256_bytes(canonical_json(entries)), entries
+def inspect_glb(path: Path) -> dict[str, Any]:
+    """Read actual glTF 2.0 container/content statistics without trusting a sidecar."""
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise ValueError(f"cannot read GLB {path}: {exc}") from exc
+    if len(data) < 20 or data[:4] != b"glTF":
+        raise ValueError(f"not a GLB 2.0 binary: {path}")
+    magic, version, total_length = struct.unpack_from("<4sII", data, 0)
+    if magic != b"glTF" or version != 2 or total_length != len(data):
+        raise ValueError(f"invalid GLB header/version/length: {path}")
+    chunks: list[tuple[int, int, int]] = []
+    offset = 12
+    while offset < total_length:
+        if offset + 8 > total_length:
+            raise ValueError(f"truncated GLB chunk header: {path}")
+        length, kind = struct.unpack_from("<II", data, offset)
+        start, end = offset + 8, offset + 8 + length
+        if length % 4 or end > total_length:
+            raise ValueError(f"invalid GLB chunk bounds: {path}")
+        chunks.append((kind, start, end))
+        offset = end
+    if offset != total_length or not chunks or chunks[0][0] != 0x4E4F534A:
+        raise ValueError(f"GLB must begin with one JSON chunk: {path}")
+    if sum(kind == 0x4E4F534A for kind, _, _ in chunks) != 1:
+        raise ValueError(f"GLB must contain exactly one JSON chunk: {path}")
+    json_chunk = data[chunks[0][1]:chunks[0][2]].rstrip(b" \t\r\n\0")
+    try:
+        document = json.loads(json_chunk)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"invalid glTF JSON in {path}: {exc}") from exc
+    if not isinstance(document, dict):
+        raise ValueError(f"GLB JSON root must be an object: {path}")
+    asset = document.get("asset")
+    if not isinstance(asset, dict) or asset.get("version") != "2.0":
+        raise ValueError(f"GLB asset.version must be 2.0: {path}")
+    used = document.get("extensionsUsed", [])
+    required = document.get("extensionsRequired", [])
+    if (not isinstance(used, list) or any(not isinstance(item, str) for item in used) or
+            not isinstance(required, list) or any(not isinstance(item, str) for item in required) or
+            set(used) - {"KHR_materials_emissive_strength"}):
+        raise ValueError(f"GLB uses an unsupported required/optional extension: {path}")
+    if set(required) - set(used):
+        raise ValueError(f"GLB extensionsRequired is not a subset of extensionsUsed: {path}")
+    buffers = document.get("buffers")
+    if not isinstance(buffers, list) or len(buffers) != 1 or not isinstance(buffers[0], dict) or "uri" in buffers[0]:
+        raise ValueError(f"GLB must have one embedded buffer and no external URI: {path}")
+    declared_length = buffers[0].get("byteLength")
+    if isinstance(declared_length, bool) or not isinstance(declared_length, int) or declared_length <= 0:
+        raise ValueError(f"GLB buffer byteLength is invalid: {path}")
+    bin_chunks = [(start, end) for kind, start, end in chunks if kind == 0x004E4942]
+    if len(bin_chunks) != 1:
+        raise ValueError(f"GLB must contain exactly one BIN chunk: {path}")
+    binary = data[bin_chunks[0][0]:bin_chunks[0][1]]
+    if len(binary) < declared_length or len(binary) - declared_length > 3:
+        raise ValueError(f"GLB BIN chunk length does not match its buffer declaration: {path}")
+
+    buffer_views = document.get("bufferViews", [])
+    accessors = document.get("accessors", [])
+    if not isinstance(buffer_views, list) or not isinstance(accessors, list):
+        raise ValueError(f"GLB bufferViews/accessors must be arrays: {path}")
+    for index, view in enumerate(buffer_views):
+        if not isinstance(view, dict):
+            raise ValueError(f"GLB bufferView {index} must be an object: {path}")
+        buffer_index = view.get("buffer", 0)
+        if isinstance(buffer_index, bool) or not isinstance(buffer_index, int) or buffer_index != 0:
+            raise ValueError(f"GLB bufferView {index} must reference embedded buffer zero: {path}")
+        start, length = view.get("byteOffset", 0), view.get("byteLength")
+        if (isinstance(start, bool) or not isinstance(start, int) or isinstance(length, bool) or
+                not isinstance(length, int) or start < 0 or length <= 0 or start + length > declared_length):
+            raise ValueError(f"GLB bufferView {index} is outside the embedded buffer: {path}")
+    for index, accessor in enumerate(accessors):
+        if not isinstance(accessor, dict) or isinstance(accessor.get("count"), bool) or not isinstance(accessor.get("count"), int) or accessor["count"] <= 0:
+            raise ValueError(f"GLB accessor {index} has an invalid count: {path}")
+        view_index = accessor.get("bufferView")
+        if view_index is not None and (isinstance(view_index, bool) or not isinstance(view_index, int) or not 0 <= view_index < len(buffer_views)):
+            raise ValueError(f"GLB accessor {index} has an invalid bufferView: {path}")
+    meshes = document.get("meshes", [])
+    nodes = document.get("nodes", [])
+    materials = document.get("materials", [])
+    if not all(isinstance(value, list) for value in (meshes, nodes, materials)):
+        raise ValueError(f"GLB nodes/meshes/materials must be arrays: {path}")
+    for index, node in enumerate(nodes):
+        if not isinstance(node, dict):
+            raise ValueError(f"GLB node {index} must be an object: {path}")
+        mesh_index = node.get("mesh")
+        if mesh_index is not None and (isinstance(mesh_index, bool) or not isinstance(mesh_index, int) or not 0 <= mesh_index < len(meshes)):
+            raise ValueError(f"GLB node {index} references an invalid mesh: {path}")
+        children = node.get("children", [])
+        if not isinstance(children, list) or any(isinstance(child, bool) or not isinstance(child, int) or not 0 <= child < len(nodes) for child in children):
+            raise ValueError(f"GLB node {index} has an invalid child reference: {path}")
+    mesh_counts: list[tuple[int, int]] = []
+    for mesh_index, mesh in enumerate(meshes):
+        parts = mesh.get("primitives") if isinstance(mesh, dict) else None
+        if not isinstance(parts, list) or not parts:
+            raise ValueError(f"GLB mesh {mesh_index} has no primitives: {path}")
+        mesh_primitives = mesh_triangles = 0
+        for part in parts:
+            if not isinstance(part, dict) or part.get("mode", 4) != 4:
+                raise ValueError(f"GLB mesh {mesh_index} must contain triangle primitives: {path}")
+            attributes = part.get("attributes")
+            if not isinstance(attributes, dict) or not {"POSITION", "NORMAL", "TEXCOORD_0", "TANGENT"} <= attributes.keys():
+                raise ValueError(f"GLB mesh {mesh_index} has incomplete vertex attributes: {path}")
+            for attribute, accessor_index in attributes.items():
+                if (not isinstance(attribute, str) or isinstance(accessor_index, bool) or
+                        not isinstance(accessor_index, int) or not 0 <= accessor_index < len(accessors)):
+                    raise ValueError(f"GLB mesh {mesh_index} has an invalid attribute accessor: {path}")
+            position_count = accessors[attributes["POSITION"]]["count"]
+            if any(accessors[index]["count"] != position_count for index in attributes.values()):
+                raise ValueError(f"GLB mesh {mesh_index} vertex attribute counts disagree: {path}")
+            material_index = part.get("material")
+            if material_index is not None and (isinstance(material_index, bool) or not isinstance(material_index, int) or not 0 <= material_index < len(materials)):
+                raise ValueError(f"GLB mesh {mesh_index} references an invalid material: {path}")
+            index_accessor = part.get("indices")
+            if index_accessor is None:
+                count = position_count
+            else:
+                if isinstance(index_accessor, bool) or not isinstance(index_accessor, int) or not 0 <= index_accessor < len(accessors):
+                    raise ValueError(f"GLB mesh {mesh_index} references an invalid index accessor: {path}")
+                accessor = accessors[index_accessor]
+                if accessor.get("type") != "SCALAR" or accessor.get("componentType") not in (5121, 5123, 5125):
+                    raise ValueError(f"GLB mesh {mesh_index} indices must use scalar unsigned integers: {path}")
+                count = accessor["count"]
+            if count % 3:
+                raise ValueError(f"GLB mesh {mesh_index} primitive count is not divisible by three: {path}")
+            mesh_primitives += 1
+            mesh_triangles += count // 3
+        mesh_counts.append((mesh_primitives, mesh_triangles))
+    primitives = triangles = 0
+    for node in nodes:
+        mesh_index = node.get("mesh")
+        if mesh_index is not None:
+            primitives += mesh_counts[mesh_index][0]
+            triangles += mesh_counts[mesh_index][1]
+
+    images = document.get("images", [])
+    if not isinstance(images, list):
+        raise ValueError(f"GLB images must be an array: {path}")
+    texture_records: list[dict[str, Any]] = []
+    for index, image in enumerate(images):
+        if not isinstance(image, dict) or image.get("mimeType") != "image/png" or "uri" in image:
+            raise ValueError(f"GLB image {index} must be an embedded PNG: {path}")
+        view_index = image.get("bufferView")
+        if isinstance(view_index, bool) or not isinstance(view_index, int) or not 0 <= view_index < len(buffer_views):
+            raise ValueError(f"GLB image {index} references an invalid bufferView: {path}")
+        view = buffer_views[view_index]
+        start = view.get("byteOffset", 0)
+        blob = binary[start:start + view["byteLength"]]
+        if len(blob) < 24 or blob[:8] != b"\x89PNG\r\n\x1a\n" or blob[12:16] != b"IHDR":
+            raise ValueError(f"GLB image {index} is not a valid embedded PNG: {path}")
+        width, height = struct.unpack_from(">II", blob, 16)
+        if not width or not height:
+            raise ValueError(f"GLB image {index} has invalid PNG dimensions: {path}")
+        texture_records.append({"name": image.get("name", ""), "width": width, "height": height,
+                                "bytes": view["byteLength"]})
+    textures = document.get("textures", [])
+    if not isinstance(textures, list):
+        raise ValueError(f"GLB textures must be an array: {path}")
+    for index, texture in enumerate(textures):
+        source = texture.get("source") if isinstance(texture, dict) else None
+        if isinstance(source, bool) or not isinstance(source, int) or not 0 <= source < len(images):
+            raise ValueError(f"GLB texture {index} references an invalid image: {path}")
+    for index, material in enumerate(materials):
+        if not isinstance(material, dict):
+            raise ValueError(f"GLB material {index} must be an object: {path}")
+        pbr = material.get("pbrMetallicRoughness")
+        normal = material.get("normalTexture")
+        occlusion = material.get("occlusionTexture")
+        if (not isinstance(pbr, dict) or not isinstance(normal, dict) or not isinstance(occlusion, dict) or
+                not isinstance(pbr.get("baseColorTexture"), dict) or
+                not isinstance(pbr.get("metallicRoughnessTexture"), dict) or
+                pbr["metallicRoughnessTexture"].get("index") != occlusion.get("index")):
+            raise ValueError(f"GLB material {index} lacks the required embedded PBR texture channels: {path}")
+        infos = [pbr["baseColorTexture"], pbr["metallicRoughnessTexture"], normal, occlusion]
+        if isinstance(material.get("emissiveTexture"), dict):
+            infos.append(material["emissiveTexture"])
+        for info in infos:
+            texture_index = info.get("index")
+            if isinstance(texture_index, bool) or not isinstance(texture_index, int) or not 0 <= texture_index < len(textures):
+                raise ValueError(f"GLB material {index} references an invalid texture: {path}")
+    return {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+            "nodes": len(nodes), "meshes": len(meshes), "primitives": primitives,
+            "triangles": triangles, "materials": len(materials), "textures": texture_records,
+            "generator": document.get("asset", {}).get("generator")}
+
+
 
 
 def atomic_json(path: Path, value: Any) -> None:
@@ -73,7 +260,7 @@ def ensure_within(path: Path, parent: Path, what: str) -> Path:
 def clean_child_environment() -> dict[str, str]:
     env = os.environ.copy()
     # Captures are always headless/offscreen; do not borrow the user's desktop session.
-    for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XDG_RUNTIME_DIR"):
+    for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE"):
         env.pop(key, None)
     env["WYRM_SOURCE_CACHE_DIR"] = "/var/cache/distfiles"
     env["VK_DRIVER_FILES"] = "/usr/share/vulkan/icd.d/radeon_icd.x86_64.json"

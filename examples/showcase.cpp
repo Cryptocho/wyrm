@@ -142,9 +142,10 @@ int main(int argc, char** argv) {
 #ifdef WYRM_WITH_ASSETS
     std::optional<wyrm::examples::SceneAssetRuntime> assetRuntime;
     if (!options.assets.empty()) {
-      assetRuntime.emplace(wyrm::examples::attachSceneComponent(
-          scene, renderer, options.component, options.assets, wyrm::examples::geometrySourceSha256()));
-      wyrm::examples::emitAssetReloadEvent("committed", assetRuntime->current.path, *assetRuntime);
+      assetRuntime.emplace(wyrm::examples::attachSceneAssets(
+          scene, renderer, options.assets, options.component, wyrm::examples::geometrySourceSha256()));
+      for (std::size_t index = 0; index < assetRuntime->components.size(); ++index)
+        wyrm::examples::emitAssetReloadEvent("committed", assetRuntime->logicalPaths[index], *assetRuntime);
       if (options.reloadSnapshots.empty()) {
         for (const auto& path : options.reloads) {
           std::string error;
@@ -248,17 +249,18 @@ int main(int argc, char** argv) {
         if (options.version != "A") renderer.renderFrame(scene);
         lastImage = firstSequenceImage;
       }
-      std::optional<wyrm::examples::archive::AssetIdentityMetadata> assetMetadata;
+      std::vector<wyrm::examples::archive::AssetIdentityMetadata> assetMetadata;
 #ifdef WYRM_WITH_ASSETS
       if (assetRuntime) assetMetadata = wyrm::examples::assetIdentityMetadata(*assetRuntime);
 #endif
+      const std::span<const wyrm::examples::archive::AssetIdentityMetadata> assets{assetMetadata};
       wyrm::examples::archive::writeMetadata(
           options.metadata, manifest, options.version, wyrm::examples::sourceCommit(),
           wyrm::examples::shaderHashesJson(), wyrm::examples::geometrySourceSha256(),
           options.camera, metadataFrame, options.width, options.height, scene, lastImage,
-          options.version == "A" ? nullptr : &renderer, assetMetadata ? &*assetMetadata : nullptr);
+          options.version == "A" ? nullptr : &renderer, assets);
     }
-    wyrm::examples::emitFinalCaptureEvent(lastImage);
+    wyrm::examples::archive::emitFinalCaptureEvent(lastImage);
     std::cout << "Rendered the " << kScene << " Sun Archive scene at " << options.width << 'x' << options.height
               << " for " << options.frames << " frame(s)\n";
     return 0;
