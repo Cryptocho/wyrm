@@ -65,6 +65,34 @@
       "displayName": "Wyrm desktop window (validation)",
       "binaryDir": "${sourceDir}/build/desktop",
       "cacheVariables": { "WYRM_BUILD_DESKTOP": "ON" }
+    },
+    {
+      "name": "archive-A",
+      "displayName": "Wyrm First Light A frozen baseline (Release)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/archive-A",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "BUILD_TESTING": "OFF",
+        "WYRM_BUILD_3D": "ON",
+        "WYRM_BUILD_DESKTOP": "ON",
+        "WYRM_ENABLE_VALIDATION": "OFF",
+        "WYRM_EXPECT_BUILD_STAGE": "A"
+      }
+    },
+    {
+      "name": "archive-current",
+      "displayName": "Wyrm current archive renderer (Release)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/archive-current",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "BUILD_TESTING": "OFF",
+        "WYRM_BUILD_3D": "ON",
+        "WYRM_BUILD_DESKTOP": "ON",
+        "WYRM_ENABLE_VALIDATION": "OFF",
+        "WYRM_EXPECT_BUILD_STAGE": "current"
+      }
     }
   ],
   "buildPresets": [
@@ -74,7 +102,9 @@
     { "name": "2d", "configurePreset": "2d" },
     { "name": "3d", "configurePreset": "3d" },
     { "name": "mixed", "configurePreset": "mixed" },
-    { "name": "desktop", "configurePreset": "desktop" }
+    { "name": "desktop", "configurePreset": "desktop" },
+    { "name": "archive-A", "configurePreset": "archive-A" },
+    { "name": "archive-current", "configurePreset": "archive-current" }
   ],
   "testPresets": [
     { "name": "core", "configurePreset": "core", "output": { "outputOnFailure": true } },

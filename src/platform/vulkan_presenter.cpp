@@ -3,6 +3,7 @@
 #include <wyrm/graphics/device.hpp>
 #include <wyrm/platform/window.hpp>
 
+#include <wyrm/metrics/recorder.hpp>
 #include "graphics/device_access.hpp"
 
 #include <lvk/vulkan/VulkanClasses.h>
@@ -11,10 +12,13 @@
 #include <GLFW/glfw3.h>
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <cstdint>
 #include <vector>
 
 namespace wyrm::platform {
@@ -69,6 +73,16 @@ VkPresentModeKHR choosePresentMode(VkPhysicalDevice gpu, VkSurfaceKHR surface) {
   return VK_PRESENT_MODE_FIFO_KHR;
 }
 
+const char* presentModeName(VkPresentModeKHR mode) {
+  switch (mode) {
+    case VK_PRESENT_MODE_IMMEDIATE_KHR: return "IMMEDIATE";
+    case VK_PRESENT_MODE_MAILBOX_KHR: return "MAILBOX";
+    case VK_PRESENT_MODE_FIFO_KHR: return "FIFO";
+    case VK_PRESENT_MODE_FIFO_RELAXED_KHR: return "FIFO_RELAXED";
+    default: return "UNKNOWN";
+  }
+}
+
 void transition(VkCommandBuffer cmd, VkImage image, VkImageLayout before, VkImageLayout after,
                 VkPipelineStageFlags srcStage, VkAccessFlags srcAccess,
                 VkPipelineStageFlags dstStage, VkAccessFlags dstAccess) {
@@ -101,6 +115,9 @@ struct VulkanPresenter::Impl final {
   const VkDevice vk = graphics::vkDevice(device);
   const VkPhysicalDevice gpu = graphics::physicalDevice(device);
   const VkQueue queue = graphics::graphicsQueue(device);
+  VkQueryPool blitQueries{};
+  double timestampPeriodMs = 0.0;
+  std::uint32_t timestampValidBits = 0;
   VkSurfaceKHR surface{};
   VkSwapchainKHR chain{};
   VkExtent2D extent{};
@@ -113,6 +130,7 @@ struct VulkanPresenter::Impl final {
   lvk::Holder<lvk::BufferHandle> staging;
   lvk::Holder<lvk::TextureHandle> bgra;
   bool srgb = false;
+  VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
   struct RetiredSwapchain final {
     VkSwapchainKHR chain = VK_NULL_HANDLE;
     std::vector<VkSemaphore> semaphores;
@@ -134,6 +152,7 @@ struct VulkanPresenter::Impl final {
     }
     destroyChain(chain, finished);
     for (auto& old : retired) destroyChain(old.chain, old.semaphores);
+    if (blitQueries != VK_NULL_HANDLE) vkDestroyQueryPool(vk, blitQueries, nullptr);
     if (presentFence != VK_NULL_HANDLE) vkDestroyFence(vk, presentFence, nullptr);
     if (available != VK_NULL_HANDLE) vkDestroySemaphore(vk, available, nullptr);
     if (pool != VK_NULL_HANDLE) vkDestroyCommandPool(vk, pool, nullptr);
@@ -163,6 +182,36 @@ struct VulkanPresenter::Impl final {
     auto& nativeContext = static_cast<lvk::VulkanContext&>(graphics::context(device));
     presentFencesEnabled = nativeContext.has_KHR_swapchain_maintenance1_;
     if (!supported) throw std::runtime_error("The selected graphics queue cannot present to this GLFW surface");
+    auto* recorder = graphics::detail::DeviceAccess::recorder(device);
+    bool blitTimestampAvailable = false;
+    if (recorder != nullptr && recorder->timestampQueriesAvailable()) {
+      std::uint32_t familyCount = 0;
+      vkGetPhysicalDeviceQueueFamilyProperties(gpu, &familyCount, nullptr);
+      std::vector<VkQueueFamilyProperties> families(familyCount);
+      vkGetPhysicalDeviceQueueFamilyProperties(gpu, &familyCount, families.data());
+      if (family < familyCount) {
+        timestampValidBits = families[family].timestampValidBits;
+      }
+      VkPhysicalDeviceProperties properties{};
+      vkGetPhysicalDeviceProperties(gpu, &properties);
+      timestampPeriodMs = static_cast<double>(properties.limits.timestampPeriod) * 1.0e-6;
+      if (timestampValidBits != 0 && timestampPeriodMs > 0.0) {
+        VkQueryPoolCreateInfo queryInfo{};
+        queryInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        queryInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        queryInfo.queryCount = 2;
+        blitTimestampAvailable =
+            vkCreateQueryPool(vk, &queryInfo, nullptr, &blitQueries) == VK_SUCCESS &&
+            blitQueries != VK_NULL_HANDLE;
+      }
+      if (!blitTimestampAvailable && blitQueries != VK_NULL_HANDLE) {
+        vkDestroyQueryPool(vk, blitQueries, nullptr);
+        blitQueries = VK_NULL_HANDLE;
+      }
+    }
+    if (recorder != nullptr) {
+      recorder->setPresentBlitTimestampCapability(blitTimestampAvailable);
+    }
     VkFormatProperties props{};
     vkGetPhysicalDeviceFormatProperties(gpu, graphics::colorImageFormat(device), &props);
     if (!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT)) {
@@ -223,7 +272,11 @@ struct VulkanPresenter::Impl final {
     info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.preTransform = caps.currentTransform;
     info.compositeAlpha = chooseAlpha(caps.supportedCompositeAlpha);
-    info.presentMode = choosePresentMode(gpu, surface);
+    presentMode = choosePresentMode(gpu, surface);
+    info.presentMode = presentMode;
+    if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
+      recorder->setPresentMode(presentModeName(presentMode));
+    }
     info.clipped = VK_TRUE;
     info.oldSwapchain = chain;
     VkSwapchainKHR next{};
@@ -251,6 +304,9 @@ struct VulkanPresenter::Impl final {
     }
     auto& ctx = graphics::context(device);
     srgb = format.format == VK_FORMAT_B8G8R8A8_SRGB || format.format == VK_FORMAT_R8G8B8A8_SRGB;
+    if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
+      recorder->releaseAllocation("presentation-channel-conversion");
+    }
     bgra.reset();
     if (format.format == VK_FORMAT_B8G8R8A8_SRGB) {
       lvk::TextureDesc desc;
@@ -259,6 +315,10 @@ struct VulkanPresenter::Impl final {
       desc.storage = lvk::StorageType_Device;
       bgra = ctx.createTexture(desc, "presentation-channel-conversion");
       if (!bgra.valid()) throw std::runtime_error("Cannot allocate BGRA presentation texture");
+      if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
+        recorder->trackAllocation("presentation-channel-conversion",
+                                  std::uint64_t(extent.width) * extent.height * 4);
+      }
     }
     if (capture) {
       lvk::BufferDesc desc;
@@ -273,7 +333,7 @@ struct VulkanPresenter::Impl final {
 
   std::size_t byteCount() const { return std::size_t(extent.width) * extent.height * 4; }
 
-  void record(VkImage output) {
+  void record(VkImage output, bool measure) {
     auto& ctx = graphics::context(device);
     const auto input = graphics::colorImage(device);
     const auto layout = graphics::colorImageLayout(device);
@@ -286,6 +346,10 @@ struct VulkanPresenter::Impl final {
     begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(cmd, &begin), "Begin presentation commands");
+    if (measure && blitQueries != VK_NULL_HANDLE) {
+      vkCmdResetQueryPool(cmd, blitQueries, 0, 2);
+      vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, blitQueries, 0);
+    }
     // LVK and WSI submit to one queue. Restore LVK's tracked layout before returning.
     transition(cmd, input, layout, src, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, transfer, read);
     transition(cmd, output, VK_IMAGE_LAYOUT_UNDEFINED, dst, transfer, 0, transfer, write);
@@ -326,6 +390,9 @@ struct VulkanPresenter::Impl final {
     }
     transition(cmd, output, capture ? src : dst, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, transfer,
                capture ? read : write, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0);
+    if (measure && blitQueries != VK_NULL_HANDLE) {
+      vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, blitQueries, 1);
+    }
     check(vkEndCommandBuffer(cmd), "Finish presentation commands");
   }
 
@@ -337,15 +404,23 @@ struct VulkanPresenter::Impl final {
     if (!chain || framebuffer.width != extent.width || framebuffer.height != extent.height) recreate(framebuffer);
     if (framebuffer.width != extent.width || framebuffer.height != extent.height ||
         targetSize.width != extent.width || targetSize.height != extent.height) return false;
+    auto* recorder = graphics::detail::DeviceAccess::recorder(device);
+    const bool measure = recorder != nullptr && recorder->collectingFrame();
     std::uint32_t index = 0;
+    const auto acquireStart = measure ? std::chrono::steady_clock::now()
+                                     : std::chrono::steady_clock::time_point{};
     const auto acquire = vkAcquireNextImageKHR(vk, chain, UINT64_MAX, available, VK_NULL_HANDLE, &index);
+    if (measure) {
+      recorder->recordAcquire(std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - acquireStart).count());
+    }
     if (acquire == VK_ERROR_OUT_OF_DATE_KHR) {
       recreate(framebuffer);
       return false;
     }
     if (acquire != VK_SUBOPTIMAL_KHR) check(acquire, "Acquire swapchain image");
     const bool reacquiredPresentedImage = presented[index];
-    record(images[index]);
+    record(images[index], measure);
     const VkPipelineStageFlags waitStage = transfer;
     VkSubmitInfo submit{};
     submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -356,7 +431,13 @@ struct VulkanPresenter::Impl final {
     submit.pCommandBuffers = &cmd;
     submit.signalSemaphoreCount = 1;
     submit.pSignalSemaphores = &finished[index];
+    const auto submitStart = measure ? std::chrono::steady_clock::now()
+                                     : std::chrono::steady_clock::time_point{};
     check(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE), "Submit presentation blit");
+    if (measure) {
+      recorder->recordSubmit(std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - submitStart).count());
+    }
     VkSwapchainPresentFenceInfoKHR fenceInfo{};
     if (presentFencesEnabled) {
       check(vkResetFences(vk, 1, &presentFence), "Reset presentation completion fence");
@@ -372,7 +453,13 @@ struct VulkanPresenter::Impl final {
     info.swapchainCount = 1;
     info.pSwapchains = &chain;
     info.pImageIndices = &index;
+    const auto presentStart = measure ? std::chrono::steady_clock::now()
+                                      : std::chrono::steady_clock::time_point{};
     const auto result = vkQueuePresentKHR(queue, &info);
+    if (measure) {
+      recorder->recordPresentCall(std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - presentStart).count());
+    }
     if (presentFencesEnabled && result != VK_ERROR_OUT_OF_HOST_MEMORY &&
         result != VK_ERROR_OUT_OF_DEVICE_MEMORY && result != VK_ERROR_DEVICE_LOST) {
       // OUT_OF_DATE and other presentation-engine rejections still enqueue the
@@ -380,9 +467,37 @@ struct VulkanPresenter::Impl final {
       presentFencePending = true;
     }
     // One frame in flight: safe reuse of the command buffer and acquire semaphore.
+    const auto queueWaitStart = measure ? std::chrono::steady_clock::now()
+                                        : std::chrono::steady_clock::time_point{};
     check(vkQueueWaitIdle(queue), "Wait for presentation commands");
+    if (measure) {
+      recorder->recordWait(std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - queueWaitStart).count(), metrics::WaitKind::Present);
+    }
+    if (measure && blitQueries != VK_NULL_HANDLE) {
+      std::array<std::uint64_t, 4> queryResults{};
+      const VkResult queryStatus = vkGetQueryPoolResults(
+          vk, blitQueries, 0, 2, sizeof(queryResults), queryResults.data(),
+          2 * sizeof(std::uint64_t),
+          VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+      if (queryStatus == VK_SUCCESS && queryResults[1] != 0 && queryResults[3] != 0) {
+        std::uint64_t ticks = queryResults[2] - queryResults[0];
+        if (timestampValidBits < 64) {
+          ticks &= (std::uint64_t{1} << timestampValidBits) - 1;
+        }
+        recorder->recordPresentGpuMilliseconds(static_cast<double>(ticks) * timestampPeriodMs);
+      } else {
+        recorder->recordPresentGpuQueryUnavailable();
+      }
+    }
     if (presentFencePending) {
+      const auto fenceWaitStart = measure ? std::chrono::steady_clock::now()
+                                          : std::chrono::steady_clock::time_point{};
       check(vkWaitForFences(vk, 1, &presentFence, VK_TRUE, UINT64_MAX), "Wait for presentation completion fence");
+      if (measure) {
+        recorder->recordWait(std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - fenceWaitStart).count(), metrics::WaitKind::Present);
+      }
       presentFencePending = false;
     }
     if (!presentFencesEnabled && reacquiredPresentedImage) {

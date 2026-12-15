@@ -1,5 +1,6 @@
 #include "observatory.hpp"
 #include "cli.hpp"
+#include "archive/manifest.hpp"
 #ifdef WYRM_SHOWCASE_WITH_2D
 #include "instrument.hpp"
 #endif
@@ -9,6 +10,8 @@
 #ifdef WYRM_SHOWCASE_WITH_2D
 #include <wyrm/render2d.hpp>
 #endif
+#include <filesystem>
+#include <iomanip>
 
 #include <algorithm>
 #include <cstddef>
@@ -18,6 +21,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <sstream>
 #include <string_view>
 #include <vector>
 
@@ -28,10 +32,14 @@
 namespace {
 
 constexpr std::string_view kScene = WYRM_SHOWCASE_SCENE;
-constexpr wyrm::core::Extent2D kExtent{1280, 720};
+std::filesystem::path sequenceFramePath(const std::filesystem::path& directory, std::uint32_t frame) {
+  std::ostringstream name;
+  name << "frame_" << std::setw(3) << std::setfill('0') << frame << ".png";
+  return directory / name.str();
+}
 
-void verifyThreeDimensionalScene(std::span<const wyrm::graphics::Pixel> pixels) {
-  const auto expectedCount = static_cast<std::size_t>(kExtent.width) * kExtent.height;
+void verifyThreeDimensionalScene(std::span<const wyrm::graphics::Pixel> pixels, wyrm::core::Extent2D extent) {
+  const auto expectedCount = static_cast<std::size_t>(extent.width) * extent.height;
   if (pixels.size() != expectedCount) {
     throw std::runtime_error("3D showcase readback size did not match the configured extent");
   }
@@ -41,13 +49,13 @@ void verifyThreeDimensionalScene(std::span<const wyrm::graphics::Pixel> pixels) 
   std::size_t coolSky = 0;
   for (std::size_t i = 0; i < pixels.size(); ++i) {
     const auto& pixel = pixels[i];
-    const auto x = i % kExtent.width;
-    const auto y = i / kExtent.width;
-    if (y < kExtent.height / 4 && pixel.b > pixel.r && pixel.g > pixel.r) {
+    const auto x = i % extent.width;
+    const auto y = i / extent.width;
+    if (y < extent.height / 4 && pixel.b > pixel.r && pixel.g > pixel.r) {
       ++coolSky;
     }
-    if (x < kExtent.width * 2 / 5 || x > kExtent.width * 3 / 5 ||
-        y < kExtent.height / 4 || y > kExtent.height * 3 / 5) {
+    if (x < extent.width * 2 / 5 || x > extent.width * 3 / 5 ||
+        y < extent.height / 4 || y > extent.height * 3 / 5) {
       continue;
     }
     if (pixel.r > 64 && pixel.r > pixel.g + 14 && pixel.g > pixel.b + 5) {
@@ -67,21 +75,22 @@ void verifyThreeDimensionalScene(std::span<const wyrm::graphics::Pixel> pixels) 
 }
 
 #ifdef WYRM_SHOWCASE_WITH_2D
-void drawInstrumentOverlay(wyrm::render2d::SpriteBatch& batch, wyrm::render2d::Texture& atlas) {
+void drawInstrumentOverlay(wyrm::render2d::SpriteBatch& batch, wyrm::render2d::Texture& atlas,
+                           wyrm::core::Extent2D extent) {
   batch.begin();
-  wyrm::examples::drawInstrumentHud(batch, atlas, kExtent);
+  wyrm::examples::drawInstrumentHud(batch, atlas, extent);
   batch.flush();
 }
 
 void verifyMixedOverlay(std::span<const wyrm::graphics::Pixel> before,
-                        std::span<const wyrm::graphics::Pixel> after) {
+                        std::span<const wyrm::graphics::Pixel> after, wyrm::core::Extent2D extent) {
   std::size_t changed = 0;
   for (std::size_t i = 0; i < before.size(); ++i) {
     if (before[i] == after[i]) {
       continue;
     }
-    const auto y = i / kExtent.width;
-    if (y >= kExtent.height / 3 && y < kExtent.height * 2 / 3) {
+    const auto y = i / extent.width;
+    if (y >= extent.height / 3 && y < extent.height * 2 / 3) {
       throw std::runtime_error("mixed overlay unexpectedly replaced the center of the 3D scene");
     }
     ++changed;
@@ -96,45 +105,88 @@ void verifyMixedOverlay(std::span<const wyrm::graphics::Pixel> before,
 
 int main(int argc, char** argv) {
   try {
-    const auto options = wyrm::examples::parseCommandLine(argc, argv, kScene);
-    if (options.scene != kScene) {
+    auto options = wyrm::examples::parseCommandLine(argc, argv, kScene);
+    if (options.scene != kScene)
       throw std::invalid_argument("this executable contains the '" + std::string(kScene) + "' scene");
+    if (!options.benchmark.empty())
+      throw std::invalid_argument("--benchmark is desktop-only; use wyrm_desktop");
+    const auto manifest = wyrm::examples::archive::loadManifest(options.shots);
+    if (!options.widthExplicit) options.width = manifest.width;
+    if (!options.heightExplicit) options.height = manifest.height;
+    if (!options.sequenceDir.empty() && options.frame != 0)
+      throw std::invalid_argument("--sequence-dir requires --frame 0; it exports the complete 0..479 path");
+    if ((!options.sequenceDir.empty() || options.playPath) && options.frames != manifest.pathFrameCount)
+      throw std::invalid_argument("path playback frame count does not match shots manifest");
+    std::filesystem::path firstSequenceImage;
+    if (!options.sequenceDir.empty()) {
+      std::error_code error;
+      std::filesystem::create_directories(options.sequenceDir, error);
+      if (error) throw std::runtime_error("cannot create sequence directory: " + error.message());
+      if (!std::filesystem::is_directory(options.sequenceDir))
+        throw std::runtime_error("--sequence-dir exists but is not a directory");
+      if (std::filesystem::directory_iterator(options.sequenceDir) != std::filesystem::directory_iterator{})
+        throw std::runtime_error("--sequence-dir must be empty to avoid overwriting existing files");
+      firstSequenceImage = sequenceFramePath(options.sequenceDir, 0);
     }
 
-    wyrm::graphics::Device device({.extent = kExtent, .enableValidation = options.validation});
     auto scene = observatory::makeScene();
+    wyrm::examples::archive::verifySceneInputs(scene, manifest);
+    const auto extent = wyrm::core::Extent2D{options.width, options.height};
+    wyrm::graphics::Device device({.extent = extent, .enableValidation = options.validation});
     wyrm::render3d::Renderer renderer(device);
 #ifdef WYRM_SHOWCASE_WITH_2D
     auto instrument = wyrm::examples::makeInstrumentTexture(device);
     wyrm::render2d::SpriteBatch sprites(device);
 #endif
 
-    for (std::uint32_t frame = 0; frame < options.frames; ++frame) {
+    std::filesystem::path lastImage;
+    std::uint32_t metadataFrame = options.frame;
+    for (std::uint32_t localFrame = 0; localFrame < options.frames; ++localFrame) {
+      const bool sequentialPath = !options.sequenceDir.empty() || options.playPath;
+      metadataFrame = options.camera == "path" && sequentialPath ? localFrame : options.frame;
+      const auto pose = wyrm::examples::archive::cameraAt(manifest, options.camera, metadataFrame);
+      wyrm::examples::archive::applyScene(scene, pose);
       device.clear({3, 8, 16, 255});
       renderer.drawBackground(scene);
       renderer.draw(scene);
-      const bool checkFrame = options.selfTest && frame == options.frames - 1;
+      const bool checkFrame = options.selfTest && localFrame == options.frames - 1;
 #ifdef WYRM_SHOWCASE_WITH_2D
       std::vector<wyrm::graphics::Pixel> beforeOverlay;
 #endif
       if (checkFrame) {
         const auto pixels = device.pixels();
-        verifyThreeDimensionalScene(pixels);
+        verifyThreeDimensionalScene(pixels, device.extent());
 #ifdef WYRM_SHOWCASE_WITH_2D
         beforeOverlay.assign(pixels.begin(), pixels.end());
 #endif
       }
 #ifdef WYRM_SHOWCASE_WITH_2D
-      drawInstrumentOverlay(sprites, instrument);
-      if (checkFrame) {
-        verifyMixedOverlay(beforeOverlay, device.pixels());
+      if (options.sequenceDir.empty() && !options.playPath) {
+        drawInstrumentOverlay(sprites, instrument, device.extent());
+        if (checkFrame) verifyMixedOverlay(beforeOverlay, device.pixels(), device.extent());
       }
 #endif
+      if (!options.sequenceDir.empty()) {
+        lastImage = sequenceFramePath(options.sequenceDir, localFrame);
+        device.savePng(lastImage);
+      }
     }
-    if (!options.screenshot.empty()) {
+    if (options.sequenceDir.empty() && !options.screenshot.empty()) {
       device.savePng(options.screenshot);
+      lastImage = options.screenshot;
     }
-    std::cout << "Rendered the " << kScene << " Sun Archive scene at " << kExtent.width << 'x' << kExtent.height
+    if (!options.metadata.empty()) {
+      if (!options.sequenceDir.empty()) {
+        metadataFrame = options.frame;
+        wyrm::examples::archive::applyScene(scene, wyrm::examples::archive::cameraAt(manifest, options.camera, metadataFrame));
+        lastImage = firstSequenceImage;
+      }
+      wyrm::examples::archive::writeMetadata(
+          options.metadata, manifest, options.version, wyrm::examples::sourceCommit(),
+          wyrm::examples::shaderHashesJson(), wyrm::examples::geometrySourceSha256(),
+          options.camera, metadataFrame, options.width, options.height, scene, lastImage);
+    }
+    std::cout << "Rendered the " << kScene << " Sun Archive scene at " << options.width << 'x' << options.height
               << " for " << options.frames << " frame(s)\n";
     return 0;
   } catch (const std::exception& error) {

@@ -4,11 +4,17 @@
 
 #include <lvk/LVK.h>
 
+namespace wyrm::metrics {
+class Recorder;
+}
+
 namespace wyrm::graphics::detail {
 
 struct DeviceAccess final {
   static Device::Impl& impl(Device& device) noexcept;
   static const Device::Impl& impl(const Device& device) noexcept;
+  static metrics::Recorder* recorder(Device& device) noexcept;
+  static void setRecorder(Device& device, metrics::Recorder* recorder) noexcept;
 };
 
 }  // namespace wyrm::graphics::detail

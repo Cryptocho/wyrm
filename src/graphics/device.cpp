@@ -2,6 +2,7 @@
 
 #include "graphics/device_access.hpp"
 #include "graphics/png_writer.hpp"
+#include <wyrm/metrics/recorder.hpp>
 
 #include <lvk/vulkan/VulkanClasses.h>
 #include <volk.h>
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -237,6 +239,11 @@ struct Device::Impl final {
     if (!newDepth.valid()) {
       throw std::runtime_error("LVK create depth target returned an invalid texture");
     }
+    if (recorder != nullptr) {
+      const std::uint64_t pixels = static_cast<std::uint64_t>(targetExtent.width) * targetExtent.height;
+      recorder->trackAllocation("device-color-target", pixels * sizeof(Pixel));
+      recorder->trackAllocation("device-depth-target", pixels * sizeof(float));
+    }
   }
 
   void clear(Pixel colorValue) {
@@ -259,9 +266,20 @@ struct Device::Impl final {
     framebuffer.debugName = "wyrm-device-clear-framebuffer";
 
     lvk::ICommandBuffer& commandBuffer = context->acquireCommandBuffer();
+    if (recorder != nullptr) recorder->gpuBegin(commandBuffer, metrics::GpuStage::Clear);
     commandBuffer.cmdBeginRendering(renderPass, framebuffer);
     commandBuffer.cmdEndRendering();
+    if (recorder != nullptr) recorder->gpuEnd(commandBuffer, metrics::GpuStage::Clear);
+    const bool measure = recorder != nullptr && recorder->collectingFrame();
+    const auto submitStart = measure ? std::chrono::steady_clock::now()
+                                    : std::chrono::steady_clock::time_point{};
     (void)context->submit(commandBuffer, {});
+    if (measure) {
+      const auto elapsed = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - submitStart).count();
+      recorder->recordSubmit(elapsed);
+    }
+
   }
 
   void resize(core::Extent2D newExtent) {
@@ -312,6 +330,7 @@ struct Device::Impl final {
   lvk::Holder<lvk::TextureHandle> color;
   lvk::Holder<lvk::TextureHandle> depth;
   core::Extent2D extent;
+  metrics::Recorder* recorder = nullptr;
   std::vector<Pixel> readbackPixels;
 };
 
@@ -351,6 +370,13 @@ const Device::Impl& DeviceAccess::impl(const Device& device) noexcept {
   return *device.impl_;
 }
 
+metrics::Recorder* DeviceAccess::recorder(Device& device) noexcept {
+  return device.impl_->recorder;
+}
+
+void DeviceAccess::setRecorder(Device& device, metrics::Recorder* recorder) noexcept {
+  device.impl_->recorder = recorder;
+}
 }  // namespace detail
 
 lvk::IContext& context(Device& device) noexcept {

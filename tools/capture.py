@@ -1,0 +1,1024 @@
+#!/usr/bin/env python3
+"""Reproducible Sun Archive capture orchestrator; never builds or touches the desktop."""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import sys
+import subprocess
+import traceback
+from pathlib import Path
+from typing import Any
+
+from capture_support import (
+    BASELINE_COMMIT, BUILD, ROOT, atomic_json, canonical_json, clean_child_environment,
+    equipment_info, git_commit_exists, git_info,
+    parse_cmake_cache, png_dimensions, run_logged, sha256_bytes, sha256_file, sha256_tree,
+    shader_hashes, utc_now,
+)
+
+SCHEMA_VERSION = 1
+FINAL_CAMERAS = ("hero", "detail", "ground", "reverse")
+PATH_FRAMES = (0, 120, 240, 360, 479)
+DEBUG_VIEWS = ("linear", "normal", "roughness", "depth", "shadow", "ao", "bloom", "metallic", "albedo")
+EFFECTS = ("ibl", "ao", "volume", "bloom", "aa")
+OPTIONAL_EFFECTS = ("point-glow", "fog")
+EFFECT_FIELDS = {"point-glow": "point_glow", "fog": "fog"}
+
+
+class CaptureError(RuntimeError):
+    pass
+
+
+def parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--stage", required=True, choices=("A", "B", "C"))
+    ap.add_argument("--output", required=True, type=Path, help="Evidence directory; formal runs use build/evidence/{A,B,C}")
+    ap.add_argument("--shots", type=Path, default=Path("examples/archive/shots.json"))
+    ap.add_argument("--executable", type=Path, help="Override the stage's canonical Wyrm binary")
+    ap.add_argument("--assets", type=Path, help="Required only for C; omitted for A/B")
+    ap.add_argument("--baseline-commit", help=f"A baseline (defaults to frozen {BASELINE_COMMIT})")
+    ap.add_argument("--preview", action="store_true", help="Run a subset into build/previews, never formal evidence")
+    ap.add_argument("--camera", choices=(*FINAL_CAMERAS, "path"), help="Single camera; preview-only")
+    ap.add_argument("--frame", type=int, help="Single requested frame; preview-only")
+    ap.add_argument("--width", type=int, help="Preview width")
+    ap.add_argument("--height", type=int, help="Preview height")
+    ap.add_argument("--resolution", help="Preview dimensions as WIDTHxHEIGHT")
+    ap.add_argument("--debug", choices=("final", *DEBUG_VIEWS), help="Preview debug output; B/C only")
+    ap.add_argument("--disable", action="append", choices=(*EFFECTS, *OPTIONAL_EFFECTS), default=[],
+                     help="Preview effect toggle (repeatable); B/C only")
+    ap.add_argument("--exposure", type=float, help="Preview exposure EV; B/C only")
+    ap.add_argument("--dry-run", action="store_true", help="Print exact planned argv without creating evidence or launching Wyrm")
+    return ap
+
+
+def parse_resolution(arg: argparse.Namespace, shots: dict[str, Any], *, preview: bool) -> tuple[int, int]:
+    configured = shots.get("resolution")
+    if isinstance(configured, dict):
+        base_w, base_h = configured.get("width"), configured.get("height")
+    elif isinstance(configured, (list, tuple)) and len(configured) == 2:
+        base_w, base_h = configured
+    else:
+        raise CaptureError("shots resolution must be {width,height} or [width,height]")
+    if not all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in (base_w, base_h)):
+        raise CaptureError("shots resolution dimensions must be positive integers")
+    if not preview and (arg.width is not None or arg.height is not None or arg.resolution):
+        raise CaptureError("--width/--height/--resolution are preview-only; formal stages use the frozen shot sizes")
+    width, height = base_w, base_h
+    if arg.resolution:
+        match = re.fullmatch(r"(\d+)x(\d+)", arg.resolution.lower())
+        if not match:
+            raise CaptureError("--resolution must use WIDTHxHEIGHT, for example 1280x720")
+        width, height = map(int, match.groups())
+    if arg.width is not None:
+        width = arg.width
+    if arg.height is not None:
+        height = arg.height
+    if width <= 0 or height <= 0:
+        raise CaptureError("requested width and height must be positive")
+    return width, height
+
+
+def scene_inputs(shots: dict[str, Any]) -> dict[str, Any]:
+    keys = ("scene", "resolution", "cameras", "path", "sky", "lighting")
+    missing = [key for key in keys if key not in shots]
+    if missing:
+        raise CaptureError(f"shot manifest is missing required input keys: {', '.join(missing)}")
+    return {key: shots[key] for key in keys}
+
+
+def validate_shots(path: Path) -> tuple[dict[str, Any], str, dict[str, Any]]:
+    if path.is_symlink() or not path.is_file():
+        raise CaptureError(f"shot manifest must be a regular non-symlink file: {path}")
+    raw = path.read_bytes()
+    try:
+        data = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise CaptureError(f"invalid JSON in shot manifest {path}: {exc}") from exc
+    if not isinstance(data, dict) or data.get("schemaVersion") != 1:
+        raise CaptureError("shot manifest must be an object with schemaVersion=1")
+    if data.get("stage") != "A":
+        raise CaptureError("versioned shot manifest must remain frozen at stage A")
+    scene = data.get("scene")
+    if not isinstance(scene, dict) or scene.get("geometry") != "procedural":
+        raise CaptureError("shot manifest scene.geometry must identify the frozen procedural input")
+    if scene.get("geometrySourceRevision") != BASELINE_COMMIT or scene.get("fixedStepHz") != 60:
+        raise CaptureError("shot manifest must pin the A source revision and 60 Hz fixed step")
+    if not isinstance(scene.get("seed"), int) or isinstance(scene.get("seed"), bool):
+        raise CaptureError("shot manifest scene.seed must be an explicit integer")
+    cameras = data.get("cameras")
+    if not isinstance(cameras, dict):
+        raise CaptureError("shot manifest cameras must be an object")
+    missing_cameras = [name for name in FINAL_CAMERAS if name not in cameras]
+    if missing_cameras:
+        raise CaptureError(f"shot manifest is missing camera(s): {', '.join(missing_cameras)}")
+    for name in FINAL_CAMERAS:
+        camera = cameras[name]
+        if not isinstance(camera, dict) or any(key not in camera for key in ("position", "target", "up", "fovDeg", "near", "far")):
+            raise CaptureError(f"shot manifest camera {name} is missing pose/FOV/clip planes")
+    hero = cameras["hero"]
+    if hero["position"] != [3, 4.55, 11] or hero["target"] != [0, 2.64, 0] or hero["up"] != [0, 1, 0] or hero["fovDeg"] != 34:
+        raise CaptureError("hero camera differs from the immutable SPEC §2.2 pose")
+    path_spec = data.get("path")
+    if not isinstance(path_spec, dict) or path_spec.get("frameCount") != 480 or path_spec.get("fps") != 60:
+        raise CaptureError("shot manifest path must specify frameCount=480 and fps=60")
+    keyframes = path_spec.get("keyframes")
+    expected_path_frames = {0, 120, 240, 360, 479}
+    if not isinstance(keyframes, list) or not expected_path_frames.issubset({item.get("frame") for item in keyframes if isinstance(item, dict)}):
+        raise CaptureError("shot manifest path must define frames 0,120,240,360,479")
+    if not isinstance(data.get("sky"), dict) or not isinstance(data.get("lighting"), dict):
+        raise CaptureError("shot manifest sky and lighting must be explicit objects")
+    inputs = scene_inputs(data)
+    return data, sha256_bytes(raw), inputs
+
+
+def no_symlink_components(path: Path) -> None:
+    absolute = path.absolute()
+    for parent in (*reversed(absolute.parents), absolute):
+        if parent.exists() and parent.is_symlink():
+            raise CaptureError(f"path contains a symbolic link; refusing an alias: {parent}")
+
+
+def official_output_path(stage: str, output: Path, preview: bool) -> Path:
+    output = output if output.is_absolute() else ROOT / output
+    resolved = output.resolve(strict=False)
+    if preview:
+        try:
+            resolved.relative_to((BUILD / "previews").resolve())
+        except ValueError as exc:
+            raise CaptureError("--preview output must be inside build/previews/") from exc
+        if resolved == (BUILD / "previews").resolve():
+            raise CaptureError("preview output must be a unique child directory below build/previews/")
+    else:
+        expected = (BUILD / "evidence" / stage).resolve()
+        if resolved != expected:
+            raise CaptureError(f"formal {stage} output is fixed and write-once: use {expected}; previews belong in build/previews/")
+    no_symlink_components(output)
+    if resolved.exists():
+        raise CaptureError(f"refusing to overwrite existing output directory: {resolved}")
+    return resolved
+
+
+def expected_executable(stage: str) -> Path:
+    build_dir = BUILD / ("archive-A" if stage == "A" else "archive-current")
+    return build_dir / "wyrm_showcase_3d"
+
+
+def resolve_executable(stage: str, requested: Path | None) -> Path:
+    candidate = requested if requested is not None else expected_executable(stage)
+    if not candidate.is_absolute():
+        candidate = ROOT / candidate
+    binary = candidate.resolve()
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise CaptureError(f"stage {stage} executable is missing or not executable: {binary}; build the canonical archive first")
+    return binary
+
+
+def validate_args(args: argparse.Namespace) -> None:
+    if args.stage == "A":
+        if args.baseline_commit is None:
+            args.baseline_commit = BASELINE_COMMIT
+        if not args.baseline_commit:
+            raise CaptureError("--baseline-commit cannot be empty")
+        if args.assets:
+            raise CaptureError("A is the immutable procedural baseline; --assets is forbidden")
+        if args.debug not in (None, "final") or args.disable or args.exposure is not None:
+            raise CaptureError("A does not support debug/effect/exposure overrides")
+    elif args.baseline_commit:
+        raise CaptureError("--baseline-commit is only valid for stage A")
+    if args.stage == "C" and args.assets is None:
+        raise CaptureError("stage C requires --assets DIR")
+    if args.stage != "C" and args.assets is not None:
+        raise CaptureError("--assets is only valid for stage C")
+    if args.preview:
+        if args.camera is None:
+            raise CaptureError("--preview requires --camera; previews are deliberate subsets")
+        if args.frame is not None and args.frame < 0:
+            raise CaptureError("--frame must be a non-negative integer")
+        if args.camera != "path" and args.frame not in (None, 0):
+            raise CaptureError("fixed-camera preview frame must be 0; only path previews accept frame selection")
+        if args.stage == "A" and (args.disable or args.exposure is not None or args.debug not in (None, "final")):
+            raise CaptureError("A has no effect/debug/exposure switches")
+    elif any(value is not None for value in (args.camera, args.frame, args.width, args.height, args.resolution,
+                                              args.debug, args.exposure)) or args.disable:
+        raise CaptureError("single camera/frame/resolution/variant selection requires --preview; formal stages are complete and frozen")
+    if len(set(args.disable)) != len(args.disable):
+        raise CaptureError("duplicate --disable values are not allowed")
+
+
+
+def verify_source_build_stage(stage: str, *, preview: bool) -> tuple[dict[str, Any], dict[str, dict[str, str]]]:
+    stage_path = ROOT / "examples/archive/build-stage.txt"
+    no_symlink_components(stage_path)
+    if not stage_path.is_file():
+        raise CaptureError(f"source-controlled archive stage marker is missing: {stage_path}")
+    configured = stage_path.read_text(encoding="utf-8").strip()
+    expected = "A" if stage == "A" else "current"
+    if configured != expected:
+        raise CaptureError(f"source archive build-stage is {configured!r}, but capture stage {stage} requires {expected!r}")
+    relative = stage_path.relative_to(ROOT).as_posix()
+    tracked = subprocess.run(["git", "-C", str(ROOT), "ls-files", "--error-unmatch", "--", relative],
+                             capture_output=True, check=False).returncode == 0
+    if not preview and not tracked:
+        raise CaptureError(f"formal stage requires tracked source build-stage file: {relative}")
+    if not preview:
+        clean = subprocess.run(["git", "-C", str(ROOT), "diff", "--quiet", "HEAD", "--", relative], check=False)
+        if clean.returncode != 0:
+            raise CaptureError(f"formal stage source build-stage marker is modified from HEAD: {relative}")
+    stage_identity = {"path": relative, "value": configured, "sha256": sha256_file(stage_path), "git_tracked": tracked}
+    baseline_sources: dict[str, dict[str, str]] = {}
+    if stage == "A":
+        for relative_source in ("examples/observatory.cpp", "shaders/render3d/scene.slang", "shaders/render3d/sky.slang"):
+            local_path = ROOT / relative_source
+            no_symlink_components(local_path)
+            if not local_path.is_file():
+                raise CaptureError(f"A frozen source is missing: {relative_source}")
+            baseline = subprocess.run(["git", "-C", str(ROOT), "show", f"{BASELINE_COMMIT}:{relative_source}"],
+                                      capture_output=True, check=False)
+            if baseline.returncode != 0:
+                raise CaptureError(f"cannot read frozen A source {relative_source} from {BASELINE_COMMIT}")
+            expected_sha = sha256_bytes(baseline.stdout)
+            actual_sha = sha256_file(local_path)
+            if actual_sha != expected_sha:
+                raise CaptureError(f"A-protected source differs from First Light {BASELINE_COMMIT}: {relative_source}")
+            baseline_sources[relative_source] = {"baseline_sha256": expected_sha, "current_sha256": actual_sha}
+    return stage_identity, baseline_sources
+
+def prior_artifact(root: Path, relative: Any, label: str) -> Path:
+    if not isinstance(relative, str):
+        raise CaptureError(f"prior {label} path must be a relative string")
+    rel = Path(relative)
+    if rel.is_absolute() or ".." in rel.parts:
+        raise CaptureError(f"prior {label} path is unsafe: {relative!r}")
+    candidate = root / rel
+    no_symlink_components(candidate)
+    resolved = candidate.resolve()
+    try:
+        resolved.relative_to(root.resolve())
+    except ValueError as exc:
+        raise CaptureError(f"prior {label} escapes its stage directory: {relative!r}") from exc
+    if not resolved.is_file():
+        raise CaptureError(f"prior {label} is missing: {relative}")
+    return resolved
+
+
+def validate_previous_stage(stage: str, inputs: dict[str, Any], shots_hash: str,
+                            baseline_commit: str | None) -> dict[str, Any] | None:
+    if stage == "A":
+        return None
+    prior_stage = "A" if stage == "B" else "B"
+    prior_path = BUILD / "evidence" / prior_stage / "manifest.json"
+    if not prior_path.is_file():
+        raise CaptureError(f"stage {stage} requires completed prior evidence: {prior_path}")
+    try:
+        prior = json.loads(prior_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CaptureError(f"cannot read prior stage manifest {prior_path}: {exc}") from exc
+    if prior.get("status") != "passed" or prior.get("stage") != prior_stage:
+        raise CaptureError(f"stage {stage} requires a passed stage {prior_stage} manifest")
+    if prior.get("camera_manifest_sha256") != shots_hash:
+        raise CaptureError(f"stage {stage} shots manifest SHA differs from completed {prior_stage}")
+    if canonical_json(prior.get("scene_inputs")) != canonical_json(inputs):
+        raise CaptureError(f"stage {stage} scene_inputs differ from completed {prior_stage}")
+    if stage == "C" and (not isinstance(prior.get("render_settings"), dict) or not prior.get("config_sha256")):
+        raise CaptureError("stage C requires B render_settings/config_sha256")
+    if stage == "B" and prior.get("baseline_commit") != BASELINE_COMMIT:
+        raise CaptureError("stage B requires A manifest with the frozen baseline commit")
+    if stage == "C" and prior.get("baseline_commit") != BASELINE_COMMIT:
+        raise CaptureError("stage C requires B manifest descended from the frozen A baseline")
+    captures = prior.get("captures")
+    runs = prior.get("runs")
+    if not isinstance(captures, list) or not isinstance(runs, list):
+        raise CaptureError(f"prior {prior_stage} evidence is missing captures/runs arrays")
+    by_id = {item.get("id"): item for item in captures if isinstance(item, dict)}
+    if len(by_id) != len(captures):
+        raise CaptureError(f"prior {prior_stage} evidence has duplicate/invalid capture IDs")
+    required = formal_required_ids(prior_stage, prior.get("render_settings"))
+    missing = sorted(required - set(by_id))
+    if missing:
+        raise CaptureError(f"prior {prior_stage} evidence lacks required captures: {', '.join(missing)}")
+    run_by_id = {item.get("id"): item for item in runs if isinstance(item, dict)}
+    if len(run_by_id) != len(runs):
+        raise CaptureError(f"prior {prior_stage} evidence has duplicate/invalid run IDs")
+    stage_root = prior_path.parent
+    for capture_id in sorted(required):
+        capture = by_id[capture_id]
+        run = run_by_id.get(capture_id)
+        if run is None or run.get("exit_code") != 0:
+            raise CaptureError(f"prior capture {capture_id} has no successful native run")
+        image = prior_artifact(stage_root, capture.get("file"), f"{prior_stage}:{capture_id} PNG")
+        if sha256_file(image) != capture.get("sha256"):
+            raise CaptureError(f"prior capture {capture_id} PNG SHA mismatch")
+        if png_dimensions(image) != (capture.get("width"), capture.get("height")):
+            raise CaptureError(f"prior capture {capture_id} PNG dimensions mismatch")
+        sidecar = prior_artifact(stage_root, capture.get("native_metadata"), f"{prior_stage}:{capture_id} metadata")
+        if sha256_file(sidecar) != capture.get("native_metadata_sha256"):
+            raise CaptureError(f"prior capture {capture_id} metadata SHA mismatch")
+        raw_sidecar = prior_artifact(stage_root, capture.get("native_raw_metadata"), f"{prior_stage}:{capture_id} raw metadata")
+        if sha256_file(raw_sidecar) != capture.get("native_raw_metadata_sha256"):
+            raise CaptureError(f"prior capture {capture_id} raw metadata SHA mismatch")
+        if (run.get("metadata") != capture.get("native_metadata")
+                or run.get("native_metadata_sha256") != capture.get("native_metadata_sha256")
+                or run.get("native_raw_metadata") != capture.get("native_raw_metadata")
+                or run.get("native_raw_metadata_sha256") != capture.get("native_raw_metadata_sha256")):
+            raise CaptureError(f"prior capture {capture_id} metadata/run identity mismatch")
+        log = prior_artifact(stage_root, capture.get("run_log"), f"{prior_stage}:{capture_id} log")
+        log_sha = sha256_file(log)
+        if log_sha != capture.get("run_log_sha256") or run.get("log_sha256") != log_sha or run.get("log") != capture.get("run_log"):
+            raise CaptureError(f"prior capture {capture_id} log provenance mismatch")
+    return prior
+
+
+
+
+def validate_camera_metadata(camera_obj: Any, camera: str, frame: int,
+                             expected_spec: dict[str, Any] | None) -> None:
+    if not isinstance(camera_obj, dict) or camera_obj.get("id") != camera:
+        raise CaptureError(f"native sidecar camera object must identify {camera!r}")
+    if camera == "path" and not 0 <= frame < 480:
+        raise CaptureError("path frame is outside the frozen 0..479 interval")
+    for key in ("position", "target", "up"):
+        value = camera_obj.get(key)
+        if not isinstance(value, list) or len(value) != 3 or any(
+                not isinstance(component, (int, float)) or isinstance(component, bool) or not math.isfinite(component)
+                for component in value):
+            raise CaptureError(f"native camera.{key} must contain three finite numbers")
+    for key in ("fovDeg", "near", "far"):
+        value = camera_obj.get(key)
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value) or value <= 0:
+            raise CaptureError(f"native camera.{key} must be a positive finite number")
+    if camera_obj["fovDeg"] >= 180 or camera_obj["far"] <= camera_obj["near"]:
+        raise CaptureError("native camera FOV/clip planes are outside valid perspective ranges")
+    matrices = camera_obj.get("matricesColumnMajor")
+    if not isinstance(matrices, dict):
+        raise CaptureError("native camera matricesColumnMajor is required")
+    for name in ("view", "projection", "viewProjection"):
+        matrix = matrices.get(name)
+        if not isinstance(matrix, list) or len(matrix) != 16 or any(
+                not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value)
+                for value in matrix):
+            raise CaptureError(f"native camera matrix {name} must contain 16 finite values")
+    if expected_spec is not None and not subset_matches(camera_obj, expected_spec):
+        raise CaptureError(f"native camera {camera!r} pose differs from the frozen shots manifest")
+
+
+def preserve_and_enrich_metadata(path: Path, raw_path: Path, *, shots_hash: str, binary_hash: str,
+                                compiled_shader_hashes: dict[str, str]) -> str:
+    raw_bytes = path.read_bytes()
+    raw_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_path.write_bytes(raw_bytes)
+    try:
+        metadata = json.loads(raw_bytes)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise CaptureError(f"native application wrote invalid metadata: {exc}") from exc
+    if not isinstance(metadata, dict):
+        raise CaptureError("native metadata must be a JSON object")
+    build = metadata.get("buildIdentity")
+    if not isinstance(build, dict):
+        raise CaptureError("native metadata is missing buildIdentity")
+    for key, value in (("executableSha256", binary_hash), ("compiledShaderHashes", compiled_shader_hashes)):
+        if build.get(key) not in (None, value):
+            raise CaptureError(f"native buildIdentity.{key} disagrees with capture wrapper")
+        build[key] = value
+    for key, digest in (("shotsSha256", shots_hash), ("camera_manifest_sha256", shots_hash)):
+        if metadata.get(key) not in (None, digest):
+            raise CaptureError(f"native {key} disagrees with the exact shots manifest bytes")
+        metadata[key] = digest
+    for key in ("width", "height"):
+        if key not in metadata:
+            raise CaptureError(f"native metadata is missing top-level {key}; dimensions must come from Wyrm")
+    if not isinstance(metadata.get("renderSettings"), dict):
+        raise CaptureError("native metadata is missing renderSettings")
+    config_hash = sha256_bytes(canonical_json(metadata["renderSettings"]))
+    if metadata.get("config_sha256") not in (None, config_hash):
+        raise CaptureError("native config_sha256 disagrees with canonical renderSettings")
+    metadata["config_sha256"] = config_hash
+    existing = metadata.get("captureWrapper")
+    if existing is not None and not isinstance(existing, dict):
+        raise CaptureError("native captureWrapper metadata must be an object when present")
+    metadata["captureWrapper"] = {
+        "schemaVersion": 1,
+        "nativeSidecarSha256": sha256_bytes(raw_bytes),
+        "computedSha256": {"executable": binary_hash, "shots": shots_hash, "config": config_hash,
+                           "compiledShaders": sha256_bytes(canonical_json(compiled_shader_hashes))},
+    }
+    atomic_json(path, metadata)
+    return sha256_bytes(raw_bytes)
+
+
+
+
+def subset_matches(actual: Any, expected: Any) -> bool:
+    if isinstance(expected, dict):
+        return isinstance(actual, dict) and all(key in actual and subset_matches(actual[key], value)
+                                                for key, value in expected.items())
+    if isinstance(expected, list):
+        return isinstance(actual, list) and len(actual) == len(expected) and all(
+            subset_matches(left, right) for left, right in zip(actual, expected))
+    if isinstance(expected, bool) or isinstance(actual, bool):
+        return actual is expected
+    if isinstance(expected, (int, float)) and isinstance(actual, (int, float)):
+        return math.isclose(float(actual), float(expected), rel_tol=1e-7, abs_tol=1e-6)
+    return actual == expected
+
+
+def validate_render_settings(settings: Any, *, stage: str, debug: str, disabled: list[str],
+                             enabled: list[str], exposure: float | None,
+                             defaults: dict[str, Any] | None = None) -> dict[str, Any]:
+    if not isinstance(settings, dict):
+        raise CaptureError("native sidecar renderSettings must be an object")
+    if stage in ("B", "C"):
+        required = ("ibl", "ao", "volume", "bloom", "aa", "point_glow", "fog", "debug", "exposure_ev")
+        missing = [key for key in required if key not in settings]
+        if missing:
+            raise CaptureError(f"native B/C renderSettings missing effective values: {', '.join(missing)}")
+        if not all(isinstance(settings[k], bool) for k in ("ibl", "ao", "volume", "bloom", "aa", "point_glow", "fog")):
+            raise CaptureError("native renderSettings effect values must be booleans")
+        if settings["debug"] != debug:
+            raise CaptureError(f"native effective debug={settings['debug']!r}, expected {debug!r}")
+        if exposure is not None and settings["exposure_ev"] != exposure:
+            raise CaptureError(f"native effective exposure_ev={settings['exposure_ev']!r}, requested {exposure!r}")
+        if defaults is not None:
+            expected = dict(defaults)
+            expected["debug"] = debug
+            if exposure is not None:
+                expected["exposure_ev"] = exposure
+            for effect in disabled:
+                key = EFFECT_FIELDS.get(effect, effect)
+                if key not in expected:
+                    raise CaptureError(f"native defaults do not report effect {effect!r}")
+                expected[key] = False
+            for effect in enabled:
+                key = EFFECT_FIELDS.get(effect, effect)
+                if key not in expected:
+                    raise CaptureError(f"native defaults do not report effect {effect!r}")
+                expected[key] = True
+            if canonical_json(settings) != canonical_json(expected):
+                raise CaptureError("native effective renderSettings differ from requested variant:\n"
+                                   f"expected {json.dumps(expected, sort_keys=True)}\n"
+                                   f"actual   {json.dumps(settings, sort_keys=True)}")
+    return settings
+
+
+def verify_native_metadata(path: Path, *, stage: str, camera: str, frame: int, width: int, height: int,
+                           shots_hash: str, binary_hash: str, source_commit: str,
+                           source_shader_hashes: dict[str, str], compiled_shader_hashes: dict[str, str],
+                           geometry_source_sha256: str, expected_camera_spec: dict[str, Any] | None,
+                           scene_data: dict[str, Any], debug: str, disabled: list[str], enabled: list[str],
+                           exposure: float | None, defaults: dict[str, Any] | None) -> tuple[dict[str, Any], dict[str, Any], str]:
+    if not path.is_file():
+        raise CaptureError(f"native application did not write metadata sidecar: {path}")
+    try:
+        metadata = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CaptureError(f"invalid native metadata {path}: {exc}") from exc
+    if not isinstance(metadata, dict) or metadata.get("schemaVersion") != 1:
+        raise CaptureError("native sidecar schemaVersion must be 1")
+    expected_stage = "A" if stage == "A" else "current"
+    if metadata.get("stage") != expected_stage:
+        raise CaptureError(f"native sidecar stage={metadata.get('stage')!r}, expected {expected_stage!r}")
+    if metadata.get("frame") != frame:
+        raise CaptureError(f"native sidecar frame={metadata.get('frame')!r}, requested {frame}")
+    dims = metadata.get("dimensions")
+    if not isinstance(dims, dict) or dims.get("width") != width or dims.get("height") != height:
+        raise CaptureError(f"native sidecar dimensions={dims!r}, requested {width}x{height}")
+    if metadata.get("width") != width or metadata.get("height") != height:
+        raise CaptureError("native sidecar top-level width/height mismatch")
+    if metadata.get("shotsSha256") != shots_hash or metadata.get("camera_manifest_sha256") != shots_hash:
+        raise CaptureError("native sidecar shots/camera manifest hash mismatch")
+    if not subset_matches(metadata.get("sceneInputs"), scene_data):
+        raise CaptureError("native sidecar sceneInputs differ from shots manifest inputs")
+    validate_camera_metadata(metadata.get("camera"), camera, frame, expected_camera_spec)
+    build = metadata.get("buildIdentity")
+    if not isinstance(build, dict):
+        raise CaptureError("native sidecar is missing buildIdentity")
+    if build.get("stage") != expected_stage:
+        raise CaptureError(f"binary was built for {build.get('stage')!r}, not {expected_stage!r}")
+    if build.get("sourceCommit") != source_commit:
+        raise CaptureError(f"binary sourceCommit {build.get('sourceCommit')!r} != required {source_commit!r}")
+    if build.get("executableSha256") != binary_hash:
+        raise CaptureError("native buildIdentity executable SHA does not match the exact executable bytes")
+    if build.get("geometrySourceSha256") != geometry_source_sha256:
+        raise CaptureError("native geometrySourceSha256 does not match the current procedural source bytes")
+    native_shader_hashes = build.get("shaderHashes")
+    if not isinstance(native_shader_hashes, dict) or not native_shader_hashes:
+        raise CaptureError("native buildIdentity.shaderHashes must be a non-empty object")
+    required_shader_names = {"shaders/render3d/scene.slang", "shaders/render3d/sky.slang"}
+    if set(native_shader_hashes) != required_shader_names:
+        raise CaptureError(f"native shader source identity must contain exactly {sorted(required_shader_names)}")
+    for name, digest in native_shader_hashes.items():
+        if source_shader_hashes.get(name) != digest:
+            raise CaptureError(f"shader source hash mismatch for {name}: native={digest}, local={source_shader_hashes.get(name)}")
+    if build.get("compiledShaderHashes") != compiled_shader_hashes:
+        raise CaptureError("buildIdentity.compiledShaderHashes do not match actual generated SPIR-V bytes")
+    settings = validate_render_settings(metadata.get("renderSettings"), stage=stage, debug=debug,
+                                        disabled=disabled, enabled=enabled, exposure=exposure, defaults=defaults)
+    config_hash = sha256_bytes(canonical_json(settings))
+    if metadata.get("config_sha256") != config_hash:
+        raise CaptureError("native/wrapper config_sha256 does not hash canonical renderSettings")
+    return metadata, settings, config_hash
+
+
+def make_tasks(stage: str, shots: dict[str, Any], *, preview_camera: str | None,
+               preview_frame: int | None, width: int, height: int, preview_debug: str | None,
+               preview_disabled: list[str], preview_exposure: float | None) -> list[dict[str, Any]]:
+    if preview_camera is not None:
+        camera = preview_camera
+        frame = preview_frame if preview_frame is not None else 0
+        debug = preview_debug or "final"
+        task = {"id": f"preview-{camera}-{frame:03d}", "camera": camera, "frame": frame,
+                "width": width, "height": height, "kind": "preview", "variant": "final" if debug == "final" else f"debug:{debug}",
+                "debug": debug, "disabled": list(preview_disabled), "exposure": preview_exposure}
+        return [task]
+    resolution = shots["resolution"]
+    if isinstance(resolution, dict):
+        w, h = resolution["width"], resolution["height"]
+    else:
+        w, h = resolution
+    tasks: list[dict[str, Any]] = []
+    for camera in FINAL_CAMERAS:
+        tasks.append({"id": camera, "camera": camera, "frame": 0, "width": w, "height": h,
+                      "kind": "still", "variant": "final", "debug": "final", "disabled": [], "exposure": None})
+    tasks.append({"id": "hero-2560", "camera": "hero", "frame": 0, "width": 2560, "height": 1440,
+                  "kind": "hires", "variant": "final", "debug": "final", "disabled": [], "exposure": None})
+    for frame in PATH_FRAMES:
+        tasks.append({"id": f"path-{frame:03d}", "camera": "path", "frame": frame, "width": w, "height": h,
+                      "kind": "path", "variant": "final", "debug": "final", "disabled": [], "exposure": None})
+    return tasks
+
+
+def variant_tasks(defaults: dict[str, Any]) -> list[dict[str, Any]]:
+    tasks: list[dict[str, Any]] = []
+    for view in DEBUG_VIEWS:
+        tasks.append({"id": f"hero-debug:{view}", "camera": "hero", "frame": 0, "width": 1280, "height": 720,
+                      "kind": "debug", "variant": f"debug:{view}", "debug": view, "disabled": [], "exposure": None})
+    for effect in EFFECTS:
+        tasks.append({"id": f"hero-effect:{effect}-off", "camera": "hero", "frame": 0, "width": 1280, "height": 720,
+                      "kind": "effect", "variant": f"effect:{effect}-off", "debug": "final", "disabled": [effect], "exposure": None})
+    for effect in OPTIONAL_EFFECTS:
+        key = EFFECT_FIELDS[effect]
+        if defaults.get(key) is True:
+            tasks.append({"id": f"hero-effect:{effect}-off", "camera": "hero", "frame": 0, "width": 1280, "height": 720,
+                          "kind": "effect", "variant": f"effect:{effect}-off", "debug": "final", "disabled": [effect], "exposure": None})
+    if defaults.get("point_glow") is False:
+        # This is an explicitly labeled experiment. Native CLI adds --enable point-glow.
+        tasks.append({"id": "hero-effect:point-glow-on", "camera": "hero", "frame": 0, "width": 1280, "height": 720,
+                      "kind": "effect", "variant": "effect:point-glow-on", "debug": "final", "disabled": [],
+                      "enabled": ["point-glow"], "exposure": None})
+    return tasks
+
+
+def native_argv(binary: Path, stage: str, shots_path: Path, output: Path, task: dict[str, Any], assets: Path | None) -> list[str]:
+    slug = task["id"].replace(":", "-")
+    image = output / "captures" / f"{slug}.png"
+    metadata = output / "metadata" / f"{slug}.json"
+    argv = [str(binary), "--headless", "--scene", "3d", "--shots", str(shots_path), "--camera", task["camera"],
+            "--frame", str(task["frame"]), "--width", str(task["width"]), "--height", str(task["height"]),
+            "--metadata", str(metadata), "--screenshot", str(image)]
+    if stage == "C":
+        assert assets is not None
+        argv.extend(("--assets", str(assets)))
+    if stage in ("B", "C"):
+        argv.extend(("--debug", task.get("debug", "final")))
+        for effect in task.get("disabled", []):
+            argv.extend(("--disable", effect))
+        for effect in task.get("enabled", []):
+            argv.extend(("--enable", effect))
+        if task.get("exposure") is not None:
+            argv.extend(("--exposure", str(task["exposure"])))
+    return argv
+
+
+def write_run_log_path(output: Path, index: int, task: dict[str, Any]) -> Path:
+    slug = task["id"].replace(":", "-")
+    return output / "logs" / f"{index:03d}-{slug}.log"
+
+
+def verify_prior_render_config(prior: dict[str, Any] | None, current: dict[str, Any], stage: str) -> None:
+    if stage != "C" or prior is None:
+        return
+    if canonical_json(prior.get("render_settings")) != canonical_json(current):
+        raise CaptureError("stage C default render_settings differ from frozen B")
+    if prior.get("config_sha256") != sha256_bytes(canonical_json(current)):
+        raise CaptureError("stage C default config_sha256 differs from frozen B")
+
+
+def command_recipe(stage: str) -> dict[str, list[str]]:
+    build_dir = "build/archive-A" if stage == "A" else "build/archive-current"
+    config = ["cmake", "-S", ".", "-B", build_dir, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
+              "-DWYRM_BUILD_3D=ON", "-DWYRM_BUILD_DESKTOP=ON", "-DWYRM_ENABLE_VALIDATION=OFF",
+              "-DBUILD_TESTING=OFF", "-DWYRM_SOURCE_CACHE_DIR=/var/cache/distfiles"]
+    build = ["cmake", "--build", build_dir, "--target", "wyrm_showcase_3d"]
+    return {"configure": config, "build": build}
+
+
+def source_shader_hashes() -> dict[str, str]:
+    root = ROOT / "shaders"
+    return {path.relative_to(ROOT).as_posix(): sha256_file(path)
+            for path in sorted(root.rglob("*.slang")) if path.is_file()}
+
+
+def validate_build_cache(build_dir: Path) -> dict[str, str]:
+    cache = parse_cmake_cache(build_dir)
+    expected = {"CMAKE_BUILD_TYPE": "Release", "WYRM_BUILD_3D": "ON", "WYRM_BUILD_DESKTOP": "ON",
+                "WYRM_ENABLE_VALIDATION": "OFF", "BUILD_TESTING": "OFF",
+                "WYRM_SOURCE_CACHE_DIR": "/var/cache/distfiles"}
+    mismatches = [f"{key}={cache.get(key)!r} (expected {value!r})"
+                  for key, value in expected.items() if cache.get(key) != value]
+    if mismatches:
+        raise CaptureError(f"binary build directory does not match canonical Release settings: {'; '.join(mismatches)}")
+    return cache
+
+
+def runtime_equipment_identity(equipment: dict[str, Any]) -> dict[str, Any]:
+    return {key: equipment.get(key) for key in ("gpu", "driver", "icd", "window_backend", "validation")} | {
+        "vulkan_summary": equipment.get("vulkan", {}).get("summary")}
+
+
+def build_equipment(output: Path, build_dir: Path) -> dict[str, Any]:
+    equipment = equipment_info()
+    cache = parse_cmake_cache(build_dir)
+    driver_file = Path("/usr/share/vulkan/icd.d/radeon_icd.x86_64.json")
+    if not driver_file.is_file():
+        raise CaptureError(f"configured Vulkan ICD file is missing: {driver_file}")
+    icd = {"path": str(driver_file), "sha256": sha256_file(driver_file)}
+    equipment["icd"] = icd
+    equipment["window_backend"] = "headless/offscreen"
+    equipment["validation"] = {"enabled": cache.get("WYRM_ENABLE_VALIDATION") == "ON",
+                               "layer_enabled": cache.get("WYRM_ENABLE_VALIDATION") == "ON"}
+    equipment["vulkan"] = {"driver_files": [str(driver_file)], "driver_file_sha256": icd["sha256"],
+                           "window_backend": "headless/offscreen"}
+    vulkaninfo = Path("/usr/bin/vulkaninfo")
+    equipment["vulkan"]["summary_argv"] = [str(vulkaninfo), "--summary"]
+    if vulkaninfo.is_file():
+        details = run_logged([str(vulkaninfo), "--summary"], output / "logs" / "environment-vulkaninfo.log",
+                             env=clean_child_environment(), timeout=20)
+        equipment["vulkan"]["summary_log"] = str(Path(details["log"]).relative_to(output))
+        if details["exit_code"] != 0:
+            raise CaptureError(f"vulkaninfo --summary failed (exit {details['exit_code']}); see {equipment['vulkan']['summary_log']}")
+        equipment["vulkan"]["summary_exit_code"] = details["exit_code"]
+        if details["exit_code"] == 0:
+            try:
+                text = Path(details["log"]).read_text(encoding="utf-8", errors="replace")
+                summary = text.split("--- stdout ---\n", 1)[-1].split("\n--- stderr ---", 1)[0]
+                equipment["vulkan"]["summary"] = summary
+                def field(name: str) -> str | None:
+                    match = re.search(rf"^\s*{re.escape(name)}\s*=\s*(.*?)\s*$", summary, re.MULTILINE)
+                    return match.group(1) if match else None
+                equipment["gpu"] = {"name": field("deviceName"), "vendor_id": field("vendorID"),
+                                    "device_id": field("deviceID"), "type": field("deviceType")}
+                equipment["driver"] = {"name": field("driverName"), "version": field("driverVersion"),
+                                       "info": field("driverInfo"), "id": field("driverID")}
+                if not equipment["gpu"]["name"] or not equipment["driver"]["name"]:
+                    raise CaptureError("vulkaninfo summary did not identify the physical GPU and driver")
+            except OSError:
+                pass
+    if not equipment.get("gpu"):
+        equipment["gpu"] = equipment.get("drm_devices", [])
+    if not equipment.get("driver"):
+        equipment["driver"] = {"name": None, "version": None, "info": None, "id": None}
+    if not isinstance(equipment.get("gpu"), dict) or not equipment["gpu"].get("name"):
+        raise CaptureError("Vulkan summary did not identify an actual physical GPU")
+    if not equipment.get("driver", {}).get("name") or not equipment.get("vulkan", {}).get("summary"):
+        raise CaptureError("Vulkan summary did not identify the active GPU driver and device properties")
+    if not vulkaninfo.is_file():
+        raise CaptureError("cannot record Vulkan device/toolchain: /usr/bin/vulkaninfo is unavailable")
+    return equipment
+
+
+def formal_required_ids(stage: str, defaults: dict[str, Any] | None) -> set[str]:
+    required = set(FINAL_CAMERAS) | {"hero-2560"} | {f"path-{n:03d}" for n in PATH_FRAMES}
+    if stage in ("B", "C"):
+        required |= {f"hero-debug:{view}" for view in DEBUG_VIEWS}
+        required |= {f"hero-effect:{effect}-off" for effect in EFFECTS}
+        if defaults:
+            for effect in OPTIONAL_EFFECTS:
+                if defaults.get(EFFECT_FIELDS[effect]) is True:
+                    required.add(f"hero-effect:{effect}-off")
+            if defaults.get("point_glow") is False:
+                required.add("hero-effect:point-glow-on")
+    return required
+
+
+def execute(args: argparse.Namespace) -> int:
+    validate_args(args)
+    build_stage_identity, baseline_source_hashes = verify_source_build_stage(args.stage, preview=args.preview)
+    output = official_output_path(args.stage, args.output, args.preview)
+    shots_input = (args.shots if args.shots.is_absolute() else ROOT / args.shots).absolute()
+    no_symlink_components(shots_input)
+    shots_path = shots_input.resolve()
+    try:
+        shots_path.relative_to(ROOT)
+    except ValueError as exc:
+        raise CaptureError("shots manifest must reside inside this repository") from exc
+    shots, shots_hash, inputs = validate_shots(shots_path)
+    geometry_source_relative = inputs["scene"].get("geometrySource")
+    if not isinstance(geometry_source_relative, str) or Path(geometry_source_relative).is_absolute() or ".." in Path(geometry_source_relative).parts:
+        raise CaptureError("shot scene.geometrySource must be a repository-relative source path")
+    geometry_source_input = ROOT / geometry_source_relative
+    no_symlink_components(geometry_source_input)
+    geometry_source_path = geometry_source_input.resolve()
+    try:
+        geometry_source_path.relative_to(ROOT)
+    except ValueError as exc:
+        raise CaptureError("procedural geometry source must reside inside the repository") from exc
+    if not geometry_source_path.is_file():
+        raise CaptureError(f"procedural geometry source is missing: {geometry_source_path}")
+    geometry_source_sha256 = sha256_file(geometry_source_path)
+    width, height = parse_resolution(args, shots, preview=args.preview)
+    if args.preview and args.camera == "path" and args.frame is not None and args.frame >= shots["path"]["frameCount"]:
+        raise CaptureError(f"path frame must be within 0..{shots['path']['frameCount'] - 1}")
+    if not args.preview and inputs["resolution"] != {"width": 1280, "height": 720} and inputs["resolution"] != [1280, 720]:
+        raise CaptureError("formal frozen shot resolution must be 1280x720")
+    binary = resolve_executable(args.stage, args.executable)
+    binary_sha = sha256_file(binary)
+    build_dir = binary.parent
+    build_cache = validate_build_cache(build_dir)
+    current_git = git_info()
+    baseline = None
+    if args.stage == "A":
+        baseline = git_commit_exists(args.baseline_commit)
+        if baseline != args.baseline_commit:
+            raise CaptureError("--baseline-commit must be a full 40-character Git id")
+        if baseline != BASELINE_COMMIT:
+            raise CaptureError(f"stage A is frozen to baseline {BASELINE_COMMIT}, not {baseline}")
+    else:
+        baseline = None
+    assets_path: Path | None = None
+    asset_version: dict[str, Any] | None = None
+    if args.stage == "C":
+        assets_input = (args.assets if args.assets.is_absolute() else ROOT / args.assets).absolute()
+        no_symlink_components(assets_input)
+        assets_path = assets_input.resolve()
+        try:
+            assets_path.relative_to(BUILD.resolve())
+        except ValueError as exc:
+            raise CaptureError("C assets must be kept under build/ so generated binary assets stay local and are not committed") from exc
+        assets_hash, files = sha256_tree(assets_path)
+        asset_version = {"path": str(assets_path.relative_to(ROOT)), "sha256": assets_hash, "files": files}
+    prior = None if args.preview else validate_previous_stage(args.stage, inputs, shots_hash, baseline)
+    if prior is not None and args.stage in ("B", "C"):
+        baseline = prior.get("baseline_commit")
+    if args.stage == "B" and not args.preview and baseline != BASELINE_COMMIT:
+        raise CaptureError("B requires A manifest with the frozen baseline commit")
+    if args.stage == "C" and prior is not None and prior.get("executable", {}).get("sha256") != binary_sha:
+        raise CaptureError("C executable hash differs from B; both stages must use the same binary")
+    expected_binary_commit = current_git["commit"]
+    if args.stage == "C" and prior is not None:
+        expected_binary_commit = prior.get("build_source_commit")
+        if not isinstance(expected_binary_commit, str):
+            raise CaptureError("completed B manifest lacks immutable build_source_commit")
+    source_commit = expected_binary_commit
+    actual_shaders = shader_hashes(build_dir)
+    current_shader_sources = source_shader_hashes()
+    if args.stage == "C" and prior is not None:
+        previous_hashes = prior.get("shader_hashes")
+        if not isinstance(previous_hashes, dict) or not isinstance(previous_hashes.get("source"), dict):
+            raise CaptureError("completed B manifest lacks source shader hashes")
+        if previous_hashes.get("compiled") != actual_shaders:
+            raise CaptureError("C compiled shader resources differ from the frozen B build")
+        current_shader_sources = previous_hashes["source"]
+        geometry_source_sha256 = prior.get("geometry_source_sha256")
+        if not isinstance(geometry_source_sha256, str):
+            raise CaptureError("completed B manifest lacks geometry_source_sha256")
+    recipe = command_recipe(args.stage)
+    task_list = make_tasks(args.stage, shots, preview_camera=args.camera if args.preview else None,
+                           preview_frame=args.frame, width=width, height=height,
+                           preview_debug=args.debug, preview_disabled=args.disable, preview_exposure=args.exposure)
+    if args.dry_run:
+        plan_tasks = list(task_list)
+        conditional: list[dict[str, Any]] = []
+        if not args.preview and args.stage in ("B", "C"):
+            plan_tasks.extend(task for task in variant_tasks({"point_glow": False, "fog": False})
+                              if not task["id"].startswith("hero-effect:point-glow-on"))
+            for effect in OPTIONAL_EFFECTS:
+                key = EFFECT_FIELDS[effect]
+                optional = {"id": f"hero-effect:{effect}-off", "camera": "hero", "frame": 0,
+                            "width": 1280, "height": 720, "kind": "effect",
+                            "variant": f"effect:{effect}-off", "debug": "final", "disabled": [effect], "exposure": None}
+                conditional.append({"condition": f"render_settings.{key} is true",
+                                    "argv": native_argv(binary, args.stage, shots_path, output, optional, assets_path)})
+            enabled = {"id": "hero-effect:point-glow-on", "camera": "hero", "frame": 0,
+                       "width": 1280, "height": 720, "kind": "effect", "variant": "effect:point-glow-on",
+                       "debug": "final", "disabled": [], "enabled": ["point-glow"], "exposure": None}
+            conditional.append({"condition": "render_settings.point_glow is false",
+                                "argv": native_argv(binary, args.stage, shots_path, output, enabled, assets_path)})
+        planned = [native_argv(binary, args.stage, shots_path, output, task, assets_path) for task in plan_tasks]
+        print(json.dumps({"stage": args.stage, "output": str(output), "executable": str(binary),
+                          "executable_sha256": binary_sha, "shots": str(shots_path), "shots_sha256": shots_hash,
+                          "baseline_commit": baseline, "source_commit": current_git["commit"],
+                          "build_source_commit": source_commit, "build_stage_identity": build_stage_identity,
+                          "baseline_source_hashes": baseline_source_hashes,
+                          "configure": recipe["configure"], "build": recipe["build"],
+                          "orchestrator": [sys.executable, *sys.argv], "capture_argv": planned,
+                          "conditional_capture_argv": conditional},
+                         ensure_ascii=False, indent=2))
+        return 0
+
+    output.mkdir(parents=True, exist_ok=False)
+    manifest: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "status": "running",
+        "stage": args.stage,
+        "preview": bool(args.preview),
+        "started_utc": utc_now(),
+        "baseline_commit": baseline,
+        "source_commit": current_git["commit"],
+        "build_source_commit": source_commit,
+        "build_stage_identity": build_stage_identity,
+        "baseline_source_hashes": baseline_source_hashes,
+        "worktree_diff_sha256": current_git["worktree_diff_sha256"],
+        "worktree_status": current_git["worktree_status"],
+        "executable": {"path": str(binary), "sha256": binary_sha, "build_dir": str(build_dir)},
+        "shader_hashes": {},
+        "compiled_shader_bytecode_hashes": actual_shaders,
+        "geometry_source_sha256": geometry_source_sha256,
+        "asset_version": asset_version,
+        "camera_manifest": str(shots_path.relative_to(ROOT)),
+        "camera_manifest_sha256": shots_hash,
+        "scene_inputs": inputs,
+        "render_settings": None,
+        "config_sha256": None,
+        "dimensions": {"width": width, "height": height},
+        "fixed_step_hz": shots["path"]["fps"],
+        "random_seed": shots["scene"].get("seed"),
+        "equipment": {},
+        "toolchain": {},
+        "cmake_cache": build_cache,
+        "runtime_environment": {"DISPLAY": None, "WAYLAND_DISPLAY": None, "WAYLAND_SOCKET": None,
+                                "XDG_RUNTIME_DIR": None, "WYRM_SOURCE_CACHE_DIR": "/var/cache/distfiles",
+                                "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/radeon_icd.x86_64.json"},
+        "commands": {**recipe, "capture": [], "orchestrator": [sys.executable, *sys.argv]},
+        "runs": [],
+        "captures": [],
+        "unsupported_variants": [],
+        "errors": [],
+    }
+    manifest_path = output / "manifest.json"
+    atomic_json(manifest_path, manifest)
+    try:
+        manifest["equipment"] = build_equipment(output, build_dir)
+        manifest["toolchain"] = manifest["equipment"].get("toolchain", {})
+        manifest["equipment"]["validation"]["build_cache"] = manifest["cmake_cache"].get("WYRM_ENABLE_VALIDATION")
+        if manifest["equipment"]["validation"]["enabled"]:
+            raise CaptureError("official capture requires WYRM_ENABLE_VALIDATION=OFF")
+        if prior is not None:
+            prior_equipment = prior.get("equipment")
+            current_equipment = runtime_equipment_identity(manifest["equipment"])
+            if not isinstance(prior_equipment, dict) or canonical_json(runtime_equipment_identity(prior_equipment)) != canonical_json(current_equipment):
+                raise CaptureError(f"runtime equipment/driver differs from completed stage {prior['stage']}")
+        atomic_json(manifest_path, manifest)
+        defaults: dict[str, Any] | None = None
+        pending = list(task_list)
+        index = 0
+        while index < len(pending):
+            task = pending[index]
+            slug = task["id"].replace(":", "-")
+            image = output / "captures" / f"{slug}.png"
+            metadata_path = output / "metadata" / f"{slug}.json"
+            raw_metadata_path = output / "metadata" / "native" / f"{slug}.json"
+            image.parent.mkdir(parents=True, exist_ok=True)
+            metadata_path.parent.mkdir(parents=True, exist_ok=True)
+            run_index = len(manifest["runs"])
+            log_path = write_run_log_path(output, run_index, task)
+            argv = native_argv(binary, args.stage, shots_path, output, task, assets_path)
+            started = utc_now()
+            run = run_logged(argv, log_path, env=clean_child_environment(), timeout=180)
+            run_entry = {"id": task["id"], "argv": argv, "exit_code": run["exit_code"],
+                         "log": str(log_path.relative_to(output)), "metadata": str(metadata_path.relative_to(output)),
+                         "native_raw_metadata": str(raw_metadata_path.relative_to(output)),
+                         "started_utc": started, "finished_utc": run["finished_utc"], "duration_seconds": run["duration_seconds"],
+                         "log_sha256": sha256_file(log_path)}
+            manifest["runs"].append(run_entry)
+            manifest["commands"]["capture"].append(argv)
+            atomic_json(manifest_path, manifest)
+            if run["exit_code"] != 0:
+                raise CaptureError(f"native capture {task['id']} failed with exit {run['exit_code']}; see {run_entry['log']}")
+            raw_sidecar_sha = preserve_and_enrich_metadata(metadata_path, raw_metadata_path,
+                                                           shots_hash=shots_hash, binary_hash=binary_sha,
+                                                           compiled_shader_hashes=actual_shaders)
+            run_entry["native_metadata_sha256"] = sha256_file(metadata_path)
+            run_entry["native_raw_metadata_sha256"] = raw_sidecar_sha
+            atomic_json(manifest_path, manifest)
+            if not image.is_file():
+                raise CaptureError(f"native capture {task['id']} exited successfully but did not write {image}")
+            actual_dims = png_dimensions(image)
+            if actual_dims != (task["width"], task["height"]):
+                raise CaptureError(f"PNG dimensions for {task['id']} are {actual_dims}, expected {(task['width'], task['height'])}")
+            task_defaults = defaults if args.stage in ("B", "C") and task["id"] != "hero" else None
+            expected_camera_spec = shots["cameras"].get(task["camera"])
+            if task["camera"] == "path":
+                expected_camera_spec = next(
+                    ({key: value for key, value in keyframe.items() if key != "frame"}
+                     for keyframe in shots["path"]["keyframes"] if keyframe.get("frame") == task["frame"]),
+                    None)
+            metadata_obj, settings, config_hash = verify_native_metadata(
+                metadata_path, stage=args.stage, camera=task["camera"], frame=task["frame"], width=task["width"], height=task["height"],
+                shots_hash=shots_hash, binary_hash=binary_sha, source_commit=source_commit,
+                source_shader_hashes=current_shader_sources, compiled_shader_hashes=actual_shaders,
+                geometry_source_sha256=geometry_source_sha256, expected_camera_spec=expected_camera_spec,
+                scene_data=inputs, debug=task.get("debug", "final"), disabled=task.get("disabled", []),
+                enabled=task.get("enabled", []), exposure=task.get("exposure"), defaults=task_defaults)
+            native_geometry_sha = metadata_obj["buildIdentity"]["geometrySourceSha256"]
+            if native_geometry_sha != manifest["geometry_source_sha256"]:
+                raise CaptureError("procedural geometry source hash changed during capture")
+            if args.stage == "B" and prior is not None and prior.get("geometry_source_sha256") != native_geometry_sha:
+                raise CaptureError("B procedural geometry source differs from A; only renderer changes are allowed")
+            shader_identity = {"source": metadata_obj["buildIdentity"]["shaderHashes"],
+                               "compiled": metadata_obj["buildIdentity"]["compiledShaderHashes"]}
+            if args.stage in ("B", "C"):
+                if task["id"] == "hero":
+                    defaults = settings
+                    manifest["render_settings"] = settings
+                    manifest["config_sha256"] = config_hash
+                    manifest["shader_hashes"] = shader_identity
+                    verify_prior_render_config(prior, settings, args.stage)
+                elif not args.preview and (task["id"] in set(FINAL_CAMERAS) | {"hero-2560"} or task["id"].startswith("path-")):
+                    if canonical_json(settings) != canonical_json(defaults):
+                        raise CaptureError(f"default render_settings changed for final capture {task['id']}")
+            elif task["id"] == "hero":
+                manifest["render_settings"] = settings
+                manifest["config_sha256"] = config_hash
+                manifest["shader_hashes"] = shader_identity
+            if args.preview and manifest["render_settings"] is None:
+                manifest["render_settings"] = settings
+                manifest["config_sha256"] = config_hash
+                manifest["shader_hashes"] = shader_identity
+            capture = {"id": task["id"], "camera": task["camera"], "frame": task["frame"],
+                       "width": task["width"], "height": task["height"], "kind": task["kind"],
+                       "variant": task["variant"], "file": str(image.relative_to(output)), "sha256": sha256_file(image),
+                       "native_metadata": str(metadata_path.relative_to(output)),
+                       "native_metadata_sha256": sha256_file(metadata_path),
+                       "native_raw_metadata": str(raw_metadata_path.relative_to(output)),
+                       "native_raw_metadata_sha256": raw_sidecar_sha,
+                       "run_log": str(log_path.relative_to(output)), "run_log_sha256": sha256_file(log_path),
+                       "config_sha256": config_hash}
+            manifest["captures"].append(capture)
+            atomic_json(manifest_path, manifest)
+            if task["id"] == "hero" and not args.preview and args.stage in ("B", "C"):
+                assert defaults is not None
+                pending.extend(variant_tasks(defaults))
+            index += 1
+        if sha256_file(binary) != binary_sha:
+            raise CaptureError("capture executable changed during the stage invocation")
+        if sha256_file(shots_path) != shots_hash:
+            raise CaptureError("shot manifest changed during the stage invocation")
+        after_git = git_info()
+        if after_git["commit"] != current_git["commit"] or after_git["worktree_diff_sha256"] != current_git["worktree_diff_sha256"]:
+            raise CaptureError("Git revision/worktree changed during the stage invocation")
+        if sha256_bytes(canonical_json(shader_hashes(build_dir))) != sha256_bytes(canonical_json(actual_shaders)):
+            raise CaptureError("compiled shader resources changed during the stage invocation")
+        if args.stage != "C" and sha256_file(geometry_source_path) != geometry_source_sha256:
+            raise CaptureError("procedural geometry source changed during the stage invocation")
+        if args.stage != "C" and source_shader_hashes() != current_shader_sources:
+            raise CaptureError("Slang sources changed during the stage invocation")
+        if assets_path is not None:
+            after_assets_hash, _ = sha256_tree(assets_path)
+            if after_assets_hash != asset_version["sha256"]:
+                raise CaptureError("C asset inputs changed during the stage invocation")
+        if args.preview:
+            # Preview manifests are intentionally noncanonical and never satisfy report coverage.
+            manifest["status"] = "preview"
+        else:
+            required = formal_required_ids(args.stage, defaults)
+            present = {entry["id"] for entry in manifest["captures"]}
+            missing = sorted(required - present)
+            if missing:
+                raise CaptureError(f"formal stage is missing required capture IDs: {', '.join(missing)}")
+            if args.stage == "C" and prior is not None:
+                if prior.get("executable", {}).get("sha256") != binary_sha:
+                    raise CaptureError("C executable hash differs from B; both stages must use the same binary")
+                if canonical_json(prior.get("shader_hashes")) != canonical_json(manifest.get("shader_hashes")):
+                    raise CaptureError("C shader hashes differ from B")
+            manifest["status"] = "passed"
+        manifest["finished_utc"] = utc_now()
+        atomic_json(manifest_path, manifest)
+        return 0
+    except Exception as exc:
+        manifest["status"] = "failed"
+        manifest["finished_utc"] = utc_now()
+        manifest["errors"].append({"type": type(exc).__name__, "message": str(exc)})
+        atomic_json(manifest_path, manifest)
+        if isinstance(exc, CaptureError):
+            raise
+        raise CaptureError(f"capture pipeline failed: {exc}\n{traceback.format_exc()}") from exc
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = parser()
+    args = ap.parse_args(argv)
+    try:
+        return execute(args)
+    except CaptureError as exc:
+        print(f"capture.py: error: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"capture.py: unexpected error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

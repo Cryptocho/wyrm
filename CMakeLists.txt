@@ -13,6 +13,44 @@ set(WYRM_SOURCE_CACHE_DIR "$ENV{WYRM_SOURCE_CACHE_DIR}" CACHE PATH
     "Optional directory containing the pinned source archives for offline builds")
 set(WYRM_RADEON_ICD "" CACHE FILEPATH "Optional Radeon Vulkan ICD manifest used by CTest")
 set(WYRM_LAVAPIPE_ICD "" CACHE FILEPATH "Optional Lavapipe Vulkan ICD manifest used by CTest")
+set(WYRM_EXPECT_BUILD_STAGE "" CACHE STRING "Assert the archive stage selected by examples/archive/build-stage.txt")
+set_property(CACHE WYRM_EXPECT_BUILD_STAGE PROPERTY STRINGS A current)
+set(_wyrm_stage_file "${CMAKE_CURRENT_SOURCE_DIR}/examples/archive/build-stage.txt")
+file(READ "${_wyrm_stage_file}" _wyrm_build_stage)
+string(STRIP "${_wyrm_build_stage}" _wyrm_build_stage)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${_wyrm_stage_file}" "${CMAKE_CURRENT_SOURCE_DIR}/examples/archive/shots.json")
+set(_wyrm_geometry_source "${CMAKE_CURRENT_SOURCE_DIR}/examples/observatory.cpp")
+set(_wyrm_scene_shader "${CMAKE_CURRENT_SOURCE_DIR}/shaders/render3d/scene.slang")
+set(_wyrm_sky_shader "${CMAKE_CURRENT_SOURCE_DIR}/shaders/render3d/sky.slang")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${_wyrm_geometry_source}" "${_wyrm_scene_shader}" "${_wyrm_sky_shader}")
+execute_process(COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse HEAD
+  OUTPUT_VARIABLE _wyrm_source_commit OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(NOT _wyrm_source_commit)
+  set(_wyrm_source_commit "unknown")
+endif()
+file(SHA256 "${_wyrm_geometry_source}" _wyrm_geometry_sha256)
+file(SHA256 "${_wyrm_scene_shader}" _wyrm_scene_shader_sha256)
+file(SHA256 "${_wyrm_sky_shader}" _wyrm_sky_shader_sha256)
+
+function(wyrm_set_archive_identity target)
+  target_compile_definitions(${target} PRIVATE
+    "WYRM_BUILD_STAGE=\"${_wyrm_build_stage}\""
+    "WYRM_SOURCE_COMMIT=\"${_wyrm_source_commit}\""
+    "WYRM_GEOMETRY_SHA256=\"${_wyrm_geometry_sha256}\""
+    "WYRM_SHADER_SCENE_SHA256=\"${_wyrm_scene_shader_sha256}\""
+    "WYRM_SHADER_SKY_SHA256=\"${_wyrm_sky_shader_sha256}\""
+    "WYRM_SHOTS_FILE=\"${CMAKE_CURRENT_SOURCE_DIR}/examples/archive/shots.json\"")
+endfunction()
+
+if(NOT _wyrm_build_stage STREQUAL "A" AND NOT _wyrm_build_stage STREQUAL "current")
+  message(FATAL_ERROR "examples/archive/build-stage.txt must contain A or current")
+endif()
+if(WYRM_EXPECT_BUILD_STAGE AND NOT WYRM_EXPECT_BUILD_STAGE STREQUAL _wyrm_build_stage)
+  message(FATAL_ERROR "Requested archive stage '${WYRM_EXPECT_BUILD_STAGE}' does not match source stage '${_wyrm_build_stage}'")
+endif()
+
 
 function(wyrm_enable_warnings target)
   if(MSVC)
@@ -45,6 +83,9 @@ endif()
 if(_wyrm_needs_vulkan)
   include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/FirstLight.cmake")
 endif()
+if(TARGET wyrm_graphics AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/metrics/recorder.cpp")
+  target_sources(wyrm_graphics PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/metrics/recorder.cpp")
+endif()
 
 if(WYRM_BUILD_HEADLESS)
   add_executable(wyrm_headless examples/headless_triangle.cpp)
@@ -72,6 +113,7 @@ function(wyrm_add_showcase target scene)
   add_executable(${target} examples/showcase.cpp examples/observatory.cpp)
   target_compile_features(${target} PRIVATE cxx_std_20)
   target_compile_definitions(${target} PRIVATE "WYRM_SHOWCASE_SCENE=\"${scene}\"")
+  wyrm_set_archive_identity(${target})
   target_link_libraries(${target} PRIVATE wyrm::graphics wyrm::render3d)
   if(scene STREQUAL "mixed")
     target_link_libraries(${target} PRIVATE wyrm::example_instrument)
@@ -89,6 +131,7 @@ if(WYRM_BUILD_MIXED)
 endif()
 if(WYRM_BUILD_DESKTOP)
   include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Desktop.cmake")
+  wyrm_set_archive_identity(wyrm_desktop)
 endif()
 
 function(wyrm_validate_icd_manifest path description)

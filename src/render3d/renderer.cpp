@@ -1,4 +1,5 @@
 #include <wyrm/render3d.hpp>
+#include <wyrm/metrics/recorder.hpp>
 
 #include "graphics/device_access.hpp"
 #include "graphics/shader_loader.hpp"
@@ -17,6 +18,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <chrono>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -253,6 +255,9 @@ struct Renderer::Impl final {
     if (!buffer.valid()) {
       throw std::runtime_error(std::string("LVK returned an invalid buffer: ") + debugName);
     }
+    if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
+      recorder->trackAllocation(std::string("render3d-storage-buffer:") + debugName, size);
+    }
     return buffer;
   }
 
@@ -324,6 +329,17 @@ struct Renderer::Impl final {
     if (!texture.valid()) {
       throw std::runtime_error("LVK returned an invalid texture for: " + filename);
     }
+    if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
+      std::uint64_t estimatedBytes = 0;
+      std::uint32_t mipWidth = texWidth;
+      std::uint32_t mipHeight = texHeight;
+      for (std::uint32_t level = 0; level < mipLevels; ++level) {
+        estimatedBytes += static_cast<std::uint64_t>(mipWidth) * mipHeight * 4;
+        mipWidth = std::max(1u, mipWidth / 2);
+        mipHeight = std::max(1u, mipHeight / 2);
+      }
+      recorder->trackAllocation(std::string("render3d-texture:") + key, estimatedBytes);
+    }
     const std::uint32_t index = texture.index();
     textureCache.emplace(key, std::move(texture));
     return index;
@@ -366,6 +382,12 @@ struct Renderer::Impl final {
     requireResult(result, "LVK create mesh index buffer");
     if (!indices.valid()) {
       throw std::runtime_error("LVK returned an invalid mesh index buffer");
+    }
+    if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
+      const std::string key = "render3d-mesh:" +
+          std::to_string(reinterpret_cast<std::uintptr_t>(mesh.get()));
+      recorder->trackAllocation(key + ":vertices", mesh->vertices.size() * sizeof(Vertex));
+      recorder->trackAllocation(key + ":indices", mesh->indices.size() * sizeof(std::uint32_t));
     }
     MeshGpu gpu{mesh, std::move(vertices), std::move(indices), static_cast<std::uint32_t>(mesh->indices.size())};
     return meshes.emplace(mesh.get(), std::move(gpu)).first->second;
@@ -482,6 +504,10 @@ struct Renderer::Impl final {
     if (!shadowTexture.valid()) {
       throw std::runtime_error("LVK returned an invalid directional shadow map");
     }
+    if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
+      const std::uint64_t shadowBytes = static_cast<std::uint64_t>(size) * size * sizeof(float);
+      recorder->trackAllocation("render3d-shadow-map", shadowBytes);
+    }
     shadowTextureSize = size;
   }
 
@@ -521,6 +547,9 @@ struct Renderer::Impl final {
       commands.cmdBindVertexBuffer(0, mesh.vertices);
       commands.cmdBindIndexBuffer(mesh.indices, lvk::IndexFormat_UI32);
       commands.cmdPushConstants(ScenePushConstants{frameAddress, objectAddress});
+      if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
+        recorder->recordDraw(mesh.indexCount / 3);
+      }
       commands.cmdDrawIndexed(mesh.indexCount);
     }
   }
@@ -534,6 +563,9 @@ struct Renderer::Impl final {
     lvk::Framebuffer framebuffer;
     framebuffer.depthStencil.texture = shadowTexture;
 
+    if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
+      recorder->gpuBegin(commands, metrics::GpuStage::Shadow);
+    }
     commands.cmdBeginRendering(pass, framebuffer);
     commands.cmdBindViewport(viewport({size, size}));
     commands.cmdBindScissorRect({0, 0, size, size});
@@ -546,6 +578,9 @@ struct Renderer::Impl final {
     commands.cmdSetDepthBiasEnable(false);
     commands.cmdEndRendering();
     commands.cmdTransitionToShaderReadOnly({static_cast<lvk::TextureHandle>(shadowTexture)}, lvk::Stage_Frag);
+    if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
+      recorder->gpuEnd(commands, metrics::GpuStage::Shadow);
+    }
   }
 
   void drawScenePass(lvk::ICommandBuffer& commands, const Scene& scene, core::Extent2D extent) {
@@ -558,6 +593,9 @@ struct Renderer::Impl final {
     framebuffer.color[0].texture = graphics::colorTarget(device);
     framebuffer.depthStencil.texture = graphics::depthTarget(device);
 
+    if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
+      recorder->gpuBegin(commands, metrics::GpuStage::Scene);
+    }
     commands.cmdBeginRendering(pass, framebuffer);
     commands.cmdBindViewport(viewport(extent));
     commands.cmdBindScissorRect({0, 0, extent.width, extent.height});
@@ -565,6 +603,9 @@ struct Renderer::Impl final {
     commands.cmdBindDepthState({.compareOp = lvk::CompareOp_Less, .isDepthWriteEnabled = true});
     drawMeshes(commands, scene);
     commands.cmdEndRendering();
+    if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
+      recorder->gpuEnd(commands, metrics::GpuStage::Scene);
+    }
   }
 
   void drawBackground(const Scene& scene) {
@@ -583,15 +624,38 @@ struct Renderer::Impl final {
     framebuffer.color[0].texture = graphics::colorTarget(device);
 
     lvk::ICommandBuffer& commands = context.acquireCommandBuffer();
+    if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
+      recorder->gpuBegin(commands, metrics::GpuStage::Sky);
+    }
     commands.cmdBeginRendering(pass, framebuffer);
     commands.cmdBindViewport(viewport(extent));
     commands.cmdBindScissorRect({0, 0, extent.width, extent.height});
     commands.cmdBindRenderPipeline(skyPipeline);
     commands.cmdPushConstants(parameters);
     commands.cmdDraw(3);
+    if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
+      recorder->recordDraw(1);
+    }
     commands.cmdEndRendering();
+    if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
+      recorder->gpuEnd(commands, metrics::GpuStage::Sky);
+    }
+    auto* recorder = graphics::detail::DeviceAccess::recorder(device);
+    const bool measure = recorder != nullptr && recorder->collectingFrame();
+    const auto submitStart = measure ? std::chrono::steady_clock::now()
+                                     : std::chrono::steady_clock::time_point{};
     const lvk::SubmitHandle submitted = context.submit(commands, {});
+    if (measure) {
+      recorder->recordSubmit(std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - submitStart).count());
+    }
+    const auto waitStart = measure ? std::chrono::steady_clock::now()
+                                   : std::chrono::steady_clock::time_point{};
     context.wait(submitted);
+    if (measure) {
+      recorder->recordWait(std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - waitStart).count(), metrics::WaitKind::Render);
+    }
   }
 
   void draw(const Scene& scene) {
@@ -603,7 +667,22 @@ struct Renderer::Impl final {
     auto& commands = context.acquireCommandBuffer();
     drawShadowPass(commands, scene);
     drawScenePass(commands, scene, extent);
-    context.wait(context.submit(commands, {}));
+    auto* recorder = graphics::detail::DeviceAccess::recorder(device);
+    const bool measure = recorder != nullptr && recorder->collectingFrame();
+    const auto submitStart = measure ? std::chrono::steady_clock::now()
+                                     : std::chrono::steady_clock::time_point{};
+    const lvk::SubmitHandle submitted = context.submit(commands, {});
+    if (measure) {
+      recorder->recordSubmit(std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - submitStart).count());
+    }
+    const auto waitStart = measure ? std::chrono::steady_clock::now()
+                                   : std::chrono::steady_clock::time_point{};
+    context.wait(submitted);
+    if (measure) {
+      recorder->recordWait(std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - waitStart).count(), metrics::WaitKind::Render);
+    }
   }
 
   graphics::Device& device;
