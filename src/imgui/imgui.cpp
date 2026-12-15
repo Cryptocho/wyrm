@@ -251,7 +251,40 @@ struct Overlay::Impl final {
         throw std::runtime_error("ImGui_ImplVulkan_Init failed");
       }
       initialized = true;
+      ImFont* defaultFont = io.Fonts->AddFontDefaultBitmap();
+      if (!defaultFont) {
+        throw std::runtime_error("failed to add ImGui's built-in bitmap font");
+      }
+      io.FontDefault = defaultFont;
+      ImFontBaked* bakedFont = defaultFont->GetFontBaked(defaultFont->LegacySize, 1.0f);
+      if (!bakedFont) {
+        throw std::runtime_error("failed to bake ImGui's built-in bitmap font");
+      }
+      // Materialize the built-in Basic/Extended Latin repertoire before its one GPU upload.
+      // Locking this bitmap font prevents user text from triggering runtime atlas growth.
+      const ImWchar* glyphRanges = io.Fonts->GetGlyphRangesDefault();
+      for (const ImWchar* range = glyphRanges; range[0] != 0; range += 2) {
+        const unsigned int first = range[0];
+        const unsigned int last = range[1];
+        for (unsigned int codepoint = first; codepoint <= last; ++codepoint) {
+          (void)bakedFont->FindGlyph(static_cast<ImWchar>(codepoint));
+        }
+      }
+      defaultFont->Flags |= ImFontFlags_NoLoadGlyphs | ImFontFlags_LockBakedSizes;
+      if (!io.Fonts->TexData) {
+        throw std::runtime_error("ImGui's built-in font did not produce an atlas texture");
+      }
+      // The Vulkan 1.92 backend may wait for queue idle while applying texture requests.
+      // Upload the fully baked, fixed-size atlas once here; steady-state frames have no updates.
+      ImGui_ImplVulkan_UpdateTexture(io.Fonts->TexData);
+      if (io.Fonts->TexData->Status != ImTextureStatus_OK) {
+        throw std::runtime_error("failed to upload ImGui's built-in bitmap font atlas");
+      }
     } catch (...) {
+      if (initialized) {
+        ImGui_ImplVulkan_Shutdown();
+        initialized = false;
+      }
       ImGui::DestroyContext(context);
       context = nullptr;
       ImGui::SetCurrentContext(previousContext);
@@ -283,6 +316,8 @@ struct Overlay::Impl final {
   bool windowOpen = false;
   bool windowVisible = false;
   std::uint64_t frameSerial = 0;
+  std::uint64_t lastRenderedFrameSerial = 0;
+  bool hasRenderedFrame = false;
   lvk::SubmitHandle lastSubmission{};
   std::array<bool, static_cast<std::size_t>(core::Key::Count)> previousKeys{};
   std::array<bool, static_cast<std::size_t>(core::MouseButton::Count)> previousButtons{};
@@ -394,9 +429,16 @@ void Overlay::render() {
     impl_->frameOpen = false;
     throw std::logic_error("graphics frame advanced between ImGui Overlay::beginFrame and render");
   }
+  if (impl_->hasRenderedFrame && impl_->lastRenderedFrameSerial == impl_->frameSerial) {
+    ImGui::EndFrame();
+    impl_->frameOpen = false;
+    throw std::logic_error("ImGui Overlay may render only once per graphics frame");
+  }
 
   ImGui::Render();
   impl_->frameOpen = false;
+  impl_->lastRenderedFrameSerial = impl_->frameSerial;
+  impl_->hasRenderedFrame = true;
   ImDrawData* drawData = ImGui::GetDrawData();
   if (!drawData || drawData->TotalVtxCount == 0 || drawData->TotalIdxCount == 0) {
     return;

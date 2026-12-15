@@ -127,7 +127,7 @@ void testHeadlessPlayback() {
     music.setLooping(true);
     music.setVolume(0.5f);
     music.play();
-    expect(music.isPlaying(), "streaming music did not start");
+    expect(music.isPlaying(), "music did not start");
     device.update(0.03);
     expect(music.position() > 0.01,
            "explicit headless update did not advance music playback");
@@ -141,6 +141,20 @@ void testHeadlessPlayback() {
     music.stop();
     expect(!music.isPlaying() && music.position() < 0.02,
            "music stop did not stop and rewind the stream");
+
+    music.setLooping(true);
+    music.play();
+    device.update(2.5);
+    const auto loopPosition = music.position();
+    expect(music.isPlaying() && loopPosition > 0.07 && loopPosition < 0.13,
+           "headless music did not advance through multiple loops");
+
+    music.setLooping(false);
+    music.stop();
+    music.play();
+    device.update(2.5);
+    expect(!music.isPlaying(),
+           "headless non-looping music did not finish after elapsed simulation time");
 
     device.stopAll();
     expect(!device.isPlaying(right), "stopAll left a sound voice playing");

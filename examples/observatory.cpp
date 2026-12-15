@@ -2,11 +2,10 @@
 
 #include <glm/gtc/matrix_transform.hpp>
 
-#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <deque>
 #include <initializer_list>
-#include <memory>
 #include <numbers>
 #include <utility>
 
@@ -118,26 +117,38 @@ void sphere(MeshData& mesh, const Frame& f, float radius, int sides) {
   }
 }
 
-// Batch by finish, not by component: all the brasswork shares one indexed draw.
+// Batch by finish: each alloy is uploaded as one indexed mesh.
 struct Archive {
-  explicit Archive(std::span<const std::string_view> omitted = {}) : omittedComponents(omitted) {}
+  Archive(wyrm::render3d::Renderer& renderer, bool useGlbComponents)
+      : renderer(renderer), useGlbComponents(useGlbComponents) {}
 
-  bool includes(std::string_view component) const {
-    return std::find(omittedComponents.begin(), omittedComponents.end(), component) == omittedComponents.end();
-  }
+  struct Part {
+    MeshData mesh;
+    wyrm::render3d::MaterialDesc material;
+  };
 
-  std::span<const std::string_view> omittedComponents;
+  wyrm::render3d::Renderer& renderer;
+  bool useGlbComponents;
   wyrm::Scene scene;
+  std::deque<Part> parts;
 
   MeshData& finish(vec3 color, float metal, float rough, vec3 glow = {}) {
-    auto mesh = std::make_shared<MeshData>();
-    auto material = std::make_shared<wyrm::render3d::Material>();
-    material->baseColor = {color, 1};
-    material->metallic = metal;
-    material->roughness = rough;
-    material->emissive = glow;
-    scene.objects.push_back({mesh, material, glm::mat4(1)});
-    return *mesh;
+    auto& part = parts.emplace_back();
+    part.material.baseColor = {color, 1};
+    part.material.metallic = metal;
+    part.material.roughness = rough;
+    part.material.emissive = glow;
+    return part.mesh;
+  }
+
+  void upload() {
+    scene.objects.reserve(parts.size());
+    for (auto& part : parts) {
+      if (part.mesh.indices.empty()) continue;
+      scene.objects.push_back({renderer.createMesh(part.mesh),
+                               renderer.createMaterial(part.material),
+                               glm::mat4(1)});
+    }
   }
 
   // The two alloys retain a little reflected warmth even on the unlit face of a ring.
@@ -275,39 +286,38 @@ struct Archive {
 
   // A split arch of individual voussoirs opens the skyline behind the sun.
   void arcade(const Frame& plaza) {
+    if (useGlbComponents) return;
     const auto gate = plaza.move(0, 2.58f, -6.65f).turn(90, X);
     for (float side : {-1.f, 1.f}) {
       const auto nearPillar = plaza.move(5.8f * side, 0, -.2f);
-      if (includes("arcade")) {
-        pillar(plaza.move(side * 5.2f, 0, -6.65f), 2.58f);
-        const auto arc = gate.turn(side < 0 ? 180 : 0, Z).turn(90);
-        const int blocks = side < 0 ? 6 : 4;
-        for (int i = 0; i < blocks; ++i) {
-          const auto stone = arc.turn(7.f * i);
-          const float width = i % 3 == 0 ? .51f : .46f;
-          const float a = 4.77f, b = i % 3 == 0 ? 5.65f : 5.58f;
-          lathe(i % 3 == 0 ? basalt : slate, stone, {{a, -width}, {b, -width}, {b, width},
-                                                    {a, width}, {a, -width}}, 3, 6.88f);
-          const vec3 first{0, -width, a}, second{0, width, a}, third{0, width, b}, last{0, -width, b};
-          face(slate, stone, last, third, second, first);
-          face(slate, stone.turn(6.88f), first, second, third, last);
-          const auto seal = stone.turn(3.5f).move(0, side * (width + .006f), 5.2f);
-          needle(brass, seal.turn(side < 0 ? 180 : 0, Z), .49f, .146f, .024f);
-        }
-        // An exposed brass rib extends past the broken masonry.
-        const float end = blocks * 7.f;
-        lathe(brass, arc, {{4.85f, .529f}, {4.73f, .529f}, {4.73f, -.529f}, {4.85f, -.529f}}, 24, end + 2.f);
-        face(brass, arc.turn(end + 2.f), {0, -.529f, 4.73f}, {0, .529f, 4.73f},
-             {0, .529f, 4.85f}, {0, -.529f, 4.85f});
-        const float fracture = side < 0 ? 1.6f : 5.2f;
-        lathe(basalt, arc.turn(end), {{5.09f, -.38f}, {5.41f, -.38f}, {5.41f, .36f},
-                                      {5.09f, .36f}, {5.09f, -.38f}}, 2, fracture);
-        face(basalt, arc.turn(end + fracture), {0, -.38f, 5.09f}, {0, .36f, 5.09f},
-             {0, .36f, 5.41f}, {0, -.38f, 5.41f});
-        pillar(nearPillar, 7.42f);
+      pillar(plaza.move(side * 5.2f, 0, -6.65f), 2.58f);
+      const auto arc = gate.turn(side < 0 ? 180 : 0, Z).turn(90);
+      const int blocks = side < 0 ? 6 : 4;
+      for (int i = 0; i < blocks; ++i) {
+        const auto stone = arc.turn(7.f * i);
+        const float width = i % 3 == 0 ? .51f : .46f;
+        const float a = 4.77f, b = i % 3 == 0 ? 5.65f : 5.58f;
+        lathe(i % 3 == 0 ? basalt : slate, stone, {{a, -width}, {b, -width}, {b, width},
+                                                  {a, width}, {a, -width}}, 3, 6.88f);
+        const vec3 first{0, -width, a}, second{0, width, a}, third{0, width, b}, last{0, -width, b};
+        face(slate, stone, last, third, second, first);
+        face(slate, stone.turn(6.88f), first, second, third, last);
+        const auto seal = stone.turn(3.5f).move(0, side * (width + .006f), 5.2f);
+        needle(brass, seal.turn(side < 0 ? 180 : 0, Z), .49f, .146f, .024f);
       }
-      if (includes("dressing")) banner(nearPillar.move(-1.13f * side, 5.7f, .19f));
-      if (includes("arcade")) pillar(plaza.move(7.24f * side, 0, -3.33f), side > 0 ? 4.81f : 3.09f);
+      // An exposed brass rib extends past the broken masonry.
+      const float end = blocks * 7.f;
+      lathe(brass, arc, {{4.85f, .529f}, {4.73f, .529f}, {4.73f, -.529f}, {4.85f, -.529f}}, 24, end + 2.f);
+      face(brass, arc.turn(end + 2.f), {0, -.529f, 4.73f}, {0, .529f, 4.73f},
+           {0, .529f, 4.85f}, {0, -.529f, 4.85f});
+      const float fracture = side < 0 ? 1.6f : 5.2f;
+      lathe(basalt, arc.turn(end), {{5.09f, -.38f}, {5.41f, -.38f}, {5.41f, .36f},
+                                    {5.09f, .36f}, {5.09f, -.38f}}, 2, fracture);
+      face(basalt, arc.turn(end + fracture), {0, -.38f, 5.09f}, {0, .36f, 5.09f},
+           {0, .36f, 5.41f}, {0, -.38f, 5.41f});
+      pillar(nearPillar, 7.42f);
+      banner(nearPillar.move(-1.13f * side, 5.7f, .19f));
+      pillar(plaza.move(7.24f * side, 0, -3.33f), side > 0 ? 4.81f : 3.09f);
     }
   }
 
@@ -348,7 +358,7 @@ struct Archive {
         face(basalt, plaza, a, b, b - 16.f * Y, a - 16.f * Y);
       }
     }
-    if (includes("arcade")) watchtowers(plaza);
+    if (!useGlbComponents) watchtowers(plaza);
   }
 
   void watchtower(const Frame& plaza, float side, int i) {
@@ -383,17 +393,22 @@ struct Archive {
 
 }  // namespace
 
-wyrm::Scene makeScene(std::span<const std::string_view> omittedComponents) {
-  Archive archive(omittedComponents);
+wyrm::Scene makeScene(wyrm::render3d::Renderer& renderer, bool useGlbComponents) {
+  Archive archive(renderer, useGlbComponents);
   auto& scene = archive.scene;
   scene.camera.position = {3, 4.55f, 11};
   scene.camera.target = {0, 2.64f, 0};
+  scene.camera.up = {0, 1, 0};
   scene.camera.verticalFovRadians = glm::radians(34.f);
+  scene.camera.nearPlane = .1f;
+  scene.camera.farPlane = 100.f;
   const auto plaza = Frame{}.turn(15);
   const auto center = plaza.move(0, 3.4f, 0);
-  if (archive.includes("meridian")) archive.meridian(center);
-  if (archive.includes("orbits")) archive.orbits(center);
-  if (archive.includes("shrine")) archive.shrine(plaza);
+  if (!useGlbComponents) {
+    archive.meridian(center);
+    archive.orbits(center);
+    archive.shrine(plaza);
+  }
   archive.arcade(plaza);
   archive.horizon(plaza);
   archive.sparks(plaza.move(0, 1.49f, 0), 87, 2.24f);
@@ -408,21 +423,17 @@ wyrm::Scene makeScene(std::span<const std::string_view> omittedComponents) {
   light.directional.direction = {.7f, -.86f, .37f};
   light.directional.color = {.68f, .85f, 1};
   light.directional.intensity = 3.9f;
-  light.pointLights[0] = {center.center, {1, .49f, .13f}, 55, 8, .8f};
+  light.pointLights.push_back({center.center, {1, .49f, .13f}, 55, 8, .8f});
   // A close, slightly off-axis fill fades across the curved photosphere,
   // taking its emissive amber limb to a creamy core without hard bands.
-  light.pointLights[1] = {{.27f, 3.69f, 1.68f}, {1, .79f, .46f}, 58, 8};
-  light.pointLightCount = 2;
+  light.pointLights.push_back({{.27f, 3.69f, 1.68f}, {1, .79f, .46f}, 58, 8});
   for (float side : {-1.f, 1.f}) {
     const auto stand = plaza.move(3.56f * side, 0, 1.44f);
-    if (archive.includes("dressing")) archive.lantern(stand);
+    if (!useGlbComponents) archive.lantern(stand);
     archive.sparks(stand.move(0, 1.72f + side * .08f, 0), 29, .68f);
-    light.pointLights[light.pointLightCount++] = {stand.move(0, 1.51f, 0).center, {1, .34f, .073f}, 71, 4.3f, .3f};
+    light.pointLights.push_back({stand.move(0, 1.51f, 0).center, {1, .34f, .073f}, 71, 4.3f, .3f});
   }
-  scene.objects.erase(
-      std::remove_if(scene.objects.begin(), scene.objects.end(),
-                     [](const auto& object) { return !object.mesh || object.mesh->indices.empty(); }),
-      scene.objects.end());
+  archive.upload();
   return std::move(scene);
 }
 

@@ -486,6 +486,16 @@ glm::vec2 Font::measureText(std::string_view utf8, float scale) const {
 
 float Font::lineHeight() const noexcept { return impl_ ? impl_->lineHeightPixels : 0.0f; }
 
+bool Font::hasGlyph(char32_t codepoint) const noexcept {
+  if (!impl_ || codepoint > 0x10FFFF || (codepoint >= 0xD800 && codepoint <= 0xDFFF)) {
+    return false;
+  }
+  if (!impl_->face) {
+    return codepoint >= kBuiltinFirst && codepoint <= kBuiltinLast;
+  }
+  return FT_Get_Char_Index(impl_->face, static_cast<FT_ULong>(codepoint)) != 0;
+}
+
 void SpriteBatch::drawText(Font& font, std::string_view utf8, glm::vec2 position, float scale, Color tint) {
   if (!font.impl_) {
     throw std::logic_error("cannot draw text with a moved-from font");

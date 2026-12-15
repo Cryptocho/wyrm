@@ -2,6 +2,7 @@
 #include <wyrm/platform/vulkan_presenter.hpp>
 #include <wyrm/platform/window.hpp>
 #include <wyrm/render3d.hpp>
+#include <wyrm/render3d/primitives.hpp>
 
 #include <glm/gtc/matrix_transform.hpp>
 
@@ -9,7 +10,6 @@
 #include <chrono>
 #include <cmath>
 #include <iostream>
-#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -23,24 +23,18 @@ using wyrm::core::Key;
 using wyrm::core::MouseButton;
 using namespace std::chrono_literals;
 
-wyrm::Scene makeScene() {
+wyrm::Scene makeScene(wyrm::render3d::Renderer& renderer) {
   wyrm::Scene scene;
   scene.camera = {.position = {0, 0, 3}, .target = {0, 0, 0},
                   .verticalFovRadians = glm::half_pi<float>()};
   scene.sky.enabled = false;
   scene.lighting.ambientColor = glm::vec3(0.0f);
   scene.lighting.directional.intensity = 0.0f;
-  scene.lighting.directional.shadowMapSize = 128;
-
-  auto mesh = std::make_shared<wyrm::render3d::MeshData>();
-  mesh->vertices = {{{-0.7f, -0.7f, 0.0f}, {0, 0, 1}, {0, 0}},
-                    {{0.7f, -0.7f, 0.0f}, {0, 0, 1}, {1, 0}},
-                    {{0.7f, 0.7f, 0.0f}, {0, 0, 1}, {1, 1}},
-                    {{-0.7f, 0.7f, 0.0f}, {0, 0, 1}, {0, 1}}};
-  mesh->indices = {0, 1, 2, 0, 2, 3};
-  auto material = std::make_shared<wyrm::render3d::Material>();
-  material->baseColor = {0, 0, 0, 1};
-  material->emissive = {1.5f, 0.05f, 0.02f};
+  wyrm::render3d::MaterialDesc desc;
+  desc.baseColor = {0.0f, 0.0f, 0.0f, 1.0f};
+  desc.emissive = {1.5f, 0.05f, 0.02f};
+  const auto mesh = renderer.createMesh(wyrm::render3d::primitives::box({1.4f, 1.4f, 0.1f}));
+  const auto material = renderer.createMaterial(desc);
   scene.objects.push_back({mesh, material, glm::translate(glm::mat4(1.0f), {0, 0, -2})});
   return scene;
 }
@@ -126,8 +120,8 @@ int main(int argc, char** argv) try {
                                  .framesInFlight = 2,
                                  .enableValidationSync = validationSync});
   wyrm::platform::VulkanPresenter presenter(window, device);
-  auto scene = makeScene();
   wyrm::render3d::Renderer renderer(device);
+  auto scene = makeScene(renderer);
   auto settings = renderer.settings();
   settings.ibl = false;
   settings.ao = false;
@@ -161,8 +155,7 @@ int main(int argc, char** argv) try {
     throw std::runtime_error("desktop test: public frame count did not track successful presents");
   }
 
-  // A Wayland compositor may clamp a shrink to the negotiated minimum. Require real resizes
-  // first, but continue rendering with the compositor's actual extent if the final shrink is ignored.
+  // Compositors may clamp the final shrink; require genuine resizes before accepting that clamp.
   constexpr std::array resizeCycle{Extent2D{800, 450}, Extent2D{960, 540}, Extent2D{640, 360}};
   for (std::size_t cycle = 0; cycle < resizeCycle.size(); ++cycle) {
     const auto previousTarget = device.extent();
@@ -175,11 +168,10 @@ int main(int argc, char** argv) try {
       throw std::runtime_error("desktop test: GLFW framebuffer did not resize");
     }
     if (!resized) {
-      std::cout << "desktop: compositor retained " << window.extent().width << "x"
-                << window.extent().height << " for the final shrink request\n";
+      std::cout << "desktop: compositor retained " << window.extent().width
+                << "x" << window.extent().height << " for the final shrink request\n";
     }
-    if ((pixels.width != previousTarget.width || pixels.height != previousTarget.height) &&
-        presenter.present()) {
+    if ((pixels.width != previousTarget.width || pixels.height != previousTarget.height) && presenter.present()) {
       throw std::runtime_error("desktop test: presented a target that predates the framebuffer resize");
     }
     if (pixels.width != previousTarget.width || pixels.height != previousTarget.height) {
@@ -224,8 +216,7 @@ int main(int argc, char** argv) try {
   if (window.isIconified() || window.framebufferExtent().empty()) {
     throw std::runtime_error("desktop test: window did not restore to a nonempty framebuffer");
   }
-  if (window.extent().width != sizeBeforeMinimize.width ||
-      window.extent().height != sizeBeforeMinimize.height) {
+  if (window.extent().width != sizeBeforeMinimize.width || window.extent().height != sizeBeforeMinimize.height) {
     const auto previousSize = window.extent();
     window.setSize(sizeBeforeMinimize);
     (void)waitForSize(window, input, sizeBeforeMinimize, previousSize, false, "restore");

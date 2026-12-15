@@ -10,22 +10,33 @@ namespace wyrm::render3d::gpu {
 
 inline constexpr std::uint32_t kNoTexture = std::numeric_limits<std::uint32_t>::max();
 
+struct alignas(16) PointLightData final {
+  glm::vec4 positionRange{};
+  glm::vec4 colorIntensity{};
+  glm::vec4 glowRadius{};
+};
+
 // Mirrors shaders/render3d/common.slang. Shader booleans and enums use
 // uint32_t so no host bool enters the GPU ABI.
 struct alignas(16) FrameData final {
   glm::mat4 viewProjection{1.0f};
-  glm::mat4 lightViewProjection{1.0f};
+  glm::mat4 lightViewProjection[4]{
+      glm::mat4(1.0f), glm::mat4(1.0f), glm::mat4(1.0f), glm::mat4(1.0f)};
   glm::vec4 cameraPosition{};
   glm::vec4 ambientColor{};
   glm::vec4 directionalDirectionIntensity{};
   glm::vec4 directionalColor{};
-  glm::vec4 pointPositionRange[4]{};
-  glm::vec4 pointColorIntensity[4]{};
-  glm::vec4 pointGlowRadius{};
+  // Device addresses of the per-frame light and joint-palette storage arrays.
+  std::uint64_t pointLightsAddress = 0;
+  std::uint64_t jointMatricesAddress = 0;
   std::uint32_t pointLightCount = 0;
-  std::uint32_t shadowTexture = kNoTexture;
+  std::uint32_t cascadeCount = 1;
   std::uint32_t linearSampler = 0;
   std::uint32_t shadowMapSize = 1;
+  // Ascending view-distance split thresholds; the final cascade ends at farPlane.
+  glm::vec4 cascadeSplits{};
+  // One sampled depth texture for each active cascade.
+  glm::uvec4 shadowTextureIds{kNoTexture};
   glm::vec4 environmentFogDensity{};
   glm::vec4 skyRightTanHalfFov{};
   glm::vec4 skyUpAspect{};
@@ -40,8 +51,8 @@ struct alignas(16) FrameData final {
   glm::vec4 iblParameters{};
   // {ibl, ao, volume, bloom}; uint32 booleans
   glm::uvec4 effectFlags{};
-  // {aa, pointGlow, fog, DebugView ordinal}
-  glm::uvec4 debugFlags{};
+  // {aa, pointGlow, fog, reserved}; uint32 booleans
+  glm::uvec4 renderFlags{};
   // {exposure EV, ToneMap ordinal, reserved, reserved}
   glm::vec4 outputParams{};
   // {near, far, width, height}
@@ -62,18 +73,27 @@ struct alignas(16) ObjectData final {
   glm::vec4 baseColor{1.0f};
   // {metallic, roughness, normalScale, occlusionStrength}
   glm::vec4 materialFactors{};
+  // RGB emission; alphaCutoff in .w.
   glm::vec4 emissive{};
   // {base color, metallic-roughness, normal, emissive}
   glm::uvec4 textureIds{kNoTexture};
-  // {occlusion, reserved, reserved, reserved}
+  // {occlusion texture, joint palette base, joint count, AlphaMode ordinal}
   glm::uvec4 extraTextureIds{kNoTexture};
 };
 
 struct MeshPushConstants final {
   std::uint64_t frameAddress = 0;
   std::uint64_t objectAddress = 0;
+  // Index of the directional shadow map rendered by the current depth pass.
+  std::uint32_t shadowCascadeIndex = 0;
+  std::uint32_t padding = 0;
 };
 struct SkyPushConstants final { std::uint64_t frameAddress = 0; };
+struct DebugLineVertex final {
+  glm::vec3 position{};
+  glm::vec4 color{1.0f};
+};
+struct DebugLinePushConstants final { std::uint64_t frameAddress = 0; };
 
 // Shared 48-byte push ABI for all fullscreen post/AO/volume passes.
 struct alignas(8) FullscreenPushConstants final {
@@ -95,18 +115,36 @@ enum class FullscreenOp : std::uint32_t {
   AODenoise = 7,
 };
 
-static_assert(sizeof(FrameData) == 688);
-static_assert(offsetof(FrameData, inverseViewProjection) == 464);
-static_assert(offsetof(FrameData, iblTextureIds) == 528);
-static_assert(offsetof(FrameData, effectFlags) == 560);
-static_assert(offsetof(FrameData, cameraPlanes) == 608);
-static_assert(offsetof(FrameData, bloomParameters) == 624);
-static_assert(offsetof(FrameData, volumeParameters) == 656);
-static_assert(offsetof(FrameData, screenTextureIds) == 672);
+static_assert(sizeof(PointLightData) == 48);
+static_assert(offsetof(PointLightData, colorIntensity) == 16);
+static_assert(offsetof(PointLightData, glowRadius) == 32);
+static_assert(sizeof(FrameData) == 784);
+static_assert(offsetof(FrameData, cameraPosition) == 320);
+static_assert(offsetof(FrameData, pointLightsAddress) == 384);
+static_assert(offsetof(FrameData, jointMatricesAddress) == 392);
+static_assert(offsetof(FrameData, pointLightCount) == 400);
+static_assert(offsetof(FrameData, cascadeCount) == 404);
+static_assert(offsetof(FrameData, linearSampler) == 408);
+static_assert(offsetof(FrameData, shadowMapSize) == 412);
+static_assert(offsetof(FrameData, cascadeSplits) == 416);
+static_assert(offsetof(FrameData, shadowTextureIds) == 432);
+static_assert(offsetof(FrameData, inverseViewProjection) == 560);
+static_assert(offsetof(FrameData, iblTextureIds) == 624);
+static_assert(offsetof(FrameData, effectFlags) == 656);
+static_assert(offsetof(FrameData, renderFlags) == 672);
+static_assert(offsetof(FrameData, cameraPlanes) == 704);
+static_assert(offsetof(FrameData, bloomParameters) == 720);
+static_assert(offsetof(FrameData, volumeParameters) == 752);
+static_assert(offsetof(FrameData, screenTextureIds) == 768);
 static_assert(sizeof(ObjectData) == 208);
+static_assert(offsetof(ObjectData, emissive) == 160);
 static_assert(offsetof(ObjectData, extraTextureIds) == 192);
-static_assert(sizeof(MeshPushConstants) == 16);
+static_assert(sizeof(MeshPushConstants) == 24);
+static_assert(offsetof(MeshPushConstants, shadowCascadeIndex) == 16);
 static_assert(sizeof(SkyPushConstants) == 8);
+static_assert(sizeof(DebugLineVertex) == 28);
+static_assert(offsetof(DebugLineVertex, color) == 12);
+static_assert(sizeof(DebugLinePushConstants) == 8);
 static_assert(offsetof(FullscreenPushConstants, src) == 16);
 static_assert(offsetof(FullscreenPushConstants, texelSize) == 32);
 static_assert(sizeof(FullscreenPushConstants) == 48);

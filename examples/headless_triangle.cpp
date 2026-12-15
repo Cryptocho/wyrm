@@ -80,21 +80,7 @@ int main(int argc, char** argv) {
       device.savePng(screenshot);
     }
 
-    const auto pixels = device.pixels();
-    const auto foreground = pixels[(extent.height / 2) * extent.width + extent.width / 2];
-    const auto background = pixels[2 * extent.width + 2];
-
-    std::cout << "Headless Vulkan triangle; foreground=" << static_cast<int>(foreground.r) << ','
-              << static_cast<int>(foreground.g) << ',' << static_cast<int>(foreground.b) << " background="
-              << static_cast<int>(background.r) << ',' << static_cast<int>(background.g) << ','
-              << static_cast<int>(background.b);
-    if (!screenshot.empty()) {
-      std::cout << " screenshot=" << screenshot.string();
-    }
-    if (validation) {
-      std::cout << " validation=enabled";
-    }
-    std::cout << '\n';
+    std::cout << "Rendered the headless triangle for " << frames << " frame(s)\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << "Headless example failed: " << error.what() << '\n';

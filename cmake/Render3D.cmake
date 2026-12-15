@@ -1,8 +1,11 @@
 add_library(wyrm_render3d STATIC
-  "${_WYRM_SOURCE_DIR}/src/render3d/graph.cpp"
-  "${_WYRM_SOURCE_DIR}/src/render3d/graph_plan.cpp"
+  "${_WYRM_SOURCE_DIR}/src/render3d/animation.cpp"
   "${_WYRM_SOURCE_DIR}/src/render3d/ibl.cpp"
+  "${_WYRM_SOURCE_DIR}/src/render3d/lines.cpp"
   "${_WYRM_SOURCE_DIR}/src/render3d/post.cpp"
+  "${_WYRM_SOURCE_DIR}/src/render3d/primitives.cpp"
+  "${_WYRM_SOURCE_DIR}/src/render3d/resources.cpp"
+  "${_WYRM_SOURCE_DIR}/src/render3d/scene.cpp"
   "${_WYRM_SOURCE_DIR}/src/render3d/renderer.cpp")
 add_library(wyrm::render3d ALIAS wyrm_render3d)
 wyrm_add_render_module(wyrm_render3d)
@@ -15,9 +18,15 @@ wyrm_compile_slang_shader(wyrm_render3d "${_WYRM_SOURCE_DIR}/shaders/render3d/sc
 wyrm_compile_slang_shader(wyrm_render3d "${_WYRM_SOURCE_DIR}/shaders/render3d/scene.slang"
   shadowVertexMain vertex WYRM_RENDER3D_SHADOW_VERTEX_SPIRV)
 wyrm_compile_slang_shader(wyrm_render3d "${_WYRM_SOURCE_DIR}/shaders/render3d/scene.slang"
+  shadow_fragment fragment WYRM_RENDER3D_SHADOW_FRAGMENT_SPIRV)
+wyrm_compile_slang_shader(wyrm_render3d "${_WYRM_SOURCE_DIR}/shaders/render3d/scene.slang"
   prepass_vertex vertex WYRM_RENDER3D_PREPASS_VERTEX_SPIRV)
 wyrm_compile_slang_shader(wyrm_render3d "${_WYRM_SOURCE_DIR}/shaders/render3d/scene.slang"
   prepass_fragment fragment WYRM_RENDER3D_PREPASS_FRAGMENT_SPIRV)
+wyrm_compile_slang_shader(wyrm_render3d "${_WYRM_SOURCE_DIR}/shaders/render3d/scene.slang"
+  debugLineVertex vertex WYRM_RENDER3D_DEBUG_LINE_VERTEX_SPIRV)
+wyrm_compile_slang_shader(wyrm_render3d "${_WYRM_SOURCE_DIR}/shaders/render3d/scene.slang"
+  debugLineFragment fragment WYRM_RENDER3D_DEBUG_LINE_FRAGMENT_SPIRV)
 wyrm_compile_slang_shader(wyrm_render3d "${_WYRM_SOURCE_DIR}/shaders/render3d/sky.slang"
   sky_vertex vertex WYRM_RENDER3D_SKY_VERTEX_SPIRV)
 wyrm_compile_slang_shader(wyrm_render3d "${_WYRM_SOURCE_DIR}/shaders/render3d/sky.slang"

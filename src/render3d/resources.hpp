@@ -1,0 +1,77 @@
+#pragma once
+
+#include <wyrm/render3d.hpp>
+
+#include "gpu.hpp"
+
+#include <lvk/LVK.h>
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+namespace wyrm::render3d {
+
+// These are the private, uploaded definitions behind the public opaque handles.
+// The Device must outlive every handle; frame slots retain submitted handles.
+struct Mesh final {
+  const graphics::Device* device = nullptr;
+  lvk::Holder<lvk::BufferHandle> vertexBuffer;
+  lvk::Holder<lvk::BufferHandle> indexBuffer;
+  std::uint32_t indexCount = 0;
+  core::Sphere bounds{};
+  std::uint32_t maximumJointIndex = 0;
+};
+
+struct Texture final {
+  const graphics::Device* device = nullptr;
+  lvk::Holder<lvk::TextureHandle> texture;
+  core::Extent2D extent{};
+  ImageColorSpace colorSpace = ImageColorSpace::Linear;
+};
+
+struct Material final {
+  const graphics::Device* device = nullptr;
+  MaterialDesc desc{};  // Holds referenced TextureHandles for the material's full lifetime.
+  gpu::ObjectData packed{};
+  std::array<lvk::TextureHandle, 5> textures{};
+};
+
+}  // namespace wyrm::render3d
+
+namespace wyrm::render3d::detail {
+
+struct DrawItem final {
+  MeshHandle mesh;
+  MaterialHandle material;
+  std::uint32_t objectIndex = 0;
+  bool mirrored = false;
+  AlphaMode alphaMode = AlphaMode::Opaque;
+  double cameraDistanceSquared = 0.0;
+};
+
+struct PreparedDraws final {
+  std::vector<gpu::ObjectData> objectData;
+  std::vector<glm::mat4> jointMatrices;
+  // Opaque/mask casters in pipeline/material order; includes off-screen casters.
+  std::vector<DrawItem> all;
+  // Main-camera-visible objects: opaque/mask sorted by pipeline/material, then Blend back-to-front.
+  std::vector<DrawItem> visible;
+};
+
+[[nodiscard]] MeshHandle createMesh(lvk::IContext& context, graphics::Device& device,
+                                    const MeshData& data);
+[[nodiscard]] TextureHandle createTexture(lvk::IContext& context, graphics::Device& device,
+                                          const ImageData& data);
+[[nodiscard]] TextureHandle createTexture(lvk::IContext& context, graphics::Device& device,
+                                          const std::filesystem::path& path,
+                                          ImageColorSpace colorSpace);
+[[nodiscard]] MaterialHandle createMaterial(graphics::Device& device, const MaterialDesc& desc);
+
+[[nodiscard]] const Mesh& meshResource(const MeshHandle& mesh);
+[[nodiscard]] const Material& materialResource(const MaterialHandle& material);
+
+void prepareDraws(const Scene& scene, const graphics::Device& device,
+                  const glm::mat4& viewProjection, PreparedDraws& output);
+
+}  // namespace wyrm::render3d::detail

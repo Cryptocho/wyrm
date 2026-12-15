@@ -1,16 +1,21 @@
 #pragma once
 
+#include <wyrm/core/extent.hpp>
+#include <wyrm/core/geometry.hpp>
+#include <wyrm/render3d/primitives.hpp>
+
 #include <glm/glm.hpp>
 #include <glm/gtc/constants.hpp>
 
-#include <array>
-#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string>
-#include <variant>
 #include <vector>
+
+namespace wyrm::graphics {
+class Device;
+}
 
 namespace wyrm::render3d {
 
@@ -18,54 +23,49 @@ struct Vertex final {
   glm::vec3 position{};
   glm::vec3 normal{0.0f, 1.0f, 0.0f};
   glm::vec2 texCoord{};
-  // Reserved for glTF tangent space; zero w means the renderer derives a basis.
   glm::vec4 tangent{};
-};
-
-struct ImportedId final {
-  // Clear this identity before mutating an editable copy of an imported resource.
-  std::size_t content = 0;
-  std::size_t byteSize = 0;
-  std::uint32_t index = 0;
-  bool operator==(const ImportedId&) const = default;
+  glm::uvec4 joints{0};
+  glm::vec4 weights{0.0f};
 };
 
 struct MeshData final {
-  std::vector<Vertex> vertices;
-  std::vector<std::uint32_t> indices;
-  ImportedId imported{};
+  std::vector<Vertex> vertices{};
+  std::vector<std::uint32_t> indices{};
 };
 
 enum class ImageColorSpace : std::uint8_t { Linear, SRGB };
 
-struct ImageData;
-using TextureSource = std::variant<std::monostate, std::filesystem::path,
-                                   std::shared_ptr<const ImageData>>;
-
-// Immutable decoded RGBA8 source pixels. Embedded GLB images never require a runtime disk lookup.
 struct ImageData final {
   std::uint32_t width = 0;
   std::uint32_t height = 0;
-  std::vector<std::uint8_t> rgba8;
-  ImportedId imported{};
+  std::vector<std::uint8_t> rgba8{};
   ImageColorSpace colorSpace = ImageColorSpace::Linear;
 };
 
-// Metallic-roughness factors follow glTF conventions; this first renderer uses opaque materials.
-struct Material final {
+struct Mesh;
+struct Material;
+struct Texture;
+using MeshHandle = std::shared_ptr<Mesh>;
+using MaterialHandle = std::shared_ptr<Material>;
+using TextureHandle = std::shared_ptr<Texture>;
+
+enum class AlphaMode : std::uint8_t { Opaque, Mask, Blend };
+
+struct MaterialDesc final {
   glm::vec4 baseColor{1.0f};
   float metallic = 0.0f;
   float roughness = 0.7f;
   glm::vec3 emissive{0.0f};
-  TextureSource baseColorTexture;
-  TextureSource metallicRoughnessTexture;  // glTF channels: G=roughness, B=metallic.
-  TextureSource normalTexture;
-  TextureSource emissiveTexture;
+  TextureHandle baseColorTexture{};
+  TextureHandle metallicRoughnessTexture{};
+  TextureHandle normalTexture{};
+  TextureHandle emissiveTexture{};
+  TextureHandle occlusionTexture{};
   float normalScale = 1.0f;
   float occlusionStrength = 1.0f;
-  TextureSource occlusionTexture;
   float emissiveStrength = 1.0f;
-  ImportedId imported{};
+  AlphaMode alphaMode = AlphaMode::Opaque;
+  float alphaCutoff = 0.5f;
   bool doubleSided = true;
 };
 
@@ -79,6 +79,8 @@ struct Camera final {
 
   [[nodiscard]] glm::mat4 view() const;
   [[nodiscard]] glm::mat4 projection(float aspectRatio) const;
+  [[nodiscard]] core::Ray screenPointToRay(glm::vec2 pixelPosition,
+                                           core::Extent2D viewport) const;
 };
 
 struct DirectionalLight final {
@@ -90,6 +92,7 @@ struct DirectionalLight final {
   float shadowNear = 0.1f;
   float shadowFar = 35.0f;
   std::uint32_t shadowMapSize = 1024;
+  std::uint32_t shadowCascades = 1;
 };
 
 struct PointLight final {
@@ -97,15 +100,13 @@ struct PointLight final {
   glm::vec3 color{1.0f, 0.7f, 0.35f};
   float intensity = 8.0f;
   float range = 8.0f;
-  // Optional soft camera-visible halo radius in world units; zero disables the halo.
   float glowRadius = 0.0f;
 };
 
 struct Lighting final {
   glm::vec3 ambientColor{0.06f, 0.1f, 0.13f};
   DirectionalLight directional{};
-  std::array<PointLight, 4> pointLights{};
-  std::uint32_t pointLightCount = 0;
+  std::vector<PointLight> pointLights{};
 };
 
 struct SkySettings final {
@@ -118,47 +119,59 @@ struct SkySettings final {
   float fogDensity = 0.025f;
 };
 
-// Mesh and material are immutable assets: after their first draw, replace the shared
-// pointer to change geometry or textures. Instance transforms are read on every draw.
+enum class DebugLineDepth : std::uint8_t { Test, Overlay };
+
+struct DebugLine3D final {
+  glm::vec3 from{};
+  glm::vec3 to{};
+  glm::vec4 color{1.0f};
+  DebugLineDepth depth = DebugLineDepth::Test;
+};
+
+class DebugDraw3D final {
+ public:
+  std::vector<DebugLine3D> lines{};
+
+  void addLine(glm::vec3 from, glm::vec3 to, glm::vec4 color = glm::vec4(1.0f),
+               DebugLineDepth depth = DebugLineDepth::Test);
+  void addWireBox(const core::Aabb& box, glm::vec4 color = glm::vec4(1.0f),
+                  DebugLineDepth depth = DebugLineDepth::Test);
+  void addWireSphere(glm::vec3 center, float radius, glm::vec4 color = glm::vec4(1.0f),
+                     std::uint32_t segments = 16,
+                     DebugLineDepth depth = DebugLineDepth::Test);
+  void addAxes(const glm::mat4& transform = glm::mat4(1.0f), float size = 1.0f,
+               DebugLineDepth depth = DebugLineDepth::Test);
+  void addGrid(glm::vec3 center = glm::vec3(0.0f), float halfExtent = 10.0f,
+               float spacing = 1.0f, glm::vec4 color = glm::vec4(0.35f, 0.35f, 0.35f, 1.0f),
+               DebugLineDepth depth = DebugLineDepth::Test);
+  void clear() noexcept { lines.clear(); }
+};
+
 struct SceneObject final {
-  std::shared_ptr<const MeshData> mesh;
-  std::shared_ptr<const Material> material;
+  MeshHandle mesh{};
+  MaterialHandle material{};
   glm::mat4 transform{1.0f};
   std::string name{};
+  std::vector<glm::mat4> joints{};
 };
 
 }  // namespace wyrm::render3d
 
 namespace wyrm {
 
-// CPU-authored scene data can be shared across renderers and uploaded lazily.
 struct Scene final {
-  render3d::Camera camera;
-  std::vector<render3d::SceneObject> objects;
-  render3d::Lighting lighting;
-  render3d::SkySettings sky;
+  render3d::Camera camera{};
+  std::vector<render3d::SceneObject> objects{};
+  render3d::Lighting lighting{};
+  render3d::SkySettings sky{};
+  render3d::DebugDraw3D debugLines{};
 };
 
 }  // namespace wyrm
 
 namespace wyrm::render3d {
 
-// ACES uses the per-channel Narkowicz fit; Linear bypasses the curve.
-// Both paths apply the sRGB display transfer after exposure.
 enum class ToneMap : std::uint32_t { ACES = 0, Linear = 1 };
-
-enum class DebugView : std::uint32_t {
-  Final = 0,
-  Linear = 1,
-  Normal = 2,
-  Roughness = 3,
-  Depth = 4,
-  Shadow = 5,
-  AO = 6,
-  Bloom = 7,
-  Metallic = 8,
-  Albedo = 9,
-};
 
 struct RenderSettings final {
   bool ibl = true;
@@ -168,42 +181,20 @@ struct RenderSettings final {
   bool aa = true;
   bool pointGlow = true;
   bool fog = true;
-  // Fixed gain of 2^EV after scene-linear bloom composition. Applications choose
-  // their own exposure; the neutral default leaves independent HDR scenes at 1x.
-  float exposureEV = 0.0f;  // setSettings accepts [-16,+16] stops
+  float exposureEV = 0.0f;
   ToneMap toneMap = ToneMap::ACES;
-  DebugView debugView = DebugView::Final;
-  // Positive angles yaw the environment about world +Y using the right-handed convention.
   float iblRotationRadians = 0.0f;
-  // Opt-in GPU pass timestamps; retrieval blocks only when explicitly requested.
-  bool gpuTimings = false;
+  float bloomThreshold = 1.6f;
+  float bloomSoftKnee = 0.6f;
+  float bloomIntensity = 0.14f;
+  float aoRadius = 0.7f;
+  float aoIntensity = 0.9f;
+  float volumeDensity = 0.025f;
+  float volumeStart = 4.0f;
+  std::uint32_t volumeSteps = 12;
+  float volumeDistance = 100.0f;
 };
 
-struct PassTiming final {
-  std::string name;
-  double milliseconds = 0.0;
-};
-
-}  // namespace wyrm::render3d
-
-namespace wyrm::graphics {
-class Device;
-}
-
-namespace wyrm::render3d {
-
-struct CacheStats final {
-  std::uint64_t cachedMeshes = 0;
-  std::uint64_t cachedMaterials = 0;
-  std::uint64_t cachedImages = 0;
-  std::uint64_t meshUploads = 0;
-  std::uint64_t materialUploads = 0;
-  std::uint64_t imageUploads = 0;
-  std::uint64_t cacheHits = 0;
-};
-
-// Device must outlive Renderer. Use both on the same thread. Cached GPU resources
-// use imported content identity or pointer identity for procedural assets.
 class Renderer final {
  public:
   explicit Renderer(graphics::Device& device);
@@ -214,25 +205,15 @@ class Renderer final {
   Renderer(Renderer&&) = delete;
   Renderer& operator=(Renderer&&) = delete;
 
-  // Validate and upload a candidate scene without drawing, submitting, or changing active settings.
-  // Applications can commit their scene only after this succeeds; on failure new cache entries roll back.
-  void prepareScene(const wyrm::Scene& scene);
-  // Explicitly wait for renderer frame slots, prune unused resources and drain deferred LVK frees.
-  // This is intended for tests, reload tooling and shutdown, never for each frame.
-  void collectGarbage();
-  [[nodiscard]] CacheStats cacheStats() const noexcept;
+  [[nodiscard]] MeshHandle createMesh(const MeshData& data);
+  [[nodiscard]] MaterialHandle createMaterial(const MaterialDesc& desc);
+  [[nodiscard]] TextureHandle createTexture(const ImageData& data);
+  [[nodiscard]] TextureHandle createTexture(const std::filesystem::path& path,
+                                            ImageColorSpace colorSpace);
 
-  // Draws a complete frame through HDR, graph, tone-map and optional AA.
   void renderFrame(const wyrm::Scene& scene);
   void setSettings(const RenderSettings& settings);
   [[nodiscard]] const RenderSettings& settings() const noexcept;
-  // Serialize the latest validated graph on demand.
-  [[nodiscard]] std::string lastGraph() const;
-  // Explicitly waits for and reads the latest submitted frame's GPU pass timings.
-  [[nodiscard]] std::vector<PassTiming> lastGpuTimings();
-  // Optional synchronous pre-exposure/pre-tone-map linear RGBA16F readback.
-  // Returns width*height row-major RGBA32F values from resolved HDR (no bloom).
-  [[nodiscard]] std::vector<glm::vec4> readLinear();
 
  private:
   struct Impl;

@@ -387,6 +387,11 @@ int main(int argc, char** argv) {
     const std::string_view english = "Wyrm";
     const std::string_view chinese = "中文";
     const std::string_view mixed = "Wyrm中文";
+    require(builtin.hasGlyph(U'A') && builtin.hasGlyph(U'~') && !builtin.hasGlyph(U'中') &&
+                !builtin.hasGlyph(U'\n'),
+            "built-in font must report only printable ASCII glyph coverage");
+    require(cjkFont.hasGlyph(U'中') && cjkFont.hasGlyph(U'文'),
+            "argv CJK font must contain both tested Chinese glyphs");
     const auto englishSize = cjkFont.measureText(english);
     const auto chineseSize = cjkFont.measureText(chinese);
     const auto mixedSize = cjkFont.measureText(mixed);

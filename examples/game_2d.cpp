@@ -27,6 +27,7 @@ constexpr float kKoiRadius = 0.36f;
 constexpr float kLanternRadius = 0.58f;
 constexpr int kLanternGoal = 5;
 constexpr int kStrokeLimit = 4;
+constexpr float kFooterHeight = 40.0f;
 constexpr wyrm::core::Extent2D kBoardExtent{1280, 720};
 
 using wyrm::render2d::Color;
@@ -117,7 +118,7 @@ class Moonwake final {
       world_.setVelocity(koiBody_, {{velocity.linear.x * 0.16f, velocity.linear.y * 0.16f},
                                      velocity.angular * 0.1f});
       brakeCharges_ = 0;
-      feedback_ = "减速";
+      feedback_ = cjk_ ? "减速" : "Brake";
       feedbackTimer_ = 1.1f;
       emitSparks(world_.getPose(koiBody_).position, 7, waterMint, 0.45f);
       play(splash_, 0.48f, 0.78f);
@@ -279,7 +280,8 @@ class Moonwake final {
     const float width = static_cast<float>(viewport.width);
     const float height = static_cast<float>(viewport.height);
     const float margin = 34.0f * uiScale_;
-    if (point.x < margin || point.x > width - margin || point.y < margin || point.y > height - margin) {
+    if (point.x < margin || point.x > width - margin || point.y < margin ||
+        point.y >= height - kFooterHeight * uiScale_) {
       return false;
     }
     const auto strip = ui_.bounds("status");
@@ -419,7 +421,7 @@ class Moonwake final {
     world_.applyImpulse(koiBody_, direction * (koiMass_ * speed));
     heading_ = std::atan2(direction.y, direction.x);
     ++strokesUsed_;
-    feedback_ = "破水";
+    feedback_ = cjk_ ? "破水" : "Dash";
     feedbackTimer_ = 0.65f;
     emitSparks(pose.position, 10, waterMint, 0.34f);
     play(dash_, 0.64f, 0.9f);
@@ -476,7 +478,8 @@ class Moonwake final {
           bestChain_ = std::max(bestChain_, chain_);
           const int reward = 100 + (chain_ - 1) * 35;
           score_ += reward;
-          feedback_ = chain_ > 1 ? "连灯 ×" + std::to_string(chain_) : "点灯";
+          feedback_ = chain_ > 1 ? (cjk_ ? "连灯 ×" : "Chain x") + std::to_string(chain_)
+                                 : (cjk_ ? "点灯" : "Lit");
           feedback_ += "   +" + std::to_string(reward);
           feedbackTimer_ = 1.45f;
           emitSparks(lantern.position, 22, moonGold, 1.85f);
@@ -503,7 +506,7 @@ class Moonwake final {
       if (safeBank && simTime_ - lastBankTime_ > 0.28f) {
         lastBankTime_ = simTime_;
         ++banks_;
-        feedback_ = "借力反弹";
+        feedback_ = cjk_ ? "借力反弹" : "Bank";
         feedbackTimer_ = 1.0f;
         emitSparks(koiPosition_, 8, waterMint, 0.45f);
         play(splash_, 0.36f, 0.72f + static_cast<float>(banks_ % 4) * 0.11f);
@@ -561,13 +564,13 @@ class Moonwake final {
     phase_ = won ? Phase::Won : Phase::Lost;
     feedbackTimer_ = 0.0f;
     if (won) {
-      feedback_ = "五灯归岸";
+      feedback_ = cjk_ ? "五灯归岸" : "All lamps lit";
       play(victory_, 0.9f, 1.0f);
     } else if (hitMine) {
-      feedback_ = "误触红刺";
+      feedback_ = cjk_ ? "误触红刺" : "Hit a spike";
       play(loss_, 0.86f, 0.8f);
     } else {
-      feedback_ = "冲刺耗尽";
+      feedback_ = cjk_ ? "冲刺耗尽" : "Out of dashes";
       play(loss_, 0.75f, 0.95f);
     }
   }
@@ -672,14 +675,14 @@ class Moonwake final {
 
   void drawFeedback(wyrm::core::Extent2D extent) {
     if (feedbackTimer_ <= 0.0f) return;
-    const float scale = 28.0f * uiScale_ / font_.lineHeight();
+    const float scale = (cjk_ ? 28.0f : 16.0f) * uiScale_ / font_.lineHeight();
     const glm::vec2 size = font_.measureText(feedback_, scale);
     const glm::vec2 fish = camera_.worldToScreen(koiPosition_, extent);
     const float margin = 8.0f * uiScale_;
     const float rise = (72.0f - 12.0f * feedbackTimer_) * uiScale_;
     const float x = std::clamp(fish.x - size.x * 0.5f, margin, std::max(margin, extent.width - size.x - margin));
     const auto clearWater = [&](float y) {
-      if (y < 64.0f * uiScale_ || y + size.y > extent.height - 34.0f * uiScale_) return false;
+      if (y < 64.0f * uiScale_ || y + size.y > extent.height - kFooterHeight * uiScale_) return false;
       for (const Hazard& mine : hazards_) {
         const glm::vec2 center = camera_.worldToScreen(mine.position, extent);
         const float radius = 0.78f * camera_.zoom;
@@ -836,9 +839,10 @@ class Moonwake final {
     const glm::vec2 seal = origin + unit * glm::vec2{267.0f, 78.0f};
     batch_.drawRect({seal.x, seal.y, 26.0f * unit, 32.0f * unit}, {0.80f, 0.18f, 0.10f, 1.0f});
     batch_.drawRectOutline({seal.x + 2 * unit, seal.y + 2 * unit, 22 * unit, 28 * unit}, paper, unit);
-    const float scale = 24.0f * unit / font_.lineHeight();
+    const auto mark = cjk_ ? "月" : "M";
+    const float scale = (cjk_ ? 24.0f : 16.0f) * unit / font_.lineHeight();
     const glm::vec2 center = seal + unit * glm::vec2{13.0f, 16.0f};
-    batch_.drawText(font_, "月", center - font_.measureText("月", scale) * 0.5f, scale, paper);
+    batch_.drawText(font_, mark, center - font_.measureText(mark, scale) * 0.5f, scale, paper);
   }
 
   void uiText(std::string_view text, float height, Color color) {
@@ -846,7 +850,8 @@ class Moonwake final {
     style.size = {Axis::fit(), Axis::fit()};
     style.color = color;
     const float boost = height <= 35.0f ? std::clamp((1.0f - uiScale_) * 0.4f, 0.0f, 0.2f) : 0.0f;
-    style.fontSize = height * uiScale_ * (1.0f + boost);
+    // The built-in 8x8 font advances a full line height for every ASCII character.
+    style.fontSize = height * uiScale_ * (cjk_ ? 1.0f + boost : 0.57f);
     style.align = Align::Center;
     style.wrap = false;
     ui_.text(text, style);
@@ -871,7 +876,7 @@ class Moonwake final {
     wyrm::ui::ButtonStyle button;
     const float width = 268.0f * uiScale_;
     button.size = {Axis::fixed(width), Axis::fixed(60.0f * uiScale_)};
-    button.fontSize = std::max(1.0f, std::round(31.0f * uiScale_));
+    button.fontSize = std::max(1.0f, std::round((cjk_ ? 31.0f : 16.0f) * uiScale_));
     const float labelWidth = font_.measureText(label, button.fontSize / font_.lineHeight()).x;
     const float pad = std::max(0.0f, (width - labelWidth) * 0.5f - 2.0f);
     button.padding = {pad, 0.0f, pad, 0.0f};
@@ -906,12 +911,13 @@ class Moonwake final {
       uiText("M O O N W A K E", 29.0f, moonGold);
       ui_.endPanel();
       uiSlot("lead", 1.0f, 13.0f);
-      uiText("四次冲刺，点亮五盏河灯", 35.0f, paper);
-      uiText("借荷叶和池岸反弹，避开红刺", 28.0f, quiet);
+      uiText(cjk_ ? "四次冲刺，点亮五盏河灯" : "Light 5 lamps in 4 dashes", 35.0f, paper);
+      uiText(cjk_ ? "借荷叶和池岸反弹，避开红刺" : "Bank off pads. Dodge spikes.", 28.0f, quiet);
       uiSlot("space", 1.0f, 16.0f);
-      playButton("开始夜渡   Enter");
+      playButton(cjk_ ? "开始夜渡   Enter" : "Play: Enter");
       ui_.endPanel();
-      uiText("左键冲刺     ·     WASD / 方向键转向     ·     空格减速一次", 27.0f, paper);
+      uiText(cjk_ ? "左键冲刺     ·     WASD / 方向键转向     ·     空格减速一次"
+                  : "Click: dash   WASD/arrows: steer   Space: brake once", 27.0f, paper);
     } else if (phase_ == Phase::Playing) {
       PanelStyle strip = center;
       strip.direction = wyrm::ui::Direction::Row;
@@ -919,25 +925,27 @@ class Moonwake final {
       strip.padding = {24.0f * s, 3.0f * s, 24.0f * s, 3.0f * s};
       strip.gap = 15.0f * s;
       ui_.panel("status", strip);
-      uiText("河灯", 28.0f, moonGold);
+      uiText(cjk_ ? "河灯" : "Lamps", 28.0f, moonGold);
       lanternRow(43.0f);
       uiSlot("divider-a", 10.0f, 10.0f);
-      uiText("冲刺", 28.0f, paper);
+      uiText(cjk_ ? "冲刺" : "Dash", 28.0f, paper);
       uiSlot("strokes", 92.0f, 19.0f);
       uiSlot("divider-b", 10.0f, 10.0f);
-      uiText("转向", 28.0f, quiet);
+      uiText(cjk_ ? "转向" : "Steer", 28.0f, quiet);
       uiSlot("steer", 78.0f, 6.0f);
-      uiText(brakeCharges_ ? "减速 ×1" : "减速 ×0", 28.0f, brakeCharges_ ? waterMint : quiet);
+      uiText((cjk_ ? "减速 ×" : "Brake ") + std::to_string(brakeCharges_), 28.0f,
+             brakeCharges_ ? waterMint : quiet);
       uiSlot("divider-c", 10.0f, 10.0f);
       PanelStyle score = center;
       score.size.width = Axis::fixed(128.0f * s);
       ui_.panel("score", score);
-      uiText("SCORE  " + std::to_string(score_), 26.0f, moonGold);
+      uiText((cjk_ ? "SCORE  " : "PTS ") + std::to_string(score_), 26.0f, moonGold);
       ui_.endPanel();
       ui_.endPanel();
       ui_.panel("water", {.size = {Axis::fixed(1.0f), Axis::grow()}});
       ui_.endPanel();
-      uiText("左键冲刺    ·    WASD / 方向键转向    ·    空格减速    ·    R 重来", 25.0f, quiet);
+      uiText(cjk_ ? "左键冲刺    ·    WASD / 方向键转向    ·    空格减速    ·    R 重来"
+                  : "Click: dash   WASD/arrows: steer   Space: brake   R: retry", 25.0f, quiet);
     } else {
       const bool won = phase_ == Phase::Won;
       ui_.panel("result", center);
@@ -947,11 +955,12 @@ class Moonwake final {
       uiText(won ? "V I C T O R Y" : "D E F E A T", 26.0f, won ? moonGold : coral);
       ui_.endPanel();
       uiSlot("lead", 1.0f, 10.0f);
-      uiText("得分  " + std::to_string(score_) + "     ·     最长连灯  " + std::to_string(bestChain_) +
-                 "     ·     冲刺  " + std::to_string(strokesUsed_) + " / " + std::to_string(kStrokeLimit),
-             30.0f, paper);
+      uiText((cjk_ ? "得分  " : "Score ") + std::to_string(score_) +
+                 (cjk_ ? "     ·     最长连灯  " : "   Best chain ") + std::to_string(bestChain_) +
+                 (cjk_ ? "     ·     冲刺  " : "   Dashes ") + std::to_string(strokesUsed_) + " / " +
+                 std::to_string(kStrokeLimit), 30.0f, paper);
       uiSlot("space", 1.0f, 17.0f);
-      playButton("再渡一次   R / Enter");
+      playButton(cjk_ ? "再渡一次   R / Enter" : "Retry R/Enter");
       ui_.endPanel();
     }
     ui_.finish();
@@ -1003,6 +1012,7 @@ class Moonwake final {
   wyrm::graphics::Device& device_;
   wyrm::audio::AudioDevice& audio_;
   wyrm::render2d::Font& font_;
+  const bool cjk_ = font_.hasGlyph(U'中');
   wyrm::render2d::SpriteBatch batch_;
   wyrm::render2d::Texture pond_;
   wyrm::render2d::Texture koiTexture_;

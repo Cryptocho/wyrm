@@ -157,6 +157,17 @@ void sensorEventsAndLayerPairRules() {
   require(nonSensorOverlaps.size() == 1 && nonSensorOverlaps.front() == actor,
           "query sensor filter was ignored");
 
+  bool endedWhileStillOverlapping = false;
+  for (int step = 0; step < 120; ++step) {
+    world.step(1.0f / 60.0f);
+    for (const auto& event : world.events()) {
+      endedWhileStillOverlapping =
+          endedWhileStillOverlapping || event.type == PhysicsEventType::SensorEnd;
+    }
+  }
+  require(!endedWhileStillOverlapping,
+          "sleeping sensor contact ended while the bodies still overlapped");
+
   BodyPose outside;
   outside.position = {4.0f, 0.0f, 0.0f};
   require(world.setTransform(actor, outside), "setting actor transform failed");
@@ -166,6 +177,13 @@ void sensorEventsAndLayerPairRules() {
     sawEnd = sawEnd || event.type == PhysicsEventType::SensorEnd;
   }
   require(sawEnd, "sensor contact end event was not reported");
+  require(world.setTransform(actor, BodyPose{}), "restoring actor transform failed");
+  world.step(1.0f / 60.0f);
+  bool sawReentry = false;
+  for (const auto& event : world.events()) {
+    sawReentry = sawReentry || event.type == PhysicsEventType::SensorBegin;
+  }
+  require(sawReentry, "sensor re-entry event was not reported");
 
   require(world.layerCollision(1, 7), "layer pairs should collide by default");
   require(world.setLayerCollision(1, 7, false), "layer filter configuration failed");
@@ -195,6 +213,24 @@ void layerPairsAffectContacts() {
           "disabled layer pair still generated a physical collision");
   require(passLayerWall(true) < 0.0f,
           "enabled layer pair did not generate a physical collision");
+}
+
+void updateCapacityErrorsAreReported() {
+  PhysicsWorld3D::Settings constrained;
+  constrained.maxBodyPairs = 1;
+  constrained.maxContactConstraints = 1;
+  PhysicsWorld3D world(constrained);
+  for (int index = 0; index < 5; ++index) {
+    require(static_cast<bool>(addSphere(world, BodyType::Dynamic, {})),
+            "capacity-test body creation failed");
+  }
+  bool reported = false;
+  try {
+    world.step(1.0f / 60.0f);
+  } catch (const std::runtime_error&) {
+    reported = true;
+  }
+  require(reported, "Jolt update capacity exhaustion was silently ignored");
 }
 
 void supportedShapes() {
@@ -241,6 +277,17 @@ void supportedShapes() {
   invalidMesh.type = BodyType::Dynamic;
   invalidMesh.shape = mesh.shape;
   require(!world.createBody(invalidMesh), "dynamic triangle mesh should be rejected");
+
+  BodyDef invalidSphereScale;
+  invalidSphereScale.shape = SphereShape{0.5f};
+  invalidSphereScale.transform.scale = {1.0f, 2.0f, 1.0f};
+  require(!world.createBody(invalidSphereScale),
+          "unsupported non-uniform sphere scale should be rejected");
+  BodyPose invalidCastScale;
+  invalidCastScale.scale = {1.0f, 2.0f, 1.0f};
+  require(!world.sweep(SphereShape{0.5f}, invalidCastScale,
+                       {0.0f, 0.0f, 1.0f}, 10.0f),
+          "unsupported non-uniform sweep scale should be rejected");
 }
 
 }  // namespace
@@ -252,6 +299,7 @@ int main() {
     layersQueriesAndSweep();
     sensorEventsAndLayerPairRules();
     layerPairsAffectContacts();
+    updateCapacityErrorsAreReported();
     supportedShapes();
   } catch (const std::exception& error) {
     std::cerr << "Physics3D test failure: " << error.what() << '\n';

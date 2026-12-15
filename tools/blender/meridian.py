@@ -12,6 +12,7 @@ from atelier import lathe, mesh, move, node, turn
 
 _RADIUS = 1.85
 _STATIONS = 144
+_TICK_WIDTH = .023
 
 
 class _Parts:
@@ -82,7 +83,7 @@ def _case(dial):
           finishes + finishes[::-1], sides=_STATIONS)
 
 
-def _scale(parts, frame, tick_width):
+def _scale(parts, frame):
     """Continuous enamel insert. The gold lies *inside* diamond-shaped cuts."""
     rows = []
     for i in range(2 * _STATIONS):
@@ -104,7 +105,7 @@ def _scale(parts, frame, tick_width):
             continue
         seat = frame @ turn(i * 360 / _STATIONS) @ move(0, 0, _RADIUS)
         half = (.147 if i % 3 == 0 else .074) / 2
-        corners = [(0, -half), (-tick_width / 2, 0), (0, half), (tick_width / 2, 0)]
+        corners = [(0, -half), (-_TICK_WIDTH / 2, 0), (0, half), (_TICK_WIDTH / 2, 0)]
         rim = [parts.vertex(seat, x, .0805, z) for x, z in corners]
         bed = [parts.vertex(seat, x * .88, .0775, z * .94) for x, z in corners]
         crest = parts.vertex(seat, 0, .080, 0)
@@ -289,13 +290,13 @@ def _support(azimuth):
     return node('Meridian.Dial', pivot, move(0, 0, -1.795))
 
 
-def build(tick_width):
+def build():
     azimuth = node('Meridian.Azimuth', transform=move(0, 3.4, 0) @ turn(15) @ turn(-23))
     dial = _support(azimuth)
     _case(dial)
     scale, needles, settings, spine = _Parts(), _Parts(), _Parts(), _Parts()
     for side in (turn(0), turn(180, 'Z')):
-        _scale(scale, side, tick_width)
+        _scale(scale, side)
         for i in range(1, 8):
             setting = _inlay if i % 2 else _bezel
             setting(settings, side @ turn(i * 45) @ move(0, 0, _RADIUS))

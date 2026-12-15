@@ -1,19 +1,29 @@
 // Shared host/shader ABI. C++ mirror: src/render3d/gpu.hpp.
 // Keep fields and order in lockstep; host-side static assertions freeze offsets.
+struct PointLightData {
+    float4 positionRange;
+    float4 colorIntensity;
+    float4 glowRadius;
+};
+
 struct FrameData {
     float4x4 viewProjection;
-    float4x4 lightViewProjection;
+    float4x4 lightViewProjection[4];
     float4 cameraPosition;
     float4 ambientColor;
     float4 directionalDirectionIntensity;
     float4 directionalColor;
-    float4 pointPositionRange[4];
-    float4 pointColorIntensity[4];
-    float4 pointGlowRadius;
+    // Device addresses of the per-frame light and joint-palette storage arrays.
+    PointLightData* pointLights;
+    float4x4* jointMatrices;
     uint pointLightCount;
-    uint shadowTexture;
+    uint cascadeCount;
     uint linearSampler;
     uint shadowMapSize;
+    // Ascending view-distance split thresholds; the final cascade ends at farPlane.
+    float4 cascadeSplits;
+    // One sampled depth texture for each active cascade.
+    uint4 shadowTextureIds;
     float4 environmentFogDensity;
     float4 skyRightTanHalfFov;
     float4 skyUpAspect;
@@ -28,8 +38,8 @@ struct FrameData {
     float4 iblParameters;
     // {ibl, ao, volume, bloom}; uint32 booleans
     uint4 effectFlags;
-    // {aa, pointGlow, fog, DebugView ordinal}
-    uint4 debugFlags;
+    // {aa, pointGlow, fog, reserved}; uint32 booleans
+    uint4 renderFlags;
     // {exposure EV, ToneMap ordinal, reserved, reserved}
     float4 outputParams;
     // {near, far, width, height}
@@ -50,18 +60,25 @@ struct ObjectData {
     float4 baseColor;
     // {metallic, roughness, normalScale, occlusionStrength}
     float4 materialFactors;
+    // RGB emission; alphaCutoff in .w.
     float4 emissive;
     // {base color, metallic-roughness, normal, emissive}
     uint4 textureIds;
-    // {occlusion, reserved, reserved, reserved}
+    // {occlusion texture, joint palette base, joint count, AlphaMode ordinal}
     uint4 extraTextureIds;
 };
 
 struct MeshPushConstants {
     FrameData* frame;
     ObjectData* object;
+    // Index of the directional shadow map rendered by the current depth pass.
+    uint shadowCascadeIndex;
+    uint padding;
 };
 struct SkyPushConstants {
+    FrameData* frame;
+};
+struct DebugLinePushConstants {
     FrameData* frame;
 };
 

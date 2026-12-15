@@ -12,14 +12,13 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace wyrm::platform {
 namespace {
 
 std::mutex glfwMutex;
 std::size_t liveWindows = 0;
-thread_local core::InputState* activeInput = nullptr;
-thread_local std::exception_ptr* activeCallbackError = nullptr;
 
 void glfwErrorCallback(int code, const char* description) {
   std::fprintf(stderr, "GLFW error %d: %s\n", code, description ? description : "unknown error");
@@ -142,8 +141,26 @@ void requireExtent(core::Extent2D extent) {
 }  // namespace
 
 struct Window::Impl final {
+  struct KeyChange final {
+    core::Key key;
+    bool down;
+  };
+  struct ButtonChange final {
+    core::MouseButton button;
+    bool down;
+  };
+
   GLFWwindow* window = nullptr;
   bool ownsGlfwLease = false;
+  std::vector<KeyChange> pendingKeys;
+  std::vector<ButtonChange> pendingButtons;
+  glm::vec2 pendingCursorPosition{0.0f};
+  glm::vec2 pendingCursorDelta{0.0f};
+  glm::vec2 pendingScrollDelta{0.0f};
+  std::u32string pendingText;
+  std::exception_ptr callbackError;
+  bool pendingCursorPositionValid = false;
+  bool resetInputPending = false;
   glm::vec2 lastCursorPosition{0.0f};
   glm::vec2 lastCursorScale{1.0f};
   bool hasCursorPosition = false;
@@ -159,13 +176,11 @@ struct Window::Impl final {
 namespace {
 
 template <typename Callback>
-void captureCallbackError(Callback&& callback) noexcept {
+void captureCallbackError(auto& state, Callback&& callback) noexcept {
   try {
     std::forward<Callback>(callback)();
   } catch (...) {
-    if (activeCallbackError && !*activeCallbackError) {
-      *activeCallbackError = std::current_exception();
-    }
+    if (!state.callbackError) state.callbackError = std::current_exception();
   }
 }
 
@@ -173,34 +188,35 @@ void captureCallbackError(Callback&& callback) noexcept {
 
 void Window::Impl::keyCallback(GLFWwindow* window, int key, int, int action, int) {
   auto* impl = static_cast<Impl*>(glfwGetWindowUserPointer(window));
-  if (!impl || !activeInput || (action != GLFW_PRESS && action != GLFW_RELEASE)) return;
+  if (!impl || (action != GLFW_PRESS && action != GLFW_RELEASE)) return;
   const auto mapped = coreKey(key);
   if (!mapped) return;
-  captureCallbackError([&] {
-    activeInput->setKey(*mapped, action == GLFW_PRESS);
+  captureCallbackError(*impl, [&] {
+    impl->pendingKeys.push_back({*mapped, action == GLFW_PRESS});
   });
 }
 
 void Window::Impl::mouseButtonCallback(GLFWwindow* window, int button, int action, int) {
   auto* impl = static_cast<Impl*>(glfwGetWindowUserPointer(window));
-  if (!impl || !activeInput || (action != GLFW_PRESS && action != GLFW_RELEASE)) return;
+  if (!impl || (action != GLFW_PRESS && action != GLFW_RELEASE)) return;
   const auto mapped = coreMouseButton(button);
   if (!mapped) return;
-  captureCallbackError([&] {
-    activeInput->setMouseButton(*mapped, action == GLFW_PRESS);
+  captureCallbackError(*impl, [&] {
+    impl->pendingButtons.push_back({*mapped, action == GLFW_PRESS});
   });
 }
 
 void Window::Impl::cursorPositionCallback(GLFWwindow* window, double x, double y) {
   auto* impl = static_cast<Impl*>(glfwGetWindowUserPointer(window));
-  if (!impl || !activeInput) return;
+  if (!impl) return;
   const auto scale = windowFramebufferScale(window);
   const glm::vec2 position{static_cast<float>(x) * scale.x, static_cast<float>(y) * scale.y};
-  captureCallbackError([&] {
-    activeInput->setMousePosition(position);
+  captureCallbackError(*impl, [&] {
+    impl->pendingCursorPosition = position;
+    impl->pendingCursorPositionValid = true;
     if (impl->hasCursorPosition && impl->lastCursorScale.x == scale.x &&
         impl->lastCursorScale.y == scale.y) {
-      activeInput->addMouseDelta(position - impl->lastCursorPosition);
+      impl->pendingCursorDelta += position - impl->lastCursorPosition;
     }
     impl->lastCursorPosition = position;
     impl->lastCursorScale = scale;
@@ -210,17 +226,17 @@ void Window::Impl::cursorPositionCallback(GLFWwindow* window, double x, double y
 
 void Window::Impl::scrollCallback(GLFWwindow* window, double x, double y) {
   auto* impl = static_cast<Impl*>(glfwGetWindowUserPointer(window));
-  if (!impl || !activeInput) return;
-  captureCallbackError([&] {
-    activeInput->addScroll({static_cast<float>(x), static_cast<float>(y)});
+  if (!impl) return;
+  captureCallbackError(*impl, [&] {
+    impl->pendingScrollDelta += glm::vec2{static_cast<float>(x), static_cast<float>(y)};
   });
 }
 
 void Window::Impl::characterCallback(GLFWwindow* window, unsigned int codepoint) {
   auto* impl = static_cast<Impl*>(glfwGetWindowUserPointer(window));
-  if (!impl || !activeInput) return;
-  captureCallbackError([&] {
-    activeInput->pushText(static_cast<char32_t>(codepoint));
+  if (!impl) return;
+  captureCallbackError(*impl, [&] {
+    impl->pendingText.push_back(static_cast<char32_t>(codepoint));
   });
 }
 
@@ -231,7 +247,13 @@ void Window::Impl::focusCallback(GLFWwindow* window, int focused) {
   if (focused == GLFW_TRUE) {
     return;
   }
-  if (activeInput) activeInput->reset();
+  impl->pendingKeys.clear();
+  impl->pendingButtons.clear();
+  impl->pendingCursorPositionValid = false;
+  impl->pendingCursorDelta = {};
+  impl->pendingScrollDelta = {};
+  impl->pendingText.clear();
+  impl->resetInputPending = true;
 }
 
 Window::Window(WindowConfig config) : impl_(std::make_unique<Impl>()) {
@@ -280,25 +302,31 @@ Window::~Window() {
 }
 
 void Window::pollEvents(core::InputState& input) const {
-  std::exception_ptr callbackError;
-  auto* const previousInput = activeInput;
-  auto* const previousError = activeCallbackError;
-  // GLFW dispatches synchronously; never keep a caller-owned InputState beyond this poll.
-  activeInput = &input;
-  activeCallbackError = &callbackError;
-  try {
-    glfwPollEvents();
-    double cursorX = 0.0;
-    double cursorY = 0.0;
-    glfwGetCursorPos(impl_->window, &cursorX, &cursorY);
-    Impl::cursorPositionCallback(impl_->window, cursorX, cursorY);
-  } catch (...) {
-    activeInput = previousInput;
-    activeCallbackError = previousError;
-    throw;
+  glfwPollEvents();
+  double cursorX = 0.0;
+  double cursorY = 0.0;
+  glfwGetCursorPos(impl_->window, &cursorX, &cursorY);
+  Impl::cursorPositionCallback(impl_->window, cursorX, cursorY);
+
+  if (impl_->resetInputPending) {
+    input.reset();
+    impl_->resetInputPending = false;
   }
-  activeInput = previousInput;
-  activeCallbackError = previousError;
+  for (const auto& change : impl_->pendingKeys) input.setKey(change.key, change.down);
+  impl_->pendingKeys.clear();
+  for (const auto& change : impl_->pendingButtons) {
+    input.setMouseButton(change.button, change.down);
+  }
+  impl_->pendingButtons.clear();
+  if (impl_->pendingCursorPositionValid) input.setMousePosition(impl_->pendingCursorPosition);
+  impl_->pendingCursorPositionValid = false;
+  input.addMouseDelta(impl_->pendingCursorDelta);
+  impl_->pendingCursorDelta = {};
+  input.addScroll(impl_->pendingScrollDelta);
+  impl_->pendingScrollDelta = {};
+  for (const char32_t codepoint : impl_->pendingText) input.pushText(codepoint);
+  impl_->pendingText.clear();
+  const auto callbackError = std::exchange(impl_->callbackError, nullptr);
   if (callbackError) std::rethrow_exception(callbackError);
 }
 

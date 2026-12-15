@@ -33,6 +33,7 @@ class Font final {
   // Returns the maximum line width and total line height in pixels at the requested scale.
   [[nodiscard]] glm::vec2 measureText(std::string_view utf8, float scale = 1.0f) const;
   [[nodiscard]] float lineHeight() const noexcept;
+  [[nodiscard]] bool hasGlyph(char32_t codepoint) const noexcept;
 
  private:
   struct Impl;

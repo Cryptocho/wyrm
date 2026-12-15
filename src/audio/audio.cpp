@@ -556,10 +556,11 @@ Music::Music(AudioDevice& device, const std::filesystem::path& path)
   }
   impl_->owner = device.impl_;
   impl_->sourcePath = path;
+  const auto loadFlags =
+      MA_SOUND_FLAG_WAIT_INIT | MA_SOUND_FLAG_NO_SPATIALIZATION |
+      (impl_->owner->headless ? MA_SOUND_FLAG_DECODE : MA_SOUND_FLAG_STREAM);
   const auto result = ma_sound_init_from_file(
-      &impl_->owner->engine, path.string().c_str(),
-      MA_SOUND_FLAG_STREAM | MA_SOUND_FLAG_WAIT_INIT |
-          MA_SOUND_FLAG_NO_SPATIALIZATION,
+      &impl_->owner->engine, path.string().c_str(), loadFlags,
       &impl_->owner->musicGroup, nullptr, &impl_->sound);
   if (result != MA_SUCCESS) {
     throw std::runtime_error(resultMessage("music load failed", path, result));

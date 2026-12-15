@@ -8,6 +8,8 @@ import bpy
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+COMPONENTS = ("meridian", "orbits", "shrine", "arcade", "dressing")
+
 
 def _require_gltf_exporter():
     if not hasattr(bpy.ops.export_scene, "gltf"):
@@ -16,14 +18,13 @@ def _require_gltf_exporter():
         )
 
 
-def build(output, name, tick_width):
+def build(output, name):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
     scene.name = f"Sun Archive · {name}"
     scene.unit_settings.system = "METRIC"
     scene.unit_settings.scale_length = 1
-    options = {"tick_width": tick_width} if name == "meridian" else {}
-    importlib.import_module(name).build(**options)
+    importlib.import_module(name).build()
     bpy.context.view_layer.update()
     path = output / f"{name}.glb"
     _require_gltf_exporter()
@@ -40,6 +41,6 @@ def build(output, name, tick_width):
 
 
 if __name__ == "__main__":
-    directory, width, *components = sys.argv[sys.argv.index("--") + 1:]
-    for component in components:
-        build(Path(directory), component, float(width))
+    directory, = sys.argv[sys.argv.index("--") + 1:]
+    for name in COMPONENTS:
+        build(Path(directory), name)

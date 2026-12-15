@@ -6,14 +6,23 @@
 
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
+#ifndef GLM_ENABLE_EXPERIMENTAL
+#define GLM_ENABLE_EXPERIMENTAL
+#define WYRM_ASSETS_UNDEFINE_GLM_EXPERIMENTAL
+#endif
+#include <glm/gtx/matrix_decompose.hpp>
+#ifdef WYRM_ASSETS_UNDEFINE_GLM_EXPERIMENTAL
+#undef GLM_ENABLE_EXPERIMENTAL
+#undef WYRM_ASSETS_UNDEFINE_GLM_EXPERIMENTAL
+#endif
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
-#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -33,7 +42,7 @@ namespace {
 using ByteSpan = std::span<const std::byte>;
 constexpr std::uint32_t kGlbMagic = 0x46546C67u;
 constexpr std::uint32_t kJsonChunk = 0x4E4F534Au;
-constexpr std::uint32_t kMaxResourceIndex = std::numeric_limits<std::uint32_t>::max();
+constexpr std::uint32_t kMaxResourceIndex = std::numeric_limits<std::uint32_t>::max() - 1u;
 
 [[noreturn]] void fail(const std::filesystem::path& path, std::string_view stage,
                        std::string message, std::string_view node = {}) {
@@ -343,6 +352,8 @@ std::vector<glm::vec3> generatedNormals(const std::vector<glm::vec3>& positions,
 void flattenTrianglesForNormals(std::vector<glm::vec3>& positions,
                                 std::vector<glm::vec3>& normals,
                                 std::vector<glm::vec2>& texcoords,
+                                std::vector<glm::uvec4>& joints,
+                                std::vector<glm::vec4>& weights,
                                 std::vector<std::uint32_t>& indices,
                                 const std::filesystem::path& path,
                                 std::string_view node) {
@@ -352,10 +363,14 @@ void flattenTrianglesForNormals(std::vector<glm::vec3>& positions,
   std::vector<glm::vec3> flatPositions;
   std::vector<glm::vec3> flatNormals;
   std::vector<glm::vec2> flatTexcoords;
+  std::vector<glm::uvec4> flatJoints;
+  std::vector<glm::vec4> flatWeights;
   std::vector<std::uint32_t> flatIndices;
   flatPositions.reserve(indices.size());
   flatNormals.reserve(indices.size());
   flatTexcoords.reserve(indices.size());
+  flatJoints.reserve(indices.size());
+  flatWeights.reserve(indices.size());
   flatIndices.reserve(indices.size());
   for (std::size_t triangle = 0; triangle < indices.size(); triangle += 3) {
     const auto a = indices[triangle];
@@ -369,18 +384,24 @@ void flattenTrianglesForNormals(std::vector<glm::vec3>& positions,
       flatPositions.push_back(positions[sourceIndex]);
       flatNormals.push_back(faceNormal);
       flatTexcoords.push_back(texcoords[sourceIndex]);
+      flatJoints.push_back(joints[sourceIndex]);
+      flatWeights.push_back(weights[sourceIndex]);
       flatIndices.push_back(outputIndex);
     }
   }
   positions = std::move(flatPositions);
   normals = std::move(flatNormals);
   texcoords = std::move(flatTexcoords);
+  joints = std::move(flatJoints);
+  weights = std::move(flatWeights);
   indices = std::move(flatIndices);
 }
 
 void generateTangentsWithSplits(std::vector<glm::vec3>& positions,
                                 std::vector<glm::vec3>& normals,
                                 std::vector<glm::vec2>& texcoords,
+                                std::vector<glm::uvec4>& joints,
+                                std::vector<glm::vec4>& weights,
                                 std::vector<std::uint32_t>& indices,
                                 std::vector<glm::vec4>& tangents,
                                 const std::filesystem::path& path,
@@ -431,6 +452,8 @@ void generateTangentsWithSplits(std::vector<glm::vec3>& positions,
           positions.push_back(positions[sourceIndex]);
           normals.push_back(normals[sourceIndex]);
           texcoords.push_back(texcoords[sourceIndex]);
+          joints.push_back(joints[sourceIndex]);
+          weights.push_back(weights[sourceIndex]);
           sourceVertex.push_back(sourceIndex);
           tangentSum.emplace_back(0.0f);
           bitangentSum.emplace_back(0.0f);
@@ -486,10 +509,66 @@ glm::mat4 nodeLocalMatrix(const fastgltf::Node& node) {
   }
   const auto& source = std::get<fastgltf::math::nmat4x4>(node.transform);
   glm::mat4 matrix(0.0f);
-  for (std::size_t column = 0; column < 4; ++column) {
-    for (std::size_t row = 0; row < 4; ++row) matrix[column][row] = static_cast<float>(source[column][row]);
+  for (int column = 0; column < 4; ++column) {
+    for (int row = 0; row < 4; ++row) {
+      matrix[column][row] = static_cast<float>(
+          source[static_cast<std::size_t>(column)][static_cast<std::size_t>(row)]);
+    }
   }
   return matrix;
+}
+
+core::Transform nodeLocalTransform(const fastgltf::Node& node,
+                                   const std::filesystem::path& path,
+                                   std::string_view label) {
+  const glm::mat4 matrix = nodeLocalMatrix(node);
+  if (!finiteMatrix(matrix) || !affineMatrix(matrix)) {
+    fail(path, "transform", "node local transform is non-finite or non-affine", label);
+  }
+  if (const auto* trs = std::get_if<fastgltf::TRS>(&node.transform)) {
+    core::Transform result;
+    result.position = glm::vec3(static_cast<float>(trs->translation[0]),
+                                static_cast<float>(trs->translation[1]),
+                                static_cast<float>(trs->translation[2]));
+    result.scale = glm::vec3(static_cast<float>(trs->scale[0]),
+                             static_cast<float>(trs->scale[1]),
+                             static_cast<float>(trs->scale[2]));
+    const glm::quat rotation(static_cast<float>(trs->rotation[3]),
+                             static_cast<float>(trs->rotation[0]),
+                             static_cast<float>(trs->rotation[1]),
+                             static_cast<float>(trs->rotation[2]));
+    if (!std::isfinite(result.position.x) || !std::isfinite(result.position.y) ||
+        !std::isfinite(result.position.z) || !std::isfinite(result.scale.x) ||
+        !std::isfinite(result.scale.y) || !std::isfinite(result.scale.z) ||
+        !std::isfinite(glm::dot(rotation, rotation)) ||
+        glm::dot(rotation, rotation) < 1.0e-16f) {
+      fail(path, "transform", "node TRS contains non-finite or degenerate values", label);
+    }
+    result.rotation = glm::normalize(rotation);
+    return result;
+  }
+  glm::vec3 scale(1.0f);
+  glm::quat rotation(1.0f, 0.0f, 0.0f, 0.0f);
+  glm::vec3 translation(0.0f);
+  glm::vec3 skew(0.0f);
+  glm::vec4 perspective(0.0f, 0.0f, 0.0f, 1.0f);
+  const auto finiteVec3 = [](const glm::vec3& value) {
+    return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z);
+  };
+  if (!glm::decompose(matrix, scale, rotation, translation, skew, perspective) ||
+      !finiteVec3(scale) || !finiteVec3(translation) || !finiteVec3(skew) ||
+      !std::isfinite(perspective.x) || !std::isfinite(perspective.y) ||
+      !std::isfinite(perspective.z) || !std::isfinite(perspective.w) ||
+      !std::isfinite(glm::dot(rotation, rotation)) ||
+      glm::dot(rotation, rotation) < 1.0e-16f ||
+      glm::dot(skew, skew) > 1.0e-8f ||
+      std::abs(perspective.x) > 1.0e-5f ||
+      std::abs(perspective.y) > 1.0e-5f ||
+      std::abs(perspective.z) > 1.0e-5f ||
+      std::abs(perspective.w - 1.0f) > 1.0e-5f) {
+    fail(path, "transform", "node matrix cannot be represented as TRS", label);
+  }
+  return {translation, glm::normalize(rotation), scale};
 }
 
 fastgltf::MimeType imageMimeType(const fastgltf::DataSource& source) {
@@ -535,34 +614,21 @@ struct ImageKey final {
 
 struct Importer final {
   const std::filesystem::path sourcePath;
-  const std::size_t contentHash;
-  const std::size_t sourceByteSize;
   const fastgltf::Asset& gltf;
-  Asset output;
-  std::map<ImageKey, std::shared_ptr<const render3d::ImageData>> imageCache;
-  std::map<std::size_t, std::shared_ptr<const render3d::Material>> materialCache;
-  std::map<std::pair<std::size_t, std::size_t>, std::shared_ptr<const render3d::MeshData>> meshCache;
-  std::vector<std::size_t> flattenedMeshIndices;
+  ModelData output;
+  std::map<ImageKey, std::uint32_t> imageCache;
+  std::map<std::size_t, std::uint32_t> materialCache;
+  std::map<std::pair<std::size_t, std::size_t>, std::uint32_t> meshCache;
 
   Importer(const std::filesystem::path& originalPath, const std::filesystem::path& resolvedPath,
-           std::size_t content, std::size_t byteSize, const fastgltf::Asset& parsed)
-      : sourcePath(originalPath), contentHash(content), sourceByteSize(byteSize), gltf(parsed) {
+           const fastgltf::Asset& parsed)
+      : sourcePath(originalPath), gltf(parsed) {
     output.source = resolvedPath;
-    flattenedMeshIndices.resize(gltf.meshes.size() + 1, 0);
-    for (std::size_t i = 0; i < gltf.meshes.size(); ++i) {
-      if (flattenedMeshIndices[i] > kMaxResourceIndex) fail(sourcePath, "mesh", "mesh primitive identity exceeds 32-bit resource range");
-      const auto primitiveCount = gltf.meshes[i].primitives.size();
-      if (primitiveCount > kMaxResourceIndex - flattenedMeshIndices[i]) {
-        fail(sourcePath, "mesh", "mesh primitive identity exceeds 32-bit resource range");
-      }
-      flattenedMeshIndices[i + 1] = flattenedMeshIndices[i] + primitiveCount;
-    }
-    if (flattenedMeshIndices.back() > kMaxResourceIndex) fail(sourcePath, "mesh", "mesh primitive identity exceeds 32-bit resource range");
   }
 
-  std::shared_ptr<const render3d::ImageData> decodeImage(std::size_t imageIndex,
-                                                        render3d::ImageColorSpace colorSpace,
-                                                        std::string_view node) {
+  std::uint32_t decodeImage(std::size_t imageIndex,
+                            render3d::ImageColorSpace colorSpace,
+                            std::string_view node) {
     if (imageIndex >= gltf.images.size()) fail(sourcePath, "image", "texture references an image index out of range", node);
     if (imageIndex > kMaxResourceIndex) {
       fail(sourcePath, "image", "image index exceeds the renderer's 32-bit resource range", node);
@@ -599,24 +665,27 @@ struct Importer final {
         std::numeric_limits<std::size_t>::max() / 4u) {
       fail(sourcePath, "image decode", "decoded image dimensions are invalid or overflow RGBA8 storage", node);
     }
-    auto image = std::make_shared<render3d::ImageData>();
-    image->width = static_cast<std::uint32_t>(width);
-    image->height = static_cast<std::uint32_t>(height);
+    if (output.images.size() > kMaxResourceIndex) {
+      fail(sourcePath, "image", "decoded image count exceeds the 32-bit resource range", node);
+    }
+    render3d::ImageData image;
+    image.width = static_cast<std::uint32_t>(width);
+    image.height = static_cast<std::uint32_t>(height);
     const auto pixelBytes = static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4u;
-    image->rgba8.resize(pixelBytes);
-    std::memcpy(image->rgba8.data(), pixels.get(), pixelBytes);
-    image->imported = render3d::ImportedId{contentHash, sourceByteSize, static_cast<std::uint32_t>(imageIndex)};
-    image->colorSpace = colorSpace;
-    auto immutable = std::shared_ptr<const render3d::ImageData>(std::move(image));
-    imageCache.emplace(key, immutable);
-    return immutable;
+    image.rgba8.resize(pixelBytes);
+    std::memcpy(image.rgba8.data(), pixels.get(), pixelBytes);
+    image.colorSpace = colorSpace;
+    const auto resourceIndex = static_cast<std::uint32_t>(output.images.size());
+    output.images.push_back(std::move(image));
+    imageCache.emplace(key, resourceIndex);
+    return resourceIndex;
   }
 
-  std::shared_ptr<const render3d::ImageData> textureImage(const fastgltf::TextureInfo& info,
-                                                          render3d::ImageColorSpace colorSpace,
-                                                          std::string_view node,
-                                                          std::size_t materialIndex,
-                                                          std::string_view semantic) {
+  std::uint32_t textureImage(const fastgltf::TextureInfo& info,
+                             render3d::ImageColorSpace colorSpace,
+                             std::string_view node,
+                             std::size_t materialIndex,
+                             std::string_view semantic) {
     if (info.texCoordIndex != 0) {
       fail(sourcePath, "material", "material[" + std::to_string(materialIndex) + "] " + std::string(semantic) +
            " texture requests TEXCOORD_" + std::to_string(info.texCoordIndex) + "; only UV0 is supported", node);
@@ -637,86 +706,103 @@ struct Importer final {
     return decodeImage(*texture.imageIndex, colorSpace, node);
   }
 
-  std::shared_ptr<const render3d::Material> material(std::optional<std::size_t> materialIndex,
-                                                      std::string_view node) {
+  std::uint32_t material(std::optional<std::size_t> materialIndex,
+                         std::string_view node) {
     const std::size_t key = materialIndex.value_or(std::numeric_limits<std::size_t>::max());
     if (const auto found = materialCache.find(key); found != materialCache.end()) return found->second;
-    auto result = std::make_shared<render3d::Material>();
-    if (materialIndex && *materialIndex >= kMaxResourceIndex) {
-      fail(sourcePath, "material", "material index exceeds the renderer's 32-bit resource range or uses the default-material identity", node);
+    if (materialIndex && *materialIndex > kMaxResourceIndex) {
+      fail(sourcePath, "material", "material index exceeds the renderer's 32-bit resource range", node);
     }
-    result->imported = render3d::ImportedId{
-        contentHash, sourceByteSize, materialIndex ? static_cast<std::uint32_t>(*materialIndex) : kMaxResourceIndex};
+    if (output.materials.size() > kMaxResourceIndex) {
+      fail(sourcePath, "material", "material count exceeds the 32-bit resource range", node);
+    }
+    MaterialData result;
     if (!materialIndex) {
-      result->metallic = 1.0f;
-      result->roughness = 1.0f;
-      result->doubleSided = false;
-      auto immutable = std::shared_ptr<const render3d::Material>(std::move(result));
-      materialCache.emplace(key, immutable);
-      return immutable;
+      result.metallic = 1.0f;
+      result.roughness = 1.0f;
+      result.doubleSided = false;
+      const auto index = static_cast<std::uint32_t>(output.materials.size());
+      output.materials.push_back(std::move(result));
+      materialCache.emplace(key, index);
+      return index;
     }
     if (*materialIndex >= gltf.materials.size()) {
       fail(sourcePath, "material", "primitive material index is out of range", node);
     }
     const auto& input = gltf.materials[*materialIndex];
-    result->doubleSided = input.doubleSided;
+    result.doubleSided = input.doubleSided;
     const std::string prefix = "material[" + std::to_string(*materialIndex) + "]";
-    if (input.alphaMode != fastgltf::AlphaMode::Opaque) {
-      fail(sourcePath, "material", prefix + " uses alpha mode MASK/BLEND; this importer supports opaque materials only", node);
+    switch (input.alphaMode) {
+      case fastgltf::AlphaMode::Opaque:
+        result.alphaMode = render3d::AlphaMode::Opaque;
+        break;
+      case fastgltf::AlphaMode::Mask:
+        result.alphaMode = render3d::AlphaMode::Mask;
+        break;
+      case fastgltf::AlphaMode::Blend:
+        result.alphaMode = render3d::AlphaMode::Blend;
+        break;
+      default:
+        fail(sourcePath, "material", prefix + " uses an unknown alpha mode", node);
     }
+    result.alphaCutoff = static_cast<float>(input.alphaCutoff);
     const auto& pbr = input.pbrData;
-    result->baseColor = glm::vec4(static_cast<float>(pbr.baseColorFactor[0]), static_cast<float>(pbr.baseColorFactor[1]),
-                                  static_cast<float>(pbr.baseColorFactor[2]), static_cast<float>(pbr.baseColorFactor[3]));
-    result->metallic = static_cast<float>(pbr.metallicFactor);
-    result->roughness = static_cast<float>(pbr.roughnessFactor);
-    result->emissive = glm::vec3(static_cast<float>(input.emissiveFactor[0]), static_cast<float>(input.emissiveFactor[1]),
-                                 static_cast<float>(input.emissiveFactor[2]));
-    result->emissiveStrength = static_cast<float>(input.emissiveStrength);
-    result->normalScale = 1.0f;
-    result->occlusionStrength = 1.0f;
+    result.baseColor = glm::vec4(static_cast<float>(pbr.baseColorFactor[0]), static_cast<float>(pbr.baseColorFactor[1]),
+                                 static_cast<float>(pbr.baseColorFactor[2]), static_cast<float>(pbr.baseColorFactor[3]));
+    result.metallic = static_cast<float>(pbr.metallicFactor);
+    result.roughness = static_cast<float>(pbr.roughnessFactor);
+    result.emissive = glm::vec3(static_cast<float>(input.emissiveFactor[0]), static_cast<float>(input.emissiveFactor[1]),
+                                static_cast<float>(input.emissiveFactor[2]));
+    result.emissiveStrength = static_cast<float>(input.emissiveStrength);
+    result.normalScale = 1.0f;
+    result.occlusionStrength = 1.0f;
     const auto finite = [](float value) { return std::isfinite(value); };
     const auto inUnitRange = [&](float value) { return finite(value) && value >= 0.0f && value <= 1.0f; };
-    if (!inUnitRange(result->baseColor.x) || !inUnitRange(result->baseColor.y) ||
-        !inUnitRange(result->baseColor.z) || !inUnitRange(result->baseColor.w) ||
-        !inUnitRange(result->metallic) || !inUnitRange(result->roughness) ||
-        !inUnitRange(result->emissive.x) || !inUnitRange(result->emissive.y) ||
-        !inUnitRange(result->emissive.z) || !finite(result->emissiveStrength) ||
-        result->emissiveStrength < 0.0f) {
+    if (!inUnitRange(result.baseColor.x) || !inUnitRange(result.baseColor.y) ||
+        !inUnitRange(result.baseColor.z) || !inUnitRange(result.baseColor.w) ||
+        !inUnitRange(result.metallic) || !inUnitRange(result.roughness) ||
+        !inUnitRange(result.emissive.x) || !inUnitRange(result.emissive.y) ||
+        !inUnitRange(result.emissive.z) || !finite(result.emissiveStrength) ||
+        result.emissiveStrength < 0.0f ||
+        !finite(result.alphaCutoff) || result.alphaCutoff < 0.0f ||
+        result.alphaCutoff > 1.0f) {
       fail(sourcePath, "material", prefix + " contains non-finite or out-of-range PBR factors", node);
     }
     if (pbr.baseColorTexture) {
-      result->baseColorTexture = textureImage(*pbr.baseColorTexture, render3d::ImageColorSpace::SRGB,
-                                              node, *materialIndex, "baseColor");
+      result.baseColorImage = textureImage(*pbr.baseColorTexture, render3d::ImageColorSpace::SRGB,
+                                           node, *materialIndex, "baseColor");
     }
     if (pbr.metallicRoughnessTexture) {
-      result->metallicRoughnessTexture = textureImage(*pbr.metallicRoughnessTexture, render3d::ImageColorSpace::Linear,
-                                                      node, *materialIndex, "metallicRoughness");
+      result.metallicRoughnessImage = textureImage(*pbr.metallicRoughnessTexture, render3d::ImageColorSpace::Linear,
+                                                   node, *materialIndex, "metallicRoughness");
     }
     if (input.normalTexture) {
-      result->normalScale = static_cast<float>(input.normalTexture->scale);
-      if (!finite(result->normalScale)) fail(sourcePath, "material", prefix + " normal scale is not finite", node);
-      result->normalTexture = textureImage(*input.normalTexture, render3d::ImageColorSpace::Linear,
-                                           node, *materialIndex, "normal");
+      result.normalScale = static_cast<float>(input.normalTexture->scale);
+      if (!finite(result.normalScale)) fail(sourcePath, "material", prefix + " normal scale is not finite", node);
+      result.normalImage = textureImage(*input.normalTexture, render3d::ImageColorSpace::Linear,
+                                        node, *materialIndex, "normal");
     }
     if (input.occlusionTexture) {
-      result->occlusionStrength = static_cast<float>(input.occlusionTexture->strength);
-      if (!finite(result->occlusionStrength) || result->occlusionStrength < 0.0f || result->occlusionStrength > 1.0f) {
+      result.occlusionStrength = static_cast<float>(input.occlusionTexture->strength);
+      if (!finite(result.occlusionStrength) || result.occlusionStrength < 0.0f ||
+          result.occlusionStrength > 1.0f) {
         fail(sourcePath, "material", prefix + " occlusion strength is outside [0,1]", node);
       }
-      result->occlusionTexture = textureImage(*input.occlusionTexture, render3d::ImageColorSpace::Linear,
-                                              node, *materialIndex, "occlusion");
+      result.occlusionImage = textureImage(*input.occlusionTexture, render3d::ImageColorSpace::Linear,
+                                           node, *materialIndex, "occlusion");
     }
     if (input.emissiveTexture) {
-      result->emissiveTexture = textureImage(*input.emissiveTexture, render3d::ImageColorSpace::SRGB,
-                                             node, *materialIndex, "emissive");
+      result.emissiveImage = textureImage(*input.emissiveTexture, render3d::ImageColorSpace::SRGB,
+                                          node, *materialIndex, "emissive");
     }
-    auto immutable = std::shared_ptr<const render3d::Material>(std::move(result));
-    materialCache.emplace(key, immutable);
-    return immutable;
+    const auto index = static_cast<std::uint32_t>(output.materials.size());
+    output.materials.push_back(std::move(result));
+    materialCache.emplace(key, index);
+    return index;
   }
 
-  std::shared_ptr<const render3d::MeshData> mesh(std::size_t meshIndex, std::size_t primitiveIndex,
-                                                std::string_view node) {
+  std::uint32_t mesh(std::size_t meshIndex, std::size_t primitiveIndex,
+                     std::string_view node) {
     const auto key = std::make_pair(meshIndex, primitiveIndex);
     if (const auto found = meshCache.find(key); found != meshCache.end()) return found->second;
     if (meshIndex >= gltf.meshes.size() || primitiveIndex >= gltf.meshes[meshIndex].primitives.size()) {
@@ -788,8 +874,64 @@ struct Importer final {
         }
       }
     }
+    std::vector<glm::uvec4> joints(positions.size(), glm::uvec4(0u));
+    std::vector<glm::vec4> weights(positions.size(), glm::vec4(0.0f));
+    const auto jointsAttribute = primitive.findAttribute("JOINTS_0");
+    const auto weightsAttribute = primitive.findAttribute("WEIGHTS_0");
+    if ((jointsAttribute == primitive.attributes.end()) !=
+        (weightsAttribute == primitive.attributes.end())) {
+      fail(sourcePath, "skin attributes", "JOINTS_0 and WEIGHTS_0 must be provided together", node);
+    }
+    for (const auto& attribute : primitive.attributes) {
+      if ((attribute.name.starts_with("JOINTS_") && attribute.name != "JOINTS_0") ||
+          (attribute.name.starts_with("WEIGHTS_") && attribute.name != "WEIGHTS_0")) {
+        fail(sourcePath, "skin attributes", "only JOINTS_0 and WEIGHTS_0 are supported", node);
+      }
+    }
+    if (jointsAttribute != primitive.attributes.end()) {
+      const auto& jointAccessor = getAccessor(gltf, jointsAttribute->accessorIndex,
+                                               fastgltf::AccessorType::Vec4,
+                                               sourcePath, "JOINTS_0", node);
+      if (jointAccessor.count != positions.size() || jointAccessor.normalized ||
+          (jointAccessor.componentType != fastgltf::ComponentType::UnsignedByte &&
+           jointAccessor.componentType != fastgltf::ComponentType::UnsignedShort)) {
+        fail(sourcePath, "JOINTS_0",
+             "joint indices must match POSITION and use unnormalized unsigned byte/short VEC4 data", node);
+      }
+      const auto& weightAccessor = getAccessor(gltf, weightsAttribute->accessorIndex,
+                                                fastgltf::AccessorType::Vec4,
+                                                sourcePath, "WEIGHTS_0", node);
+      if (weightAccessor.count != positions.size() || !isFloatOrUnsignedNormalized(weightAccessor)) {
+        fail(sourcePath, "WEIGHTS_0",
+             "weights must match POSITION and use FLOAT or normalized unsigned integer VEC4 data", node);
+      }
+      for (std::size_t i = 0; i < positions.size(); ++i) {
+        const auto jointValue = fastgltf::getAccessorElement<fastgltf::math::fvec4>(gltf, jointAccessor, i);
+        const auto weightValue = fastgltf::getAccessorElement<fastgltf::math::fvec4>(gltf, weightAccessor, i);
+        glm::vec4 floatJoints(static_cast<float>(jointValue[0]), static_cast<float>(jointValue[1]),
+                              static_cast<float>(jointValue[2]), static_cast<float>(jointValue[3]));
+        weights[i] = glm::vec4(static_cast<float>(weightValue[0]), static_cast<float>(weightValue[1]),
+                               static_cast<float>(weightValue[2]), static_cast<float>(weightValue[3]));
+        if (!std::isfinite(floatJoints.x) || !std::isfinite(floatJoints.y) ||
+            !std::isfinite(floatJoints.z) || !std::isfinite(floatJoints.w) ||
+            glm::any(glm::lessThan(floatJoints, glm::vec4(0.0f))) ||
+            glm::any(glm::greaterThan(floatJoints, glm::vec4(static_cast<float>(kMaxResourceIndex)))) ||
+            !std::isfinite(weights[i].x) || !std::isfinite(weights[i].y) ||
+            !std::isfinite(weights[i].z) || !std::isfinite(weights[i].w) ||
+            glm::any(glm::lessThan(weights[i], glm::vec4(0.0f)))) {
+          fail(sourcePath, "skin attributes", "joint indices or weights contain invalid values", node);
+        }
+        joints[i] = glm::uvec4(floatJoints);
+        const float totalWeight = weights[i].x + weights[i].y + weights[i].z + weights[i].w;
+        if (!std::isfinite(totalWeight)) {
+          fail(sourcePath, "WEIGHTS_0", "influence weight sum is not finite", node);
+        }
+        if (totalWeight > 0.0f) weights[i] /= totalWeight;
+        else weights[i] = glm::vec4(0.0f);
+      }
+    }
     if (!normalsProvided) {
-      flattenTrianglesForNormals(positions, normals, texcoords, indices, sourcePath, node);
+      flattenTrianglesForNormals(positions, normals, texcoords, joints, weights, indices, sourcePath, node);
     }
     std::vector<glm::vec4> tangents(positions.size(), glm::vec4(0.0f));
     const auto tangentAttribute = primitive.findAttribute("TANGENT");
@@ -814,117 +956,338 @@ struct Importer final {
         }
       }
     } else {
-      generateTangentsWithSplits(positions, normals, texcoords, indices, tangents, sourcePath, node);
+      generateTangentsWithSplits(positions, normals, texcoords, joints, weights, indices, tangents,
+                                 sourcePath, node);
     }
-    auto result = std::make_shared<render3d::MeshData>();
-    result->vertices.reserve(positions.size());
+    if (output.primitives.size() > kMaxResourceIndex) {
+      fail(sourcePath, "mesh", "primitive count exceeds the 32-bit resource range", node);
+    }
+    render3d::MeshData geometry;
+    geometry.vertices.reserve(positions.size());
     for (std::size_t i = 0; i < positions.size(); ++i) {
       render3d::Vertex vertex;
       vertex.position = positions[i];
       vertex.normal = normals[i];
       vertex.texCoord = texcoords[i];
       vertex.tangent = tangents[i];
-      result->vertices.push_back(vertex);
+      vertex.joints = joints[i];
+      vertex.weights = weights[i];
+      geometry.vertices.push_back(vertex);
     }
-    result->indices = std::move(indices);
-    result->imported = render3d::ImportedId{
-        contentHash, sourceByteSize, static_cast<std::uint32_t>(flattenedMeshIndices[meshIndex] + primitiveIndex)};
-    auto immutable = std::shared_ptr<const render3d::MeshData>(std::move(result));
-    meshCache.emplace(key, immutable);
-    return immutable;
+    geometry.indices = std::move(indices);
+    PrimitiveData result;
+    result.mesh = std::move(geometry);
+    result.material = material(primitive.materialIndex, node);
+    const auto& materialData = output.materials[result.material];
+    if (primitive.findAttribute("TEXCOORD_0") == primitive.attributes.end() &&
+        (materialData.baseColorImage || materialData.metallicRoughnessImage ||
+         materialData.normalImage || materialData.emissiveImage ||
+         materialData.occlusionImage)) {
+      fail(sourcePath, "material", "textured material requires TEXCOORD_0, but this primitive has no UV0", node);
+    }
+    const auto resourceIndex = static_cast<std::uint32_t>(output.primitives.size());
+    output.primitives.push_back(std::move(result));
+    meshCache.emplace(key, resourceIndex);
+    return resourceIndex;
   }
 
-  void traverseNode(std::size_t nodeIndex, const glm::mat4& parentTransform,
-                    std::vector<std::uint8_t>& state) {
-    if (nodeIndex >= gltf.nodes.size()) fail(sourcePath, "hierarchy", "scene references a node index out of range");
-    if (state[nodeIndex] == 1) fail(sourcePath, "hierarchy", "cycle detected in node children", nodeLabel(gltf.nodes[nodeIndex], nodeIndex));
-    if (state[nodeIndex] == 2) fail(sourcePath, "hierarchy", "node is referenced more than once in the selected scene", nodeLabel(gltf.nodes[nodeIndex], nodeIndex));
-    state[nodeIndex] = 1;
-    const auto& node = gltf.nodes[nodeIndex];
-    const std::string label = nodeLabel(node, nodeIndex);
-    if (node.skinIndex) fail(sourcePath, "hierarchy", "skinned nodes are unsupported; export static geometry", label);
-    const glm::mat4 local = nodeLocalMatrix(node);
-    if (!finiteMatrix(local)) fail(sourcePath, "transform", "node local transform contains NaN or infinity", label);
-    if (!affineMatrix(local)) fail(sourcePath, "transform", "node local matrix is projective; glTF node transforms must be affine", label);
-    const glm::mat4 world = parentTransform * local;
-    if (!finiteMatrix(world)) fail(sourcePath, "transform", "node transform contains NaN or infinity", label);
-    const float determinant = glm::determinant(world);
-    if (!std::isfinite(determinant) || std::abs(determinant) < 1.0e-8f) {
-      fail(sourcePath, "transform", "node world transform is singular or not invertible", label);
+  void buildSkeletonAndNodes() {
+    if (gltf.nodes.size() > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
+      fail(sourcePath, "hierarchy", "node count exceeds the skeleton's signed parent-index range");
     }
-    if (node.meshIndex) {
-      if (*node.meshIndex >= gltf.meshes.size()) fail(sourcePath, "hierarchy", "node mesh index is out of range", label);
+    output.skeleton.nodes.resize(gltf.nodes.size());
+    output.nodes.resize(gltf.nodes.size());
+    std::vector<std::int32_t> parents(gltf.nodes.size(), -1);
+    for (std::size_t nodeIndex = 0; nodeIndex < gltf.nodes.size(); ++nodeIndex) {
+      const auto& node = gltf.nodes[nodeIndex];
+      const std::string label = nodeLabel(node, nodeIndex);
+      output.nodes[nodeIndex].name = label;
+      output.skeleton.nodes[nodeIndex].rest = nodeLocalTransform(node, sourcePath, label);
+      for (const std::size_t child : node.children) {
+        if (child >= gltf.nodes.size()) {
+          fail(sourcePath, "hierarchy", "child node index is out of range", label);
+        }
+        if (parents[child] != -1) {
+          fail(sourcePath, "hierarchy", "node has more than one parent", nodeLabel(gltf.nodes[child], child));
+        }
+        parents[child] = static_cast<std::int32_t>(nodeIndex);
+      }
+    }
+    for (std::size_t i = 0; i < parents.size(); ++i) {
+      output.skeleton.nodes[i].parent = parents[i];
+    }
+
+    std::vector<std::uint8_t> state(gltf.nodes.size(), 0u);
+    const auto checkHierarchy = [&](const auto& self, std::size_t index) -> void {
+      if (state[index] == 1u) {
+        fail(sourcePath, "hierarchy", "cycle detected in node children", nodeLabel(gltf.nodes[index], index));
+      }
+      if (state[index] == 2u) return;
+      state[index] = 1u;
+      for (const auto child : gltf.nodes[index].children) self(self, child);
+      state[index] = 2u;
+    };
+    for (std::size_t i = 0; i < gltf.nodes.size(); ++i) checkHierarchy(checkHierarchy, i);
+
+    if (gltf.skins.size() > kMaxResourceIndex) {
+      fail(sourcePath, "skin", "skin count exceeds the 32-bit resource range");
+    }
+    output.skeleton.skins.reserve(gltf.skins.size());
+    for (std::size_t skinIndex = 0; skinIndex < gltf.skins.size(); ++skinIndex) {
+      const auto& input = gltf.skins[skinIndex];
+      const std::string label = input.name.empty() ? "skin[" + std::to_string(skinIndex) + "]" : input.name;
+      if (input.joints.empty()) fail(sourcePath, "skin", "skin has no joints", label);
+      if (input.joints.size() > kMaxResourceIndex) {
+        fail(sourcePath, "skin", "joint count exceeds the 32-bit resource range", label);
+      }
+      render3d::Skin skin;
+      skin.joints.reserve(input.joints.size());
+      std::vector<bool> seen(gltf.nodes.size(), false);
+      for (const std::size_t joint : input.joints) {
+        if (joint >= gltf.nodes.size()) fail(sourcePath, "skin", "joint node index is out of range", label);
+        if (seen[joint]) fail(sourcePath, "skin", "joint node is listed more than once", label);
+        seen[joint] = true;
+        skin.joints.push_back(static_cast<std::uint32_t>(joint));
+      }
+      if (input.inverseBindMatrices) {
+        const auto& accessor = getAccessor(gltf, *input.inverseBindMatrices,
+                                           fastgltf::AccessorType::Mat4,
+                                           sourcePath, "inverse bind matrices", label);
+        if (accessor.componentType != fastgltf::ComponentType::Float || accessor.normalized ||
+            accessor.count != input.joints.size()) {
+          fail(sourcePath, "inverse bind matrices",
+               "accessor must contain one unnormalized FLOAT MAT4 per skin joint", label);
+        }
+        skin.inverseBindMatrices.reserve(accessor.count);
+        for (std::size_t i = 0; i < accessor.count; ++i) {
+          const auto value = fastgltf::getAccessorElement<fastgltf::math::fmat4x4>(gltf, accessor, i);
+          glm::mat4 matrix(0.0f);
+          for (std::size_t column = 0; column < 4; ++column) {
+            for (std::size_t row = 0; row < 4; ++row) {
+              matrix[static_cast<int>(column)][static_cast<int>(row)] =
+                  static_cast<float>(value[column][row]);
+            }
+          }
+          if (!finiteMatrix(matrix)) {
+            fail(sourcePath, "inverse bind matrices", "matrix contains NaN or infinity", label);
+          }
+          skin.inverseBindMatrices.push_back(matrix);
+        }
+      }
+      output.skeleton.skins.push_back(std::move(skin));
+    }
+
+    for (std::size_t nodeIndex = 0; nodeIndex < gltf.nodes.size(); ++nodeIndex) {
+      const auto& node = gltf.nodes[nodeIndex];
+      const std::string label = nodeLabel(node, nodeIndex);
+      if (node.skinIndex && *node.skinIndex >= output.skeleton.skins.size()) {
+        fail(sourcePath, "hierarchy", "node skin index is out of range", label);
+      }
+      if (node.skinIndex && !node.meshIndex) {
+        fail(sourcePath, "hierarchy", "skinned node does not reference a mesh", label);
+      }
+      if (!node.meshIndex) continue;
+      if (*node.meshIndex >= gltf.meshes.size()) {
+        fail(sourcePath, "hierarchy", "node mesh index is out of range", label);
+      }
       const auto& gltfMesh = gltf.meshes[*node.meshIndex];
+      auto& modelNode = output.nodes[nodeIndex];
+      modelNode.primitives.reserve(gltfMesh.primitives.size());
       for (std::size_t primitiveIndex = 0; primitiveIndex < gltfMesh.primitives.size(); ++primitiveIndex) {
-        const auto& primitive = gltfMesh.primitives[primitiveIndex];
-        auto meshHandle = mesh(*node.meshIndex, primitiveIndex, label);
-        auto materialHandle = material(primitive.materialIndex, label);
-        if (primitive.findAttribute("TEXCOORD_0") == primitive.attributes.end()) {
-          if (!std::holds_alternative<std::monostate>(materialHandle->baseColorTexture))
-            fail(sourcePath, "material", "baseColor texture requires TEXCOORD_0, but this primitive has no UV0", label);
-          if (!std::holds_alternative<std::monostate>(materialHandle->metallicRoughnessTexture))
-            fail(sourcePath, "material", "metallicRoughness texture requires TEXCOORD_0, but this primitive has no UV0", label);
-          if (!std::holds_alternative<std::monostate>(materialHandle->normalTexture))
-            fail(sourcePath, "material", "normal texture requires TEXCOORD_0, but this primitive has no UV0", label);
-          if (!std::holds_alternative<std::monostate>(materialHandle->emissiveTexture))
-            fail(sourcePath, "material", "emissive texture requires TEXCOORD_0, but this primitive has no UV0", label);
-          if (!std::holds_alternative<std::monostate>(materialHandle->occlusionTexture))
-            fail(sourcePath, "material", "occlusion texture requires TEXCOORD_0, but this primitive has no UV0", label);
+        const auto& inputPrimitive = gltfMesh.primitives[primitiveIndex];
+        const auto primitiveIndexOut = mesh(*node.meshIndex, primitiveIndex, label);
+        PrimitiveInstance instance;
+        instance.primitive = primitiveIndexOut;
+        if (node.skinIndex) {
+          const auto jointsAttribute = inputPrimitive.findAttribute("JOINTS_0");
+          const auto weightsAttribute = inputPrimitive.findAttribute("WEIGHTS_0");
+          if (jointsAttribute == inputPrimitive.attributes.end() ||
+              weightsAttribute == inputPrimitive.attributes.end()) {
+            fail(sourcePath, "skin attributes", "skinned primitive requires JOINTS_0 and WEIGHTS_0", label);
+          }
+          const auto& skin = output.skeleton.skins[*node.skinIndex];
+          const auto& geometry = output.primitives[primitiveIndexOut].mesh;
+          for (const auto& vertex : geometry.vertices) {
+            for (int influence = 0; influence < 4; ++influence) {
+              if (vertex.joints[influence] >= skin.joints.size()) {
+                fail(sourcePath, "skin attributes", "vertex joint index is outside the node's skin", label);
+              }
+            }
+          }
+          instance.skin = static_cast<std::uint32_t>(*node.skinIndex);
         }
-        render3d::SceneObject object;
-        object.mesh = std::move(meshHandle);
-        object.material = std::move(materialHandle);
-        object.transform = world;
-        object.name = label;
-        output.stats.vertexCount += object.mesh->vertices.size();
-        output.stats.triangleCount += object.mesh->indices.size() / 3;
-        output.objects.push_back(std::move(object));
-        ++output.stats.primitiveCount;
+        modelNode.primitives.push_back(instance);
       }
     }
-    ++output.stats.nodeCount;
-    for (const auto child : node.children) {
-      if (child >= gltf.nodes.size()) fail(sourcePath, "hierarchy", "child node index is out of range", label);
-      traverseNode(child, world, state);
-    }
-    state[nodeIndex] = 2;
   }
 
-  Asset finish() {
-    std::vector<std::size_t> rootNodes;
-    if (gltf.defaultScene) {
-      if (*gltf.defaultScene >= gltf.scenes.size()) fail(sourcePath, "scene", "default scene index is out of range");
-      rootNodes = gltf.scenes[*gltf.defaultScene].nodeIndices;
-    } else if (!gltf.scenes.empty()) {
-      rootNodes = gltf.scenes.front().nodeIndices;
-    } else {
-      std::vector<bool> child(gltf.nodes.size(), false);
-      for (std::size_t i = 0; i < gltf.nodes.size(); ++i) {
-        for (const auto index : gltf.nodes[i].children) {
-          if (index >= gltf.nodes.size()) fail(sourcePath, "hierarchy", "child node index is out of range", nodeLabel(gltf.nodes[i], i));
-          child[index] = true;
-        }
-      }
-      for (std::size_t i = 0; i < child.size(); ++i) if (!child[i]) rootNodes.push_back(i);
+  void importAnimations() {
+    if (gltf.animations.size() > kMaxResourceIndex) {
+      fail(sourcePath, "animations", "animation count exceeds the 32-bit resource range");
     }
-    std::vector<std::uint8_t> state(gltf.nodes.size(), 0);
-    for (const auto root : rootNodes) traverseNode(root, glm::mat4(1.0f), state);
-    if (output.objects.empty()) fail(sourcePath, "scene", "selected scene contains no renderable triangle primitives");
-    output.stats.materialCount = materialCache.size();
-    output.stats.imageCount = imageCache.size();
+    output.animations.reserve(gltf.animations.size());
+    for (std::size_t animationIndex = 0; animationIndex < gltf.animations.size(); ++animationIndex) {
+      const auto& source = gltf.animations[animationIndex];
+      render3d::AnimationClip clip;
+      clip.name = source.name.empty() ? "animation[" + std::to_string(animationIndex) + "]" : source.name;
+      std::vector<std::pair<std::size_t, render3d::AnimationPath>> targets;
+      for (const auto& sourceChannel : source.channels) {
+        if (!sourceChannel.nodeIndex) {
+          fail(sourcePath, "animations", "animation channel has no target node", clip.name);
+        }
+        const std::size_t node = *sourceChannel.nodeIndex;
+        if (node >= output.skeleton.nodes.size()) {
+          fail(sourcePath, "animations", "animation target node index is out of range", clip.name);
+        }
+        render3d::AnimationPath path;
+        fastgltf::AccessorType valueType;
+        switch (sourceChannel.path) {
+          case fastgltf::AnimationPath::Translation:
+            path = render3d::AnimationPath::Translation;
+            valueType = fastgltf::AccessorType::Vec3;
+            break;
+          case fastgltf::AnimationPath::Rotation:
+            path = render3d::AnimationPath::Rotation;
+            valueType = fastgltf::AccessorType::Vec4;
+            break;
+          case fastgltf::AnimationPath::Scale:
+            path = render3d::AnimationPath::Scale;
+            valueType = fastgltf::AccessorType::Vec3;
+            break;
+          case fastgltf::AnimationPath::Weights:
+            fail(sourcePath, "animations", "morph-weight animation channels are unsupported", clip.name);
+          default:
+            fail(sourcePath, "animations", "animation target path is invalid", clip.name);
+        }
+        if (std::find(targets.begin(), targets.end(), std::pair{node, path}) != targets.end()) {
+          fail(sourcePath, "animations", "animation contains duplicate channels for one node property", clip.name);
+        }
+        targets.emplace_back(node, path);
+        if (sourceChannel.samplerIndex >= source.samplers.size()) {
+          fail(sourcePath, "animations", "animation channel sampler index is out of range", clip.name);
+        }
+        const auto& sampler = source.samplers[sourceChannel.samplerIndex];
+        const auto& input = getAccessor(gltf, sampler.inputAccessor, fastgltf::AccessorType::Scalar,
+                                        sourcePath, "animation input", clip.name);
+        const auto& values = getAccessor(gltf, sampler.outputAccessor, valueType,
+                                         sourcePath, "animation output", clip.name);
+        if (input.componentType != fastgltf::ComponentType::Float || input.normalized ||
+            values.componentType != fastgltf::ComponentType::Float || values.normalized) {
+          fail(sourcePath, "animations", "animation input/output accessors must use unnormalized FLOAT data", clip.name);
+        }
+        if (input.count == 0) fail(sourcePath, "animations", "animation sampler has no keyframes", clip.name);
+        const std::size_t valuesPerKey =
+            sampler.interpolation == fastgltf::AnimationInterpolation::CubicSpline ? 3u : 1u;
+        if (input.count > std::numeric_limits<std::size_t>::max() / valuesPerKey ||
+            values.count != input.count * valuesPerKey) {
+          fail(sourcePath, "animations", "animation output count does not match sampler input/interpolation", clip.name);
+        }
+        render3d::AnimationChannel channel;
+        channel.node = static_cast<std::uint32_t>(node);
+        channel.path = path;
+        switch (sampler.interpolation) {
+          case fastgltf::AnimationInterpolation::Step:
+            channel.interpolation = render3d::AnimationInterpolation::Step;
+            break;
+          case fastgltf::AnimationInterpolation::Linear:
+            channel.interpolation = render3d::AnimationInterpolation::Linear;
+            break;
+          case fastgltf::AnimationInterpolation::CubicSpline:
+            channel.interpolation = render3d::AnimationInterpolation::CubicSpline;
+            break;
+          default:
+            fail(sourcePath, "animations", "animation sampler interpolation is invalid", clip.name);
+        }
+        channel.keys.reserve(input.count);
+        float previousTime = -1.0f;
+        for (std::size_t keyIndex = 0; keyIndex < input.count; ++keyIndex) {
+          const float time = fastgltf::getAccessorElement<float>(gltf, input, keyIndex);
+          if (!std::isfinite(time) || time < 0.0f ||
+              (keyIndex != 0 && time <= previousTime)) {
+            fail(sourcePath, "animations", "keyframe times must be finite, non-negative, and strictly increasing", clip.name);
+          }
+          previousTime = time;
+          clip.duration = std::max(clip.duration, time);
+          const auto readValue = [&](std::size_t index) {
+            if (valueType == fastgltf::AccessorType::Vec3) {
+              const auto value = fastgltf::getAccessorElement<fastgltf::math::fvec3>(gltf, values, index);
+              return glm::vec4(static_cast<float>(value[0]), static_cast<float>(value[1]),
+                               static_cast<float>(value[2]), 0.0f);
+            }
+            const auto value = fastgltf::getAccessorElement<fastgltf::math::fvec4>(gltf, values, index);
+            return glm::vec4(static_cast<float>(value[0]), static_cast<float>(value[1]),
+                             static_cast<float>(value[2]), static_cast<float>(value[3]));
+          };
+          render3d::AnimationKey key;
+          key.time = time;
+          if (channel.interpolation == render3d::AnimationInterpolation::CubicSpline) {
+            key.inTangent = readValue(keyIndex * 3u);
+            key.value = readValue(keyIndex * 3u + 1u);
+            key.outTangent = readValue(keyIndex * 3u + 2u);
+          } else {
+            key.value = readValue(keyIndex);
+          }
+          if (!std::isfinite(key.value.x) || !std::isfinite(key.value.y) ||
+              !std::isfinite(key.value.z) || !std::isfinite(key.value.w) ||
+              !std::isfinite(key.inTangent.x) || !std::isfinite(key.inTangent.y) ||
+              !std::isfinite(key.inTangent.z) || !std::isfinite(key.inTangent.w) ||
+              !std::isfinite(key.outTangent.x) || !std::isfinite(key.outTangent.y) ||
+              !std::isfinite(key.outTangent.z) || !std::isfinite(key.outTangent.w)) {
+            fail(sourcePath, "animations", "animation output contains NaN or infinity", clip.name);
+          }
+          channel.keys.push_back(key);
+        }
+        clip.channels.push_back(std::move(channel));
+      }
+      output.animations.push_back(std::move(clip));
+    }
+  }
+
+  ModelData finish() {
+    buildSkeletonAndNodes();
+    importAnimations();
+    std::vector<std::size_t> roots;
+    if (gltf.defaultScene) {
+      if (*gltf.defaultScene >= gltf.scenes.size()) {
+        fail(sourcePath, "scene", "default scene index is out of range");
+      }
+      roots = gltf.scenes[*gltf.defaultScene].nodeIndices;
+    } else if (!gltf.scenes.empty()) {
+      roots = gltf.scenes.front().nodeIndices;
+    } else {
+      for (std::size_t i = 0; i < output.skeleton.nodes.size(); ++i) {
+        if (output.skeleton.nodes[i].parent < 0) roots.push_back(i);
+      }
+    }
+    std::vector<std::uint8_t> state(output.nodes.size(), 0u);
+    const auto validateScene = [&](const auto& self, std::size_t index) -> void {
+      if (index >= output.nodes.size()) fail(sourcePath, "scene", "scene references a node index out of range");
+      if (state[index] != 0u) {
+        fail(sourcePath, "scene", "scene root traversal references a node more than once",
+             output.nodes[index].name);
+      }
+      state[index] = 1u;
+      for (const auto child : gltf.nodes[index].children) self(self, child);
+      state[index] = 2u;
+    };
+    for (const auto root : roots) {
+      if (root >= output.nodes.size()) fail(sourcePath, "scene", "scene root node index is out of range");
+      if (output.skeleton.nodes[root].parent >= 0) {
+        fail(sourcePath, "scene", "scene root node also has a parent", output.nodes[root].name);
+      }
+      output.sceneRoots.push_back(static_cast<std::uint32_t>(root));
+      validateScene(validateScene, root);
+    }
     return std::move(output);
   }
 };
 
 }  // namespace
 
-Asset loadGlb(const std::filesystem::path& path) {
+ModelData loadGlb(const std::filesystem::path& path) {
   if (path.empty()) fail(path, "input", "GLB path is empty");
   auto bytes = readFile(path);
   const ByteSpan sourceBytes(bytes.data(), bytes.size());
-  const std::size_t contentHash = std::hash<std::string_view>{}(
-      std::string_view(reinterpret_cast<const char*>(sourceBytes.data()), sourceBytes.size()));
-  const std::size_t sourceByteSize = sourceBytes.size();
   const auto jsonLength = static_cast<std::size_t>(readU32LE(sourceBytes, 12));
   std::string_view json(reinterpret_cast<const char*>(bytes.data() + 20), jsonLength);
   while (!json.empty() && (json.back() == '\0' || json.back() == ' ' || json.back() == '\n' || json.back() == '\r' || json.back() == '\t')) {
@@ -956,15 +1319,149 @@ Asset loadGlb(const std::filesystem::path& path) {
          "; verify GLB 2.0 structure, required extensions, accessors, and referenced files");
   }
   auto parsed = std::move(parseResult.get());
-  if (!parsed.animations.empty()) fail(path, "animations", "animated GLBs are unsupported; export a static mesh asset");
   for (const auto& extension : parsed.extensionsRequired) {
     if (extension != fastgltf::extensions::KHR_materials_emissive_strength) {
       fail(path, "extensions", "required extension '" + extension +
            "' is unsupported; supported required extension: KHR_materials_emissive_strength");
     }
   }
-  Importer importer(path, resolvedPath, contentHash, sourceByteSize, parsed);
+  Importer importer(path, resolvedPath, parsed);
   return importer.finish();
+}
+
+UploadedModel uploadModel(render3d::Renderer& renderer, const ModelData& model) {
+  if (model.nodes.size() != model.skeleton.nodes.size()) {
+    fail(model.source, "upload", "node data and skeleton hierarchy have different lengths");
+  }
+  std::vector<render3d::TextureHandle> textures;
+  textures.reserve(model.images.size());
+  for (const auto& image : model.images) {
+    textures.push_back(renderer.createTexture(image));
+  }
+
+  std::vector<render3d::MaterialHandle> materials;
+  materials.reserve(model.materials.size());
+  const auto textureFor = [&](std::optional<std::uint32_t> imageIndex,
+                              std::string_view stage) -> render3d::TextureHandle {
+    if (!imageIndex) return {};
+    if (*imageIndex >= textures.size()) {
+      fail(model.source, "upload", std::string(stage) + " image index is out of range");
+    }
+    return textures[*imageIndex];
+  };
+  for (const auto& material : model.materials) {
+    render3d::MaterialDesc desc;
+    desc.baseColor = material.baseColor;
+    desc.metallic = material.metallic;
+    desc.roughness = material.roughness;
+    desc.emissive = material.emissive;
+    desc.normalScale = material.normalScale;
+    desc.occlusionStrength = material.occlusionStrength;
+    desc.emissiveStrength = material.emissiveStrength;
+    desc.alphaMode = material.alphaMode;
+    desc.alphaCutoff = material.alphaCutoff;
+    desc.doubleSided = material.doubleSided;
+    desc.baseColorTexture = textureFor(material.baseColorImage, "base-color");
+    desc.metallicRoughnessTexture = textureFor(material.metallicRoughnessImage, "metallic-roughness");
+    desc.normalTexture = textureFor(material.normalImage, "normal");
+    desc.emissiveTexture = textureFor(material.emissiveImage, "emissive");
+    desc.occlusionTexture = textureFor(material.occlusionImage, "occlusion");
+    materials.push_back(renderer.createMaterial(desc));
+  }
+
+  std::vector<render3d::MeshHandle> meshes;
+  meshes.reserve(model.primitives.size());
+  for (const auto& primitive : model.primitives) {
+    meshes.push_back(renderer.createMesh(primitive.mesh));
+  }
+
+  UploadedModel uploaded;
+  uploaded.skeleton = model.skeleton;
+  uploaded.animations = model.animations;
+  render3d::AnimationClip rest;
+  const auto restPose = render3d::sampleAnimation(uploaded.skeleton, rest, 0.0f, false);
+  std::vector<std::vector<std::uint32_t>> children(uploaded.skeleton.nodes.size());
+  for (std::size_t node = 0; node < uploaded.skeleton.nodes.size(); ++node) {
+    const auto parent = uploaded.skeleton.nodes[node].parent;
+    if (parent < -1 || (parent >= 0 &&
+        static_cast<std::size_t>(parent) >= uploaded.skeleton.nodes.size())) {
+      fail(model.source, "upload", "skeleton parent index is out of range", model.nodes[node].name);
+    }
+    if (parent >= 0) children[static_cast<std::size_t>(parent)].push_back(static_cast<std::uint32_t>(node));
+  }
+
+  std::vector<std::uint8_t> state(model.nodes.size(), 0u);
+  const auto appendNode = [&](const auto& self, std::size_t node) -> void {
+    if (node >= model.nodes.size()) fail(model.source, "upload", "scene root index is out of range");
+    if (state[node] != 0u) {
+      fail(model.source, "upload", "scene node appears more than once or hierarchy contains a cycle",
+           model.nodes[node].name);
+    }
+    state[node] = 1u;
+    for (const auto& instance : model.nodes[node].primitives) {
+      if (instance.primitive >= meshes.size()) {
+        fail(model.source, "upload", "node primitive index is out of range", model.nodes[node].name);
+      }
+      const auto& primitive = model.primitives[instance.primitive];
+      if (primitive.material >= materials.size()) {
+        fail(model.source, "upload", "primitive material index is out of range", model.nodes[node].name);
+      }
+      render3d::SceneObject object;
+      object.mesh = meshes[instance.primitive];
+      object.material = materials[primitive.material];
+      object.transform = restPose.nodeWorldMatrices[node];
+      object.name = model.nodes[node].name;
+      ObjectBinding binding;
+      binding.node = static_cast<std::uint32_t>(node);
+      binding.skin = instance.skin;
+      if (binding.skin != kNoIndex) {
+        object.joints = render3d::jointPalette(uploaded.skeleton, restPose, binding.skin, binding.node);
+      }
+      uploaded.objects.push_back(std::move(object));
+      uploaded.bindings.push_back(binding);
+    }
+    for (const auto child : children[node]) self(self, child);
+    state[node] = 2u;
+  };
+  for (const auto root : model.sceneRoots) {
+    if (root >= model.nodes.size()) fail(model.source, "upload", "scene root node index is out of range");
+    if (uploaded.skeleton.nodes[root].parent >= 0) {
+      fail(model.source, "upload", "scene root node has a parent", model.nodes[root].name);
+    }
+    appendNode(appendNode, root);
+  }
+  return uploaded;
+}
+
+void applyPose(UploadedModel& model, const render3d::SkeletonPose& pose,
+               const glm::mat4& actorWorld) {
+  if (model.objects.size() != model.bindings.size()) {
+    throw std::invalid_argument("uploaded model object bindings do not match its objects");
+  }
+  if (pose.nodeWorldMatrices.size() != model.skeleton.nodes.size() ||
+      pose.localTransforms.size() != model.skeleton.nodes.size()) {
+    throw std::invalid_argument("animation pose does not match uploaded model hierarchy");
+  }
+  for (std::size_t i = 0; i < model.objects.size(); ++i) {
+    const auto& binding = model.bindings[i];
+    model.objects[i].transform = render3d::meshWorldMatrix(pose, binding.node, actorWorld);
+    if (binding.skin == kNoIndex) {
+      model.objects[i].joints.clear();
+    } else {
+      model.objects[i].joints = render3d::jointPalette(model.skeleton, pose,
+                                                       binding.skin, binding.node);
+    }
+  }
+}
+
+void applyAnimation(UploadedModel& model, std::size_t animationIndex,
+                    float playPosition, bool loop, const glm::mat4& actorWorld) {
+  if (animationIndex >= model.animations.size()) {
+    throw std::out_of_range("animation index is outside uploaded model clips");
+  }
+  const auto pose = render3d::sampleAnimation(model.skeleton, model.animations[animationIndex],
+                                               playPosition, loop);
+  applyPose(model, pose, actorWorld);
 }
 
 }  // namespace wyrm::assets

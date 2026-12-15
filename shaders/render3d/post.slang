@@ -144,100 +144,22 @@ float3 displayCurve(float3 color, float exposureEV, uint toneMap, bool applyTone
     return srgbOetf(color);
 }
 
-float3 debugDisplay(float3 color) {
-    return srgbOetf(sanitizeHdr(color));
-}
-
 [shader("fragment")]
 float4 toneMapMain(float4 position : SV_Position) : SV_Target0 {
     FrameData frame = *pc.frame;
     float2 uv = position.xy * pc.texelSize.zw;
-    uint debugView = frame.debugFlags.w;
     float exposureEV = safeExposureEV(frame.outputParams.x);
     uint toneMap = uint(frame.outputParams.y);
     float3 hdr = sanitizeHdr(kTextures2D[NonUniformResourceIndex(pc.src.x)].Sample(
         kSamplers[NonUniformResourceIndex(frame.linearSampler)], uv).rgb);
 
-    float3 outputColor;
-    if (debugView == 1u) { // Rec. 709 luminance in scene-linear RGB, before the display curve.
-        float3 bloom = 0.0;
-        if (frame.effectFlags.w != 0u) {
-            bloom = sanitizeHdr(kTextures2D[NonUniformResourceIndex(pc.src.y)].Sample(
-                kSamplers[NonUniformResourceIndex(frame.linearSampler)], uv).rgb);
-        }
-        float3 scene = hdr + bloom * frame.bloomParameters.z;
-        float luminance = dot(scene, float3(0.2126, 0.7152, 0.0722));
-        outputColor = displayCurve(luminance.xxx, exposureEV, toneMap, false);
-    } else if (debugView == 7u) { // Bloom-only diagnostic; absent/disabled means neutral black.
-        float3 bloom = 0.0;
-        if (frame.effectFlags.w != 0u) {
-            bloom = sanitizeHdr(kTextures2D[NonUniformResourceIndex(pc.src.y)].Sample(
-                kSamplers[NonUniformResourceIndex(frame.linearSampler)], uv).rgb);
-        }
-        outputColor = displayCurve(bloom, exposureEV, toneMap, true);
-    } else if (debugView >= 2u && debugView <= 9u) {
-        uint debugTexture = pc.src.w;
-        if (debugView == 4u) debugTexture = frame.screenTextureIds.y;
-        if (debugView == 5u) debugTexture = frame.shadowTexture;
-        if (debugView == 6u) debugTexture = frame.screenTextureIds.x;
-
-        float3 diagnostic = 0.0;
-        if (debugView == 6u &&
-            (frame.effectFlags.y == 0u || debugTexture == 0xffffffffu)) {
-            // AO is explicitly neutral when disabled; never sample an absent image.
-            diagnostic = 1.0;
-        } else if (debugView == 2u || debugView == 3u ||
-                   debugView == 8u || debugView == 9u) {
-            // Lumen writes encoded Normal and the material diagnostics directly to HDR.
-            // In particular Normal is already N*0.5+0.5; do not remap it again.
-            if (debugTexture != 0xffffffffu) {
-                diagnostic = sanitizeHdr(kTextures2D[NonUniformResourceIndex(debugTexture)].Sample(
-                    kSamplers[NonUniformResourceIndex(frame.linearSampler)], uv).rgb);
-            }
-        } else if (debugView == 6u) {
-            float aoValue = kTextures2D[NonUniformResourceIndex(debugTexture)].Sample(
-                kSamplers[NonUniformResourceIndex(frame.linearSampler)], uv).r;
-            diagnostic = float3(aoValue, aoValue, aoValue);
-        } else if (debugTexture != 0xffffffffu) {
-            if (debugView == 4u || debugView == 5u) {
-                // Depth formats are not assumed to support linear filtering.
-                uint2 sourceExtent = debugView == 5u
-                    ? uint2(frame.shadowMapSize, frame.shadowMapSize)
-                    : uint2(max(uint(frame.cameraPlanes.z), 1u), max(uint(frame.cameraPlanes.w), 1u));
-                int2 sourcePixel = int2(uv * float2(sourceExtent));
-                sourcePixel = clamp(sourcePixel, int2(0, 0), int2(sourceExtent) - 1);
-                float depthValue = kTextures2D[NonUniformResourceIndex(debugTexture)].Load(int3(sourcePixel, 0)).r;
-                diagnostic = float3(depthValue, depthValue, depthValue);
-            } else {
-                diagnostic = sanitizeHdr(kTextures2D[NonUniformResourceIndex(debugTexture)].Sample(
-                    kSamplers[NonUniformResourceIndex(frame.linearSampler)], uv).rgb);
-            }
-        }
-        if (debugView == 5u) { // Shadow visualization is an inverted depth field.
-            diagnostic = 1.0 - diagnostic;
-        }
-        if (debugView == 4u) {
-            // Linearize perspective depth to a logarithmic near-to-far view.
-            float nearPlane = max(frame.cameraPlanes.x, 1.0e-4);
-            float farPlane = max(frame.cameraPlanes.y, nearPlane + 1.0e-4);
-            float depthValue = diagnostic.r;
-            float viewDistance = nearPlane * farPlane /
-                max(farPlane - depthValue * (farPlane - nearPlane), 1.0e-4);
-            float normalizedDepth = log2(1.0 + viewDistance / nearPlane) /
-                                    log2(1.0 + farPlane / nearPlane);
-            diagnostic = float3(normalizedDepth, normalizedDepth, normalizedDepth);
-        }
-        // Diagnostic modes bypass exposure, tone mapping, bloom, scatter and AA.
-        outputColor = debugDisplay(diagnostic);
-    } else {
-        float3 bloom = 0.0;
-        if (frame.effectFlags.w != 0u) {
-            bloom = sanitizeHdr(kTextures2D[NonUniformResourceIndex(pc.src.y)].Sample(
-                kSamplers[NonUniformResourceIndex(frame.linearSampler)], uv).rgb);
-        }
-        outputColor = displayCurve(hdr + bloom * frame.bloomParameters.z,
-                                   exposureEV, toneMap, true);
+    float3 bloom = 0.0;
+    if (frame.effectFlags.w != 0u) {
+        bloom = sanitizeHdr(kTextures2D[NonUniformResourceIndex(pc.src.y)].Sample(
+            kSamplers[NonUniformResourceIndex(frame.linearSampler)], uv).rgb);
     }
+    float3 outputColor = displayCurve(hdr + bloom * frame.bloomParameters.z,
+                                      exposureEV, toneMap, true);
     return float4(outputColor, 1.0);
 }
 
@@ -270,7 +192,6 @@ float4 fxaaMain(float4 position : SV_Position) : SV_Target0 {
     FrameData frame = *pc.frame;
     float2 uv = position.xy * pc.texelSize.zw;
     float3 center = fxaaSample(uv, float2(0.0, 0.0), frame);
-    if (frame.debugFlags.w != 0u) return float4(center, 1.0);
 
     float lumaCenter = luma(center);
     float3 north = fxaaSample(uv, float2( 0.0, -1.0), frame);

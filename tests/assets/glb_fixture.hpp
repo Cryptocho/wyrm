@@ -19,15 +19,16 @@ namespace wyrm::test::assets {
 
 enum class FixtureKind {
   Nominal,
-  AlternateVersion,
+  AlphaModes,
   MissingTexture,
   UnsupportedRequired,
   InvalidIndex,
   OutOfBounds,
   DeclaredShortBuffer,
   MissingUvBaseColor,
-  DefaultMaterial,
-  DoubleSided,
+  InvalidWeights,
+  InvalidSkin,
+  InvalidAnimationChannel,
   InstancedParent,
   NestedRequiredExtension,
   NonAffineMatrix,
@@ -158,6 +159,15 @@ class GlbBuilder final {
   std::size_t addImage(const std::vector<std::uint8_t>& data) { return addView(data, 0); }
 
   void write(const std::filesystem::path& path, FixtureKind kind) {
+    if (kind == FixtureKind::AlphaModes) {
+      writeAlphaModes(path);
+      return;
+    }
+    if (kind == FixtureKind::InvalidWeights || kind == FixtureKind::InvalidSkin ||
+        kind == FixtureKind::InvalidAnimationChannel) {
+      writeSkinErrorFixture(path, kind);
+      return;
+    }
     if (kind == FixtureKind::HardEdge) {
       writeHardEdge(path);
       return;
@@ -264,7 +274,7 @@ class GlbBuilder final {
            << R"({"attributes":{"POSITION":)" << extraAccessors_[3] << R"(,"NORMAL":)" << extraAccessors_[4]
            << R"(,"TEXCOORD_0":)" << extraAccessors_[5] << R"(},"indices":)" << extraAccessors_[6]
            << R"(,"material":1}]}],"nodes":[{"name":"mirrored-child","mesh":0,"translation":[)"
-           << (kind == FixtureKind::AlternateVersion ? 0.35f : 0.2f)
+           << 0.2f
            << R"(,-0.1,-3],"scale":[-1.25,0.75,1]}],"scenes":[{"nodes":[0]}],"scene":0)";
     } else {
       json << R"("scenes":[{"nodes":[]}],"scene":0)";
@@ -273,13 +283,6 @@ class GlbBuilder final {
     if (kind == FixtureKind::MissingUvBaseColor) {
       replaceOnce(jsonText, R"(,"TEXCOORD_0":2)", "");
       replaceOnce(jsonText, R"("normalTexture":{"index":2,"scale":0.5},)", "");
-    }
-    if (kind == FixtureKind::DefaultMaterial) {
-      replaceArray(jsonText, R"("materials":[)", R"(],"meshes":[)", "{}");
-      replaceOnce(jsonText, R"(,"material":0)", "");
-      replaceOnce(jsonText, R"(,"material":1)", R"(,"material":0)");
-    } else if (kind == FixtureKind::DoubleSided) {
-      replaceArray(jsonText, R"("materials":[)", R"(],"meshes":[)", R"({},{"doubleSided":true})");
     }
     if (kind == FixtureKind::InstancedParent) {
       replaceArray(jsonText, R"("nodes":[)", R"(],"scenes":[)",
@@ -340,6 +343,69 @@ class GlbBuilder final {
       json << '}';
     }
     json << "],";
+  }
+
+  void writeAlphaModes(const std::filesystem::path& path) {
+    const std::vector<float> positions{-0.35f, -0.35f, 0, 0.35f, -0.35f, 0, 0, 0.35f, 0};
+    const std::vector<std::uint16_t> indices{0, 1, 2};
+    const auto position = addAccessor(positions, 5126, "VEC3", 3, "[-0.35,-0.35,0]", "[0.35,0.35,0]");
+    const auto index = addAccessor(indices, 5123, "SCALAR", 3, {}, {}, 34963);
+    std::ostringstream json;
+    json << R"({"asset":{"version":"2.0","generator":"wyrm-alpha-mode-test"},)";
+    emitBufferData(json, binary_.size(), views_, accessors_);
+    json << R"("materials":[)"
+         << R"({"pbrMetallicRoughness":{"baseColorFactor":[1,0,0,0.1]},"emissiveFactor":[1,0,0],"alphaMode":"OPAQUE"},)"
+         << R"({"pbrMetallicRoughness":{"baseColorFactor":[0,1,0,0]},"emissiveFactor":[0,1,0],"alphaMode":"MASK","alphaCutoff":0.5},)"
+         << R"({"pbrMetallicRoughness":{"baseColorFactor":[0,0,1,0.5]},"emissiveFactor":[0,0,1],"alphaMode":"BLEND"},)"
+         << R"({"pbrMetallicRoughness":{"baseColorFactor":[1,1,1,1]},"emissiveFactor":[1,1,1]}],"meshes":[)";
+    for (std::uint32_t material = 0; material < 4; ++material) {
+      if (material) json << ',';
+      json << R"({"primitives":[{"attributes":{"POSITION":)" << position << R"(},"indices":)" << index
+           << R"(,"material":)" << material << R"(}]})";
+    }
+    json << R"(],"nodes":[)"
+         << R"({"name":"opaque","mesh":0,"translation":[-1,0,-3]},)"
+         << R"({"name":"mask","mesh":1,"translation":[0,0,-3]},)"
+         << R"({"name":"blend-receiver","mesh":3,"translation":[1.5,0,-3]},)"
+         << R"({"name":"blend","mesh":2,"translation":[1,0,-2]}],)"
+         << R"("scenes":[{"nodes":[0,1,2,3]}],"scene":0})";
+    writeGlbChunks(path, json.str(), binary_, true);
+  }
+
+  void writeSkinErrorFixture(const std::filesystem::path& path, FixtureKind kind) {
+    const std::vector<float> positions{-0.4f, -0.4f, 0, 0.4f, -0.4f, 0, 0, 0.4f, 0};
+    const std::vector<std::uint16_t> indices{0, 1, 2};
+    const std::vector<std::uint8_t> joints(12, 0);
+    const float invalidWeight = std::numeric_limits<float>::quiet_NaN();
+    const std::vector<float> weights{
+        kind == FixtureKind::InvalidWeights ? invalidWeight : 1.0f, 0, 0, 0,
+        1.0f, 0, 0, 0,
+        1.0f, 0, 0, 0,
+    };
+    const auto position = addAccessor(positions, 5126, "VEC3", 3);
+    const auto joint = addAccessor(joints, 5121, "VEC4", 3);
+    const auto weight = addAccessor(weights, 5126, "VEC4", 3);
+    const auto index = addAccessor(indices, 5123, "SCALAR", 3, {}, {}, 34963);
+    std::size_t input = 0;
+    std::size_t output = 0;
+    if (kind == FixtureKind::InvalidAnimationChannel) {
+      input = addAccessor(std::vector<float>{0, 1}, 5126, "SCALAR", 2);
+      output = addAccessor(std::vector<float>{0, 0, 0, 1, 0, 0}, 5126, "VEC3", 2);
+    }
+
+    std::ostringstream json;
+    json << R"({"asset":{"version":"2.0","generator":"wyrm-invalid-skin-test"},)";
+    emitBufferData(json, binary_.size(), views_, accessors_);
+    json << R"("meshes":[{"primitives":[{"attributes":{"POSITION":)" << position
+         << R"(,"JOINTS_0":)" << joint << R"(,"WEIGHTS_0":)" << weight << R"(},"indices":)"
+         << index << R"(}]}],"nodes":[{"name":"skinned-mesh","mesh":0,"skin":0},{"name":"joint"}],)"
+         << R"("skins":[{"joints":[)" << (kind == FixtureKind::InvalidSkin ? 99 : 1) << R"(]}],)";
+    if (kind == FixtureKind::InvalidAnimationChannel) {
+      json << R"("animations":[{"samplers":[{"input":)" << input << R"(,"output":)" << output
+           << R"(,"interpolation":"LINEAR"}],"channels":[{"sampler":0,"target":{"node":99,"path":"translation"}}]}],)";
+    }
+    json << R"("scenes":[{"nodes":[0,1]}],"scene":0})";
+    writeGlbChunks(path, json.str(), binary_, true);
   }
 
   void writeHardEdge(const std::filesystem::path& path) {

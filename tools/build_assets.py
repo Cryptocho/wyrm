@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""Build the Sun Archive GLBs from source in a clean Blender process.
-
-The launcher needs only Python's standard library. Paths are relative to the
-repository root. To edit one dial in place for a live reload, use
---component meridian --tick-width 0.036; omit --tick-width to restore it.
-"""
+"""Export the complete Sun Archive asset set from Blender in a clean process."""
 from __future__ import annotations
 
 import argparse
@@ -21,26 +16,16 @@ COMPONENTS = ("meridian", "orbits", "shrine", "arcade", "dressing")
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--blender", default="blender", help="Blender executable (default: blender on PATH)")
-    parser.add_argument("--output", required=True, type=Path, help="directory for component.glb files")
-    parser.add_argument("--component", choices=COMPONENTS, help="rebuild only this component (default: all)")
-    parser.add_argument("--tick-width", type=float,
-                        help="meridian tick width in metres, 0.010 to 0.045 (default: 0.023)")
+    parser.add_argument("--output", required=True, type=Path, help="directory for the exported GLB files")
     args = parser.parse_args()
-    if args.tick_width is None:
-        args.tick_width = 0.023
-    elif args.component not in (None, "meridian"):
-        parser.error("--tick-width only applies to meridian")
-    if not 0.010 <= args.tick_width <= 0.045:
-        parser.error("--tick-width must be between 0.010 and 0.045 metres")
     blender = shutil.which(str(args.blender))
     if not blender:
         parser.error(f"Blender executable not found: {args.blender!r} (install Blender or pass --blender PATH)")
 
     output = (ROOT / args.output).resolve()
-    names = (args.component,) if args.component else COMPONENTS
     try:
         output.mkdir(parents=True, exist_ok=True)
-        # Never write a partially exported file underneath a running viewer.
+        # Stage a complete export before replacing files in the output directory.
         with tempfile.TemporaryDirectory(prefix=".wyrm-", dir=output) as temp:
             stage = Path(temp)
             env = os.environ.copy()
@@ -48,17 +33,14 @@ def main() -> int:
                 env.pop(key, None)
             for key in ("CONFIG", "SCRIPTS", "EXTENSIONS", "DATAFILES"):
                 env["BLENDER_USER_" + key] = str(stage / key)
-            # Parallel tangent reduction can straddle Blender's glTF rounding
-            # boundary on smooth cloth. Keep this offline build single-threaded.
             env.update(PYTHONHASHSEED="0", OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
-            cmd = [Path(blender).absolute(), "--background", "--factory-startup", "--disable-autoexec",
-                   "--threads", "1",
-                   "--python-exit-code", "1", "--python", ROOT / "tools/blender/export.py", "--",
-                   stage, str(args.tick_width), *names]
-            result = subprocess.run(cmd, cwd=ROOT, env=env)
+            command = [Path(blender).absolute(), "--background", "--factory-startup", "--disable-autoexec",
+                       "--threads", "1", "--python-exit-code", "1",
+                       "--python", ROOT / "tools/blender/export.py", "--", stage]
+            result = subprocess.run(command, cwd=ROOT, env=env)
             if result.returncode:
-                parser.error(f"Blender failed building {', '.join(names)} (exit {result.returncode})")
-            files = [f"{name}.glb" for name in names]
+                parser.error(f"Blender failed exporting the Sun Archive (exit {result.returncode})")
+            files = [f"{name}.glb" for name in COMPONENTS]
             for filename in files:
                 if not (stage / filename).is_file():
                     parser.error(f"Blender did not produce {filename}")

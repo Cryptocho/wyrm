@@ -89,19 +89,21 @@ float3 stellarRadiance(FrameData frame, float3 d, float2 spherical) {
 }
 
 float3 skyPointGlow(FrameData frame, float3 direction) {
-    if (frame.debugFlags.y == 0) return 0.0;
+    if (frame.renderFlags.y == 0) return 0.0;
     float3 glow = 0.0;
-    for (uint i = 0; i < min(frame.pointLightCount, 4u); ++i) {
-        float radius = frame.pointGlowRadius[i];
+    [loop]
+    for (uint i = 0; i < frame.pointLightCount; ++i) {
+        PointLightData light = frame.pointLights[i];
+        float radius = light.glowRadius.x;
         if (radius <= 0.0) continue;
-        float3 cameraToLight = frame.pointPositionRange[i].xyz - frame.cameraPosition.xyz;
+        float3 cameraToLight = light.positionRange.xyz - frame.cameraPosition.xyz;
         float lightDepth = dot(cameraToLight, direction);
         if (lightDepth <= 0.0) continue;
         float closestDistance = length(cameraToLight - direction * lightDepth);
         float radialDistance = closestDistance / radius;
         float falloff = exp(-2.4 * radialDistance * radialDistance) / (1.0 + lightDepth * 0.025);
-        float strength = min(max(frame.pointColorIntensity[i].w, 0.0) * 0.02, 0.85);
-        glow += frame.pointColorIntensity[i].rgb * strength * falloff;
+        float strength = min(max(light.colorIntensity.w, 0.0) * 0.02, 0.85);
+        glow += light.colorIntensity.rgb * strength * falloff;
     }
     return glow;
 }
@@ -123,7 +125,7 @@ float4 sky_fragment(SkyOutput input) : SV_Target0 {
     }
     color += skyPointGlow(frame, direction);
 
-    if (frame.debugFlags.z != 0) {
+    if (frame.renderFlags.z != 0) {
         float density = frame.skyForwardFogDensity.w;
         float upper = max(direction.y, 0.0);
         float amount = 1.0 - exp(-density * 68.0 / (1.0 + 370.0 * upper * upper));

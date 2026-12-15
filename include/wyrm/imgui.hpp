@@ -46,6 +46,7 @@ class Overlay final {
   [[nodiscard]] bool beginWindow(std::string_view title);
   void endWindow();
   // Draws literal UTF-8 text (not a printf-style format string) in the active window.
+  // Uses the built-in bitmap font; characters outside its Latin repertoire use its fallback.
   void text(std::string_view utf8);
   // Adds a button to the active window and returns true on activation.
   [[nodiscard]] bool button(std::string_view label);

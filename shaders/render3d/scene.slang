@@ -4,12 +4,15 @@
 #include "shadow.slang"
 
 [[vk::push_constant]] ConstantBuffer<MeshPushConstants> pc;
+[[vk::push_constant]] ConstantBuffer<DebugLinePushConstants> linePc;
 
 struct VertexInput {
     [[vk::location(0)]] float3 position;
     [[vk::location(1)]] float3 normal;
     [[vk::location(2)]] float2 texCoord;
     [[vk::location(3)]] float4 tangent;
+    [[vk::location(4)]] uint4 joints;
+    [[vk::location(5)]] float4 weights;
 };
 
 struct VertexOutput {
@@ -18,22 +21,60 @@ struct VertexOutput {
     float3 worldNormal : TEXCOORD1;
     float2 texCoord : TEXCOORD2;
     float4 worldTangent : TEXCOORD3;
-    float4 shadowPosition : TEXCOORD4;
 };
+
+float4x4 skinMatrix(FrameData frame, ObjectData object, VertexInput input) {
+    float4x4 result = float4x4(0.0);
+    float totalWeight = 0.0;
+    [unroll]
+    for (uint influence = 0u; influence < 4u; ++influence) {
+        float weight = max(input.weights[influence], 0.0);
+        uint joint = input.joints[influence];
+        if (weight > 0.0 && joint < object.extraTextureIds.z) {
+            result += frame.jointMatrices[object.extraTextureIds.y + joint] * weight;
+            totalWeight += weight;
+        }
+    }
+    return totalWeight > 1.0e-6 ? result / totalWeight : float4x4(1.0);
+}
+
+float materialAlpha(FrameData frame, ObjectData object, float2 texCoord) {
+    float alpha = object.baseColor.a;
+    if (object.textureIds.x != 0xffffffffu) {
+        alpha *= kTextures2D[NonUniformResourceIndex(object.textureIds.x)].Sample(
+            kSamplers[NonUniformResourceIndex(frame.linearSampler)], texCoord).a;
+    }
+    return alpha;
+}
+
+bool discardMaterial(FrameData frame, ObjectData object, float2 texCoord) {
+    uint alphaMode = object.extraTextureIds.w;
+    if (alphaMode == 2u) return true;
+    if (alphaMode != 1u) return false;
+    return materialAlpha(frame, object, texCoord) < object.emissive.w;
+}
 
 [shader("vertex")]
 VertexOutput scene_vertex(VertexInput input) {
     FrameData frame = *pc.frame;
     ObjectData object = *pc.object;
-    float4 world = mul(object.model, float4(input.position, 1.0));
+    float4 localPosition = float4(input.position, 1.0);
+    float3 localNormal = input.normal;
+    float3 localTangent = input.tangent.xyz;
+    if (object.extraTextureIds.z != 0u) {
+        float4x4 skin = skinMatrix(frame, object, input);
+        localPosition = mul(skin, localPosition);
+        localNormal = mul((float3x3)skin, localNormal);
+        localTangent = mul((float3x3)skin, localTangent);
+    }
+    float4 world = mul(object.model, localPosition);
     VertexOutput output;
     output.position = mul(frame.viewProjection, world);
     output.worldPosition = world.xyz;
-    output.worldNormal = normalize(mul((float3x3)object.normalMatrix, input.normal));
-    float3 tangent = mul((float3x3)object.model, input.tangent.xyz);
+    output.worldNormal = normalize(mul((float3x3)object.normalMatrix, localNormal));
+    float3 tangent = mul((float3x3)object.model, localTangent);
     output.worldTangent = float4(tangent, input.tangent.w);
     output.texCoord = input.texCoord;
-    output.shadowPosition = mul(frame.lightViewProjection, world);
     return output;
 }
 
@@ -90,35 +131,31 @@ float sampleFullResolutionAo(FrameData frame, float2 fragmentPosition) {
 }
 
 float3 pointGlow(FrameData frame, float3 worldPosition) {
-    if (frame.debugFlags.y == 0) return 0.0;
+    if (frame.renderFlags.y == 0) return 0.0;
     float3 cameraToSurface = worldPosition - frame.cameraPosition.xyz;
     float surfaceDepth = length(cameraToSurface);
     float3 rayDirection = cameraToSurface / max(surfaceDepth, 1e-5);
     float3 glow = 0.0;
-    for (uint i = 0; i < min(frame.pointLightCount, 4u); ++i) {
-        float radius = frame.pointGlowRadius[i];
+    [loop]
+    for (uint i = 0; i < frame.pointLightCount; ++i) {
+        PointLightData light = frame.pointLights[i];
+        float radius = light.glowRadius.x;
         if (radius <= 0.0) continue;
-        float3 cameraToLight = frame.pointPositionRange[i].xyz - frame.cameraPosition.xyz;
+        float3 cameraToLight = light.positionRange.xyz - frame.cameraPosition.xyz;
         float lightDepth = dot(cameraToLight, rayDirection);
         // A visible opaque surface in front of the source blocks its halo.
         if (lightDepth <= 0.0 || surfaceDepth + max(radius * 0.08, 0.015) < lightDepth) continue;
         float closestDistance = length(cameraToLight - rayDirection * lightDepth);
         float radialDistance = closestDistance / radius;
         float falloff = exp(-2.4 * radialDistance * radialDistance) / (1.0 + lightDepth * 0.025);
-        float strength = min(max(frame.pointColorIntensity[i].w, 0.0) * 0.02, 0.85);
-        glow += frame.pointColorIntensity[i].rgb * strength * falloff;
+        float strength = min(max(light.colorIntensity.w, 0.0) * 0.02, 0.85);
+        glow += light.colorIntensity.rgb * strength * falloff;
     }
     return glow;
 }
 
-float linearizeDepth(FrameData frame, float depth) {
-    float nearPlane = max(frame.cameraPlanes.x, 1e-4);
-    float farPlane = max(frame.cameraPlanes.y, nearPlane + 1e-3);
-    return nearPlane * farPlane / max(farPlane - depth * (farPlane - nearPlane), 1e-5);
-}
-
-float4 sceneOutput(float3 color) {
-    return float4(max(color, 0.0), 1.0);
+float4 sceneOutput(float3 color, float alpha) {
+    return float4(max(color, 0.0), alpha);
 }
 
 
@@ -131,6 +168,7 @@ float4 scene_fragment(VertexOutput input, bool frontFace : SV_IsFrontFace) : SV_
         base *= kTextures2D[NonUniformResourceIndex(object.textureIds.x)].Sample(
             kSamplers[NonUniformResourceIndex(frame.linearSampler)], input.texCoord);
     }
+    if (object.extraTextureIds.w == 1u && base.a < object.emissive.w) discard;
     float3 albedo = max(base.rgb, 0.0);
     float metallic = saturate(object.materialFactors.x);
     float roughness = clamp(object.materialFactors.y, 0.045, 1.0);
@@ -146,22 +184,22 @@ float4 scene_fragment(VertexOutput input, bool frontFace : SV_IsFrontFace) : SV_
     float side = surfaceSide(object, frontFace);
     geometricNormal *= side;
     normal *= side;
-    uint debugView = frame.debugFlags.w;
-    if (debugView == 2u) return sceneOutput(normal * 0.5 + 0.5);
     float3 viewDirection = normalize(frame.cameraPosition.xyz - input.worldPosition);
     float3 directDirection = normalize(-frame.directionalDirectionIntensity.xyz);
     float shadow = surfaceShadowVisibility(frame, input.worldPosition, geometricNormal);
     float3 radiance = max(frame.directionalColor.rgb, 0.0) * max(frame.directionalDirectionIntensity.w, 0.0);
     float3 directLighting = evaluateDirectBrdf(normal, viewDirection, directDirection, albedo, metallic, roughness) * radiance * shadow;
 
-    for (uint i = 0; i < min(frame.pointLightCount, 4u); ++i) {
-        float3 toLight = frame.pointPositionRange[i].xyz - input.worldPosition;
+    [loop]
+    for (uint i = 0; i < frame.pointLightCount; ++i) {
+        PointLightData light = frame.pointLights[i];
+        float3 toLight = light.positionRange.xyz - input.worldPosition;
         float distanceToLight = length(toLight);
-        float range = max(frame.pointPositionRange[i].w, 0.001);
+        float range = max(light.positionRange.w, 0.001);
         float attenuation = pow(saturate(1.0 - distanceToLight / range), 2.0) /
                             max(distanceToLight * distanceToLight, 0.25);
-        float3 pointRadiance = max(frame.pointColorIntensity[i].rgb, 0.0) *
-                               max(frame.pointColorIntensity[i].w, 0.0) * attenuation;
+        float3 pointRadiance = max(light.colorIntensity.rgb, 0.0) *
+                               max(light.colorIntensity.w, 0.0) * attenuation;
         directLighting += evaluateDirectBrdf(normal, viewDirection, toLight / max(distanceToLight, 1e-5),
                                              albedo, metallic, roughness) * pointRadiance;
     }
@@ -183,21 +221,15 @@ float4 scene_fragment(VertexOutput input, bool frontFace : SV_IsFrontFace) : SV_
             kSamplers[NonUniformResourceIndex(frame.linearSampler)], input.texCoord).rgb;
     }
     float3 color = directLighting + indirectLighting + emission + pointGlow(frame, input.worldPosition);
-    if (frame.debugFlags.z != 0) {
+    if (frame.renderFlags.z != 0) {
         float distanceToCamera = length(frame.cameraPosition.xyz - input.worldPosition);
         float fogAmount = 1.0 - exp(-max(frame.environmentFogDensity.w, 0.0) * max(distanceToCamera - 4.0, 0.0));
         float3 haze = hazeRadiance(frame, -viewDirection, fogAmount);
         color = lerp(color, haze, saturate(fogAmount));
     }
 
-    if (debugView == 3u) return sceneOutput(roughness.xxx);
-    if (debugView == 4u) return sceneOutput((linearizeDepth(frame, input.position.z) / max(frame.cameraPlanes.y, 1e-3)).xxx);
-    if (debugView == 5u) return sceneOutput(shadow.xxx);
-    if (debugView == 6u) return sceneOutput(globalAo.xxx);
-    if (debugView == 8u) return sceneOutput(metallic.xxx);
-    if (debugView == 9u) return sceneOutput(albedo);
-    // Final and linear debug values remain linear HDR for the shared tone/output stage.
-    return sceneOutput(color);
+    float alpha = object.extraTextureIds.w == 2u ? saturate(base.a) : 1.0;
+    return sceneOutput(color, alpha);
 }
 
 struct PrepassOutput {
@@ -212,12 +244,21 @@ struct PrepassOutput {
 PrepassOutput prepass_vertex(VertexInput input) {
     FrameData frame = *pc.frame;
     ObjectData object = *pc.object;
-    float4 world = mul(object.model, float4(input.position, 1.0));
+    float4 localPosition = float4(input.position, 1.0);
+    float3 localNormal = input.normal;
+    float3 localTangent = input.tangent.xyz;
+    if (object.extraTextureIds.z != 0u) {
+        float4x4 skin = skinMatrix(frame, object, input);
+        localPosition = mul(skin, localPosition);
+        localNormal = mul((float3x3)skin, localNormal);
+        localTangent = mul((float3x3)skin, localTangent);
+    }
+    float4 world = mul(object.model, localPosition);
     PrepassOutput output;
     output.position = mul(frame.viewProjection, world);
     output.worldPosition = world.xyz;
-    output.worldNormal = normalize(mul((float3x3)object.normalMatrix, input.normal));
-    output.worldTangent = float4(mul((float3x3)object.model, input.tangent.xyz), input.tangent.w);
+    output.worldNormal = normalize(mul((float3x3)object.normalMatrix, localNormal));
+    output.worldTangent = float4(mul((float3x3)object.model, localTangent), input.tangent.w);
     output.texCoord = input.texCoord;
     return output;
 }
@@ -226,6 +267,7 @@ PrepassOutput prepass_vertex(VertexInput input) {
 float4 prepass_fragment(PrepassOutput input, bool frontFace : SV_IsFrontFace) : SV_Target0 {
     FrameData frame = *pc.frame;
     ObjectData object = *pc.object;
+    if (discardMaterial(frame, object, input.texCoord)) discard;
     float roughness = clamp(object.materialFactors.y, 0.045, 1.0);
     if (object.textureIds.y != 0xffffffffu) {
         float4 mr = kTextures2D[NonUniformResourceIndex(object.textureIds.y)].Sample(
@@ -238,14 +280,57 @@ float4 prepass_fragment(PrepassOutput input, bool frontFace : SV_IsFrontFace) : 
     surface.worldNormal = input.worldNormal;
     surface.texCoord = input.texCoord;
     surface.worldTangent = input.worldTangent;
-    surface.shadowPosition = 0.0;
     float3 normal = applyNormalMap(frame, object, surface, normalize(input.worldNormal));
     return float4(normal * surfaceSide(object, frontFace), roughness);
 }
 
+struct ShadowVertexOutput {
+    float4 position : SV_Position;
+    float2 texCoord : TEXCOORD0;
+};
+
 [shader("vertex")]
-float4 shadowVertexMain([[vk::location(0)]] float3 position) : SV_Position {
+ShadowVertexOutput shadowVertexMain(VertexInput input) {
     FrameData frame = *pc.frame;
     ObjectData object = *pc.object;
-    return mul(frame.lightViewProjection, mul(object.model, float4(position, 1.0)));
+    ShadowVertexOutput output;
+    uint cascade = min(pc.shadowCascadeIndex, 3u);
+    float4 localPosition = float4(input.position, 1.0);
+    if (object.extraTextureIds.z != 0u) {
+        localPosition = mul(skinMatrix(frame, object, input), localPosition);
+    }
+    output.position = mul(frame.lightViewProjection[cascade], mul(object.model, localPosition));
+    output.texCoord = input.texCoord;
+    return output;
+}
+
+[shader("fragment")]
+void shadow_fragment(ShadowVertexOutput input) {
+    FrameData frame = *pc.frame;
+    ObjectData object = *pc.object;
+    if (discardMaterial(frame, object, input.texCoord)) discard;
+}
+
+struct DebugLineInput {
+    [[vk::location(0)]] float3 position;
+    [[vk::location(1)]] float4 color;
+};
+
+struct DebugLineOutput {
+    float4 position : SV_Position;
+    float4 color : TEXCOORD0;
+};
+
+[shader("vertex")]
+DebugLineOutput debugLineVertex(DebugLineInput input) {
+    FrameData frame = *linePc.frame;
+    DebugLineOutput output;
+    output.position = mul(frame.viewProjection, float4(input.position, 1.0));
+    output.color = input.color;
+    return output;
+}
+
+[shader("fragment")]
+float4 debugLineFragment(DebugLineOutput input) : SV_Target0 {
+    return float4(max(input.color.rgb, 0.0), saturate(input.color.a));
 }
