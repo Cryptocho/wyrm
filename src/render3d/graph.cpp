@@ -1,9 +1,7 @@
 #include "graph.hpp"
 
 #include <cstdint>
-#include <functional>
 #include <optional>
-#include <queue>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -61,51 +59,6 @@ std::string resourceLabel(const Resource& resource) {
 
 std::string passLabel(const Pass& pass) {
   return "'" + pass.desc.name + "' (" + std::to_string(pass.id.value) + ")";
-}
-
-void appendJsonString(std::ostringstream& output, std::string_view value) {
-  constexpr char hex[] = "0123456789abcdef";
-  output << '\"';
-  for (const char raw : value) {
-    const auto byte = static_cast<unsigned char>(raw);
-    switch (byte) {
-      case '\"': output << "\\\""; break;
-      case '\\': output << "\\\\"; break;
-      case '\b': output << "\\b"; break;
-      case '\f': output << "\\f"; break;
-      case '\n': output << "\\n"; break;
-      case '\r': output << "\\r"; break;
-      case '\t': output << "\\t"; break;
-      default:
-        if (byte < 0x20U) {
-          output << "\\u00" << hex[byte >> 4U] << hex[byte & 0x0fU];
-        } else {
-          output << raw;
-        }
-        break;
-    }
-  }
-  output << '\"';
-}
-
-void appendUsageJson(std::ostringstream& output, Usage usage) {
-  output << '[';
-  bool first = true;
-  const auto append = [&](Usage flag, std::string_view name) {
-    if (hasUsage(usage, flag)) {
-      if (!first) {
-        output << ',';
-      }
-      first = false;
-      appendJsonString(output, name);
-    }
-  };
-  append(Usage::Sampled, "sampled");
-  append(Usage::ColorAttachment, "color-attachment");
-  append(Usage::DepthAttachment, "depth-attachment");
-  append(Usage::TransferSource, "transfer-source");
-  append(Usage::TransferDestination, "transfer-destination");
-  output << ']';
 }
 
 void validateResource(const Resource& resource) {
@@ -239,18 +192,10 @@ ExecutionPlan Graph::compile() const {
   }
 
   ExecutionPlan result;
-  result.dependencies.resize(passes_.size());
-  std::vector<std::set<std::uint32_t>> outgoing(passes_.size());
-  std::vector<std::size_t> indegree(passes_.size(), 0);
-  const auto addDependency = [&](PassId from, PassId to) {
-    if (from == to) {
-      fail("pass " + passLabel(passes_[to.value]) + " depends on itself");
-    }
-    if (outgoing[from.value].insert(to.value).second) {
-      ++indegree[to.value];
-      result.dependencies[to.value].push_back(from);
-    }
-  };
+  result.order.reserve(passes_.size());
+  for (const auto& pass : passes_) {
+    result.order.push_back(pass.id);
+  }
 
   for (const auto& pass : passes_) {
     std::set<std::uint32_t> usedInPass;
@@ -298,7 +243,10 @@ ExecutionPlan Graph::compile() const {
         if (source == pass.id) {
           fail("pass " + passLabel(pass) + " reads and writes resource " + resourceLabel(resource));
         }
-        addDependency(source, pass.id);
+        if (source.value > pass.id.value) {
+          fail("pass " + passLabel(pass) + " reads resource " + resourceLabel(resource) +
+               " before producer " + passLabel(passes_[source.value]));
+        }
       } else if (!resource.desc.external) {
         fail("pass " + passLabel(pass) + " reads resource " + resourceLabel(resource) +
              " without a producer or external import");
@@ -312,101 +260,55 @@ ExecutionPlan Graph::compile() const {
       }
       checkAttachmentExtent(resource);
     }
-
-    std::set<std::uint32_t> explicitDependencies;
-    for (const PassId dependency : pass.desc.after) {
-      if (!dependency.valid() || dependency.value >= passes_.size()) {
-        fail("pass " + passLabel(pass) + " depends on an unknown pass ID");
-      }
-      if (!explicitDependencies.insert(dependency.value).second) {
-        fail("pass " + passLabel(pass) + " repeats an explicit dependency");
-      }
-      addDependency(dependency, pass.id);
-    }
   }
 
-  std::priority_queue<std::uint32_t, std::vector<std::uint32_t>, std::greater<>> ready;
-  for (std::uint32_t i = 0; i < passes_.size(); ++i) {
-    if (indegree[i] == 0) {
-      ready.push(i);
-    }
-  }
-  while (!ready.empty()) {
-    const std::uint32_t index = ready.top();
-    ready.pop();
-    result.order.push_back(PassId{index});
-    for (const std::uint32_t next : outgoing[index]) {
-      if (--indegree[next] == 0) {
-        ready.push(next);
-      }
-    }
-  }
-  if (result.order.size() != passes_.size()) {
-    std::string cyclePasses;
-    for (std::uint32_t i = 0; i < passes_.size(); ++i) {
-      if (indegree[i] != 0) {
-        if (!cyclePasses.empty()) {
-          cyclePasses += ", ";
-        }
-        cyclePasses += passLabel(passes_[i]);
-      }
-    }
-    fail("dependency cycle among " + cyclePasses);
-  }
-
-  std::ostringstream dump;
-  dump << "{\"passes\":[";
-  for (std::size_t orderIndex = 0; orderIndex < result.order.size(); ++orderIndex) {
-    if (orderIndex != 0) {
-      dump << ',';
-    }
-    const auto& pass = passes_[result.order[orderIndex].value];
-    dump << "{\"label\":";
-    appendJsonString(dump, pass.desc.name);
-    dump << ",\"op\":";
-    appendJsonString(dump, toString(pass.desc.op));
-    dump << ",\"reads\":[";
-    for (std::size_t i = 0; i < pass.desc.reads.size(); ++i) {
-      if (i != 0) {
-        dump << ',';
-      }
-      const auto& read = pass.desc.reads[i];
-      dump << "{\"resource\":" << read.resource.value << ",\"access\":";
-      appendJsonString(dump, toString(read.access));
-      dump << '}';
-    }
-    dump << "],\"writes\":[";
-    for (std::size_t i = 0; i < pass.desc.writes.size(); ++i) {
-      if (i != 0) {
-        dump << ',';
-      }
-      const auto& write = pass.desc.writes[i];
-      dump << "{\"resource\":" << write.resource.value << ",\"access\":";
-      appendJsonString(dump, toString(write.access));
-      dump << '}';
-    }
-    dump << "]}";
-  }
-  dump << "],\"resources\":[";
-  for (std::size_t i = 0; i < resources_.size(); ++i) {
-    if (i != 0) {
-      dump << ',';
-    }
-    const auto& resource = resources_[i];
-    dump << "{\"id\":" << resource.id.value << ",\"name\":";
-    appendJsonString(dump, resource.desc.name);
-    dump << ",\"extent\":[" << resource.desc.extent.width << ',' << resource.desc.extent.height
-         << "],\"format\":";
-    appendJsonString(dump, toString(resource.desc.format));
-    dump << ",\"transfer\":";
-    appendJsonString(dump, toString(resource.desc.transfer));
-    dump << ",\"usage\":";
-    appendUsageJson(dump, resource.desc.usage);
-    dump << '}';
-  }
-  dump << "]}";
-  result.dumpText = dump.str();
   return result;
+}
+
+std::string Graph::dump() const {
+  std::ostringstream dump;
+  const auto appendResource = [&](ResourceId id) {
+    if (!id.valid() || id.value >= resources_.size()) {
+      dump << "<invalid resource>";
+      return;
+    }
+    const auto& resource = resources_[id.value];
+    dump << resource.desc.name << '[' << resource.desc.extent.width << 'x'
+         << resource.desc.extent.height << ' ' << toString(resource.desc.format) << ']';
+  };
+  for (std::size_t passIndex = 0; passIndex < passes_.size(); ++passIndex) {
+    if (passIndex != 0) {
+      dump << '\n';
+    }
+    const auto& pass = passes_[passIndex];
+    dump << pass.desc.name << ':';
+    if (pass.desc.op == Op::BloomDown || pass.desc.op == Op::BloomUp) {
+      dump << " level " << pass.desc.level << ':';
+    }
+    dump << ' ';
+    if (pass.desc.reads.empty()) {
+      dump << "(no inputs)";
+    } else {
+      for (std::size_t i = 0; i < pass.desc.reads.size(); ++i) {
+        if (i != 0) {
+          dump << ", ";
+        }
+        appendResource(pass.desc.reads[i].resource);
+      }
+    }
+    dump << " -> ";
+    if (pass.desc.writes.empty()) {
+      dump << "(no outputs)";
+    } else {
+      for (std::size_t i = 0; i < pass.desc.writes.size(); ++i) {
+        if (i != 0) {
+          dump << ", ";
+        }
+        appendResource(pass.desc.writes[i].resource);
+      }
+    }
+  }
+  return dump.str();
 }
 
 std::string_view toString(Format value) {
@@ -418,61 +320,6 @@ std::string_view toString(Format value) {
     case Format::D32Float: return "D32_SFLOAT";
   }
   return "unknown-format";
-}
-
-std::string_view toString(Transfer value) {
-  switch (value) {
-    case Transfer::Data: return "data";
-    case Transfer::Linear: return "linear";
-    case Transfer::SRGB: return "srgb-encoded";
-  }
-  return "unknown-transfer";
-}
-
-std::string_view toString(Usage value) {
-  switch (value) {
-    case Usage::None: return "none";
-    case Usage::Sampled: return "sampled";
-    case Usage::ColorAttachment: return "color-attachment";
-    case Usage::DepthAttachment: return "depth-attachment";
-    case Usage::TransferSource: return "transfer-source";
-    case Usage::TransferDestination: return "transfer-destination";
-  }
-  return "combined-usage";
-}
-
-std::string_view toString(Op value) {
-  switch (value) {
-    case Op::Shadow: return "shadow";
-    case Op::Prepass: return "prepass";
-    case Op::AO: return "ao";
-    case Op::AODenoise: return "ao-denoise";
-    case Op::SkyOpaque: return "sky-opaque";
-    case Op::Scatter: return "scatter";
-    case Op::ScatterComposite: return "scatter-composite";
-    case Op::BloomDown: return "bloom-down";
-    case Op::BloomUp: return "bloom-up";
-    case Op::ToneMap: return "tone-map";
-    case Op::FXAA: return "fxaa";
-  }
-  return "unknown-op";
-}
-
-std::string_view toString(ReadAccess value) {
-  switch (value) {
-    case ReadAccess::Sampled: return "sampled";
-    case ReadAccess::ColorAttachment: return "color-load";
-    case ReadAccess::DepthAttachment: return "depth-load";
-  }
-  return "unknown-read";
-}
-
-std::string_view toString(WriteAccess value) {
-  switch (value) {
-    case WriteAccess::ColorAttachment: return "color-attachment";
-    case WriteAccess::DepthAttachment: return "depth-attachment";
-  }
-  return "unknown-write";
 }
 
 }  // namespace wyrm::render3d::graph

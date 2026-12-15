@@ -21,10 +21,8 @@ struct CommandLine final {
   std::string camera = "hero";
   std::uint32_t frames = 1;
   std::uint32_t frame = 0;
-  std::uint32_t width = 1280;
-  std::uint32_t height = 720;
-  bool widthExplicit = false;
-  bool heightExplicit = false;
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
   bool cameraExplicit = false;
   bool framesSpecified = false;
   bool headless = false;
@@ -60,7 +58,8 @@ inline std::uint32_t parseUnsigned(std::string_view value, std::string_view opti
   return parsed;
 }
 
-inline CommandLine parseCommandLine(int argc, char** argv, std::string_view defaultScene) {
+inline CommandLine parseCommandLine(int argc, char** argv, std::string_view defaultScene,
+                                    bool desktop = false) {
   CommandLine options;
   options.scene = defaultScene;
   bool validationDisabledExplicit = false;
@@ -78,6 +77,8 @@ inline CommandLine parseCommandLine(int argc, char** argv, std::string_view defa
   for (int index = 1; index < argc; ++index) {
     const std::string_view argument(argv[index]);
     if (argument == "--headless") {
+      if (!has3DRenderer || desktop)
+        throw std::invalid_argument("--headless is only available to offscreen 3D examples");
       options.headless = true;
     } else if (argument == "--validation") {
       options.validation = true;
@@ -89,23 +90,27 @@ inline CommandLine parseCommandLine(int argc, char** argv, std::string_view defa
       requireRendererSettings(argument);
       options.validationSync = true;
     } else if (argument == "--stats") {
+      requireRendererSettings(argument);
       options.stats = true;
     } else if (argument == "--play-path") {
+      requireRendererSettings(argument);
       options.playPath = true;
     } else if (argument == "--frames") {
       options.frames = parseUnsigned(valueFor(index, argument), argument);
       options.framesSpecified = true;
     } else if (argument == "--frame") {
+      requireRendererSettings(argument);
       options.frame = parseUnsigned(valueFor(index, argument), argument, true);
     } else if (argument == "--width") {
+      requireRendererSettings(argument);
       options.width = parseUnsigned(valueFor(index, argument), argument);
-      options.widthExplicit = true;
     } else if (argument == "--height") {
+      requireRendererSettings(argument);
       options.height = parseUnsigned(valueFor(index, argument), argument);
-      options.heightExplicit = true;
     } else if (argument == "--scene") {
       options.scene = valueFor(index, argument);
     } else if (argument == "--camera") {
+      requireRendererSettings(argument);
       options.camera = valueFor(index, argument);
       options.cameraExplicit = true;
     } else if (argument == "--assets") {
@@ -123,6 +128,8 @@ inline CommandLine parseCommandLine(int argc, char** argv, std::string_view defa
     } else if (argument == "--screenshot") {
       options.screenshot = valueFor(index, argument);
     } else if (argument == "--sequence-dir") {
+      requireRendererSettings(argument);
+      if (desktop) throw std::invalid_argument("--sequence-dir is only available to offscreen examples");
       options.sequenceDir = valueFor(index, argument);
     } else if (argument == "--debug") {
       requireRendererSettings(argument);
@@ -142,17 +149,26 @@ inline CommandLine parseCommandLine(int argc, char** argv, std::string_view defa
         throw std::invalid_argument("--exposure must be a finite number of EV");
       options.exposure = exposure;
     } else if (argument == "--help" || argument == "-h") {
-      std::cout << argv[0] << " [--scene " << defaultScene << "] [--camera hero|detail|ground|reverse|path]"
-                << " [--frame N] [--width W --height H] [--frames N] [--screenshot PNG]"
-                << " [--sequence-dir DIR] [--play-path] [--stats]"
-                << " [--assets DIR [--component NAME]] [--reload /path/NAME.glb]";
-      if (has3DRenderer) std::cout << " [--validation-sync]";
-      std::cout << " [--validation|--no-validation]\n"
-                << "Offscreen examples render a still frame by default; desktop runs until the window closes.\n";
-      if (has3DRenderer)
-        std::cout << "3D render settings: [--debug final|linear|normal|roughness|depth|shadow|ao|bloom|metallic|albedo]"
+      std::cout << argv[0] << " [--scene " << defaultScene << "] [--frames N] [--screenshot PNG]"
+                << " [--validation|--no-validation]\n";
+      if (has3DRenderer) {
+        std::cout << "3D options: [--camera hero|detail|ground|reverse|path] [--frame N]"
+                  << " [--width W --height H] [--play-path] [--stats]";
+        if (!desktop) std::cout << " [--headless] [--sequence-dir DIR]";
+#ifdef WYRM_WITH_ASSETS
+        std::cout << " [--assets DIR [--component NAME]] [--reload /path/NAME.glb]";
+#endif
+        std::cout << " [--validation-sync]\n"
+                  << "Render settings: [--debug final|linear|normal|roughness|depth|shadow|ao|bloom|metallic|albedo]"
                   << " [--disable EFFECT] [--enable EFFECT] [--exposure EV]"
                   << " (EFFECT: ibl|ao|volume|bloom|aa|point-glow|fog)\n";
+        if (desktop)
+          std::cout << "Desktop runs until the window closes unless --frames or --play-path is specified.\n";
+        else
+          std::cout << "Offscreen examples render a still frame by default.\n";
+      } else {
+        std::cout << "Skyline renders offscreen; available options are --frames, --screenshot, and validation.\n";
+      }
       std::exit(EXIT_SUCCESS);
     } else {
       throw std::invalid_argument("unknown argument: " + std::string(argument));
@@ -197,8 +213,6 @@ inline CommandLine parseCommandLine(int argc, char** argv, std::string_view defa
   if (!options.assets.empty())
     throw std::invalid_argument("asset replacement requires a build configured with WYRM_BUILD_ASSETS=ON");
 #endif
-  if (options.width == 0 || options.height == 0)
-    throw std::invalid_argument("--width and --height must be positive");
   if (options.camera == "path" && options.frame >= pathFrames)
     throw std::invalid_argument("--frame must be in [0, 479] for the camera path");
   return options;

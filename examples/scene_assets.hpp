@@ -34,12 +34,6 @@ struct SceneSetup final {
   std::optional<SceneAssetRuntime> assets;
 };
 
-struct ReloadResult final {
-  std::filesystem::path path;
-  bool committed = false;
-  std::string error;
-};
-
 inline std::filesystem::path logicalAssetPath(const std::filesystem::path& source) {
   return (source.is_absolute() ? source : std::filesystem::absolute(source)).lexically_normal();
 }
@@ -103,8 +97,7 @@ inline SceneSetup makeSceneWithAssets(const std::filesystem::path& assetsDirecto
 }
 
 inline void prepareSceneObjects(SceneSetup& setup, render3d::Renderer& renderer,
-                                std::optional<std::size_t> replacementIndex = std::nullopt,
-                                const std::vector<render3d::SceneObject>* replacementObjects = nullptr) {
+                                const SceneAssetComponent* replacement = nullptr) {
   if (!setup.assets) return;
   const auto& runtime = *setup.assets;
   wyrm::Scene candidate;
@@ -112,17 +105,17 @@ inline void prepareSceneObjects(SceneSetup& setup, render3d::Renderer& renderer,
   candidate.lighting = setup.scene.lighting;
   candidate.sky = setup.scene.sky;
   std::size_t objectCount = runtime.proceduralObjects.size();
-  for (std::size_t index = 0; index < runtime.components.size(); ++index)
-    objectCount += (replacementIndex == index && replacementObjects)
-                       ? replacementObjects->size()
-                       : runtime.components[index].objects.size();
+  for (const auto& component : runtime.components)
+    objectCount += replacement && component.component == replacement->component
+                       ? replacement->objects.size()
+                       : component.objects.size();
   candidate.objects.reserve(objectCount);
   candidate.objects.insert(candidate.objects.end(), runtime.proceduralObjects.begin(),
                            runtime.proceduralObjects.end());
-  for (std::size_t index = 0; index < runtime.components.size(); ++index) {
-    const auto& objects = replacementIndex == index && replacementObjects
-                              ? *replacementObjects
-                              : runtime.components[index].objects;
+  for (const auto& component : runtime.components) {
+    const auto& objects = replacement && component.component == replacement->component
+                              ? replacement->objects
+                              : component.objects;
     candidate.objects.insert(candidate.objects.end(), objects.begin(), objects.end());
   }
   renderer.prepareScene(candidate);
@@ -145,8 +138,7 @@ inline bool reloadSceneComponent(SceneSetup& setup, render3d::Renderer& renderer
   }
   try {
     auto replacement = loadSceneComponent(component, source);
-    const auto index = static_cast<std::size_t>(found - runtime.components.begin());
-    prepareSceneObjects(setup, renderer, index, &replacement.objects);
+    prepareSceneObjects(setup, renderer, &replacement);
     found->objects.swap(replacement.objects);
     found->path.swap(replacement.path);
     if (error) error->clear();
@@ -160,55 +152,28 @@ inline bool reloadSceneComponent(SceneSetup& setup, render3d::Renderer& renderer
   }
 }
 
-inline std::vector<ReloadResult> reloadSceneComponents(
-    SceneSetup& setup, render3d::Renderer& renderer,
-    const std::vector<std::filesystem::path>& paths) {
-  std::vector<ReloadResult> results;
-  results.reserve(paths.size());
-  for (const auto& path : paths) {
-    ReloadResult result;
-    result.path = path;
-    result.committed = reloadSceneComponent(setup, renderer, path, &result.error);
-    results.push_back(std::move(result));
-  }
-  return results;
+inline void reloadSceneComponentAndReport(SceneSetup& setup, render3d::Renderer& renderer,
+                                          const std::filesystem::path& path) {
+  std::string error;
+  if (!reloadSceneComponent(setup, renderer, path, &error))
+    std::cerr << "Reload failed; keeping the current component (" << path << "): " << error << '\n';
 }
 
-inline std::vector<std::filesystem::path> desktopReloadTargets(
-    const SceneAssetRuntime& runtime, const std::vector<std::filesystem::path>& configured) {
-  std::vector<std::filesystem::path> targets;
-  targets.reserve(runtime.components.size());
-  for (const auto& component : runtime.components) {
+inline void reloadSceneComponentsAndReport(SceneSetup& setup, render3d::Renderer& renderer,
+                                           const std::vector<std::filesystem::path>& paths) {
+  for (const auto& path : paths) reloadSceneComponentAndReport(setup, renderer, path);
+}
+
+inline void reloadDesktopComponentsAndReport(
+    SceneSetup& setup, render3d::Renderer& renderer,
+    const std::vector<std::filesystem::path>& configured) {
+  if (!setup.assets) return;
+  for (const auto& component : setup.assets->components) {
     const std::filesystem::path* selected = configured.empty() ? &component.path : nullptr;
     for (const auto& path : configured)
       if (path.stem() == component.component) selected = &path;
-    if (selected) targets.push_back(*selected);
+    if (selected) reloadSceneComponentAndReport(setup, renderer, *selected);
   }
-  return targets;
-}
-
-inline bool shouldReloadOnRisingEdge(bool isDown, bool& wasDown) noexcept {
-  const bool risingEdge = isDown && !wasDown;
-  wasDown = isDown;
-  return risingEdge;
-}
-
-inline void reportReloadResults(const std::vector<ReloadResult>& results) {
-  for (const auto& result : results)
-    if (!result.committed)
-      std::cerr << "Reload failed; keeping the current component (" << result.path << "): "
-                << result.error << '\n';
-}
-
-inline std::vector<ReloadResult> initializeSceneAssets(
-    SceneSetup& setup, render3d::Renderer& renderer,
-    const std::vector<std::filesystem::path>& initialReloads = {}) {
-  if (!setup.assets) {
-    if (!initialReloads.empty()) throw std::invalid_argument("--reload requires --assets");
-    return {};
-  }
-  prepareSceneObjects(setup, renderer);
-  return reloadSceneComponents(setup, renderer, initialReloads);
 }
 
 }  // namespace wyrm::examples

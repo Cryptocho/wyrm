@@ -109,8 +109,7 @@ endfunction()
 add_library(wyrm_graphics STATIC
   "${_WYRM_SOURCE_DIR}/src/graphics/device.cpp"
   "${_WYRM_SOURCE_DIR}/src/graphics/shader_loader.cpp"
-  "${_WYRM_SOURCE_DIR}/src/graphics/png_writer.cpp"
-  "${_WYRM_SOURCE_DIR}/src/metrics/recorder.cpp")
+  "${_WYRM_SOURCE_DIR}/src/graphics/png_writer.cpp")
 add_library(wyrm::graphics ALIAS wyrm_graphics)
 target_link_libraries(wyrm_graphics PUBLIC wyrm::core)
 wyrm_add_render_module(wyrm_graphics)

@@ -10,8 +10,8 @@ namespace wyrm::render3d::gpu {
 
 inline constexpr std::uint32_t kNoTexture = std::numeric_limits<std::uint32_t>::max();
 
-// Mirrors shaders/render3d/common.slang. The 512-byte legacy prefix is fixed;
-// all shader booleans and enums are uint32_t so no host bool enters the GPU ABI.
+// Mirrors shaders/render3d/common.slang. Shader booleans and enums use
+// uint32_t so no host bool enters the GPU ABI.
 struct alignas(16) FrameData final {
   glm::mat4 viewProjection{1.0f};
   glm::mat4 lightViewProjection{1.0f};
@@ -26,8 +26,6 @@ struct alignas(16) FrameData final {
   std::uint32_t shadowTexture = kNoTexture;
   std::uint32_t linearSampler = 0;
   std::uint32_t shadowMapSize = 1;
-  glm::vec4 environmentZenith{};
-  glm::vec4 environmentHorizon{};
   glm::vec4 environmentFogDensity{};
   glm::vec4 skyRightTanHalfFov{};
   glm::vec4 skyUpAspect{};
@@ -35,7 +33,6 @@ struct alignas(16) FrameData final {
   glm::vec4 skyZenithStarDensity{};
   glm::vec4 skyHorizonStarScale{};
   glm::vec4 skyStarColor{};
-  glm::vec4 skyFogColor{};
 
   glm::mat4 inverseViewProjection{1.0f};
   glm::uvec4 iblTextureIds{kNoTexture};
@@ -45,7 +42,7 @@ struct alignas(16) FrameData final {
   glm::uvec4 effectFlags{};
   // {aa, pointGlow, fog, DebugView ordinal}
   glm::uvec4 debugFlags{};
-  // {exposure EV, ToneMap ordinal, legacy display output (0/1), reserved}
+  // {exposure EV, ToneMap ordinal, reserved, reserved}
   glm::vec4 outputParams{};
   // {near, far, width, height}
   glm::vec4 cameraPlanes{};
@@ -98,14 +95,14 @@ enum class FullscreenOp : std::uint32_t {
   AODenoise = 7,
 };
 
-static_assert(sizeof(FrameData) == 736);
-static_assert(offsetof(FrameData, inverseViewProjection) == 512);
-static_assert(offsetof(FrameData, iblTextureIds) == 576);
-static_assert(offsetof(FrameData, effectFlags) == 608);
-static_assert(offsetof(FrameData, cameraPlanes) == 656);
-static_assert(offsetof(FrameData, bloomParameters) == 672);
-static_assert(offsetof(FrameData, volumeParameters) == 704);
-static_assert(offsetof(FrameData, screenTextureIds) == 720);
+static_assert(sizeof(FrameData) == 688);
+static_assert(offsetof(FrameData, inverseViewProjection) == 464);
+static_assert(offsetof(FrameData, iblTextureIds) == 528);
+static_assert(offsetof(FrameData, effectFlags) == 560);
+static_assert(offsetof(FrameData, cameraPlanes) == 608);
+static_assert(offsetof(FrameData, bloomParameters) == 624);
+static_assert(offsetof(FrameData, volumeParameters) == 656);
+static_assert(offsetof(FrameData, screenTextureIds) == 672);
 static_assert(sizeof(ObjectData) == 208);
 static_assert(offsetof(ObjectData, extraTextureIds) == 192);
 static_assert(sizeof(MeshPushConstants) == 16);

@@ -3,6 +3,7 @@
 #include "cli.hpp"
 #include <wyrm/render3d.hpp>
 
+#include <iostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -27,6 +28,7 @@ inline wyrm::render3d::DebugView debugView(std::string_view name) {
 inline void applyRenderSettings(wyrm::render3d::Renderer& renderer, const CommandLine& options) {
   auto settings = renderer.settings();
   settings.debugView = debugView(options.debug);
+  settings.gpuTimings = options.stats;
   settings.exposureEV = options.exposure.value_or(-0.75f);
   const auto toggle = [&](const std::string& effect, bool enabled) {
     if (effect == "ibl") settings.ibl = enabled;
@@ -41,6 +43,14 @@ inline void applyRenderSettings(wyrm::render3d::Renderer& renderer, const Comman
   for (const auto& effect : options.disableEffects) toggle(effect, false);
   for (const auto& effect : options.enableEffects) toggle(effect, true);
   renderer.setSettings(settings);
+}
+
+inline void printGpuTimings(wyrm::render3d::Renderer& renderer) {
+  const auto timings = renderer.lastGpuTimings();
+  if (timings.empty()) return;
+  std::cout << "GPU pass timing:\n";
+  for (const auto& timing : timings)
+    std::cout << "  " << timing.name << ": " << timing.milliseconds << " ms\n";
 }
 
 }  // namespace wyrm::examples

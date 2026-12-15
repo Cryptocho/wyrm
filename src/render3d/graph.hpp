@@ -97,7 +97,7 @@ struct PassDesc final {
   Op op = Op::SkyOpaque;
   std::vector<ResourceRead> reads;
   std::vector<ResourceWrite> writes;
-  std::vector<PassId> after;
+  std::uint32_t level = 0;
 };
 
 struct Pass final {
@@ -106,12 +106,7 @@ struct Pass final {
 };
 
 struct ExecutionPlan final {
-  // Dependencies are indexed by the original PassId value.
   std::vector<PassId> order;
-  std::vector<std::vector<PassId>> dependencies;
-  std::string dumpText;
-
-  [[nodiscard]] const std::string& dump() const noexcept { return dumpText; }
 };
 
 class Graph final {
@@ -125,7 +120,7 @@ class Graph final {
   [[nodiscard]] const Pass& pass(PassId id) const;
 
   [[nodiscard]] ExecutionPlan compile() const;
-  [[nodiscard]] std::string dump() const { return compile().dump(); }
+  [[nodiscard]] std::string dump() const;
 
  private:
   std::vector<Resource> resources_;
@@ -133,10 +128,5 @@ class Graph final {
 };
 
 [[nodiscard]] std::string_view toString(Format value);
-[[nodiscard]] std::string_view toString(Transfer value);
-[[nodiscard]] std::string_view toString(Usage value);
-[[nodiscard]] std::string_view toString(Op value);
-[[nodiscard]] std::string_view toString(ReadAccess value);
-[[nodiscard]] std::string_view toString(WriteAccess value);
 
 }  // namespace wyrm::render3d::graph

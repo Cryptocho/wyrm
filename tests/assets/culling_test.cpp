@@ -22,7 +22,6 @@ constexpr bool kEnableValidation = false;
 
 using wyrm::Scene;
 using wyrm::core::Extent2D;
-using wyrm::graphics::Pixel;
 using wyrm::render3d::DebugView;
 using wyrm::render3d::Material;
 using wyrm::render3d::MeshData;
@@ -242,46 +241,11 @@ void testMirroredShadowCaster() {
           "negative-determinant single-sided front must cast through the reflected shadow pipeline");
 }
 
-void testLegacyDraw() {
-  constexpr Extent2D extent{256, 160};
-  wyrm::graphics::Device device({.extent = extent, .enableValidation = kEnableValidation});
-  Renderer renderer(device);
-  const std::uint64_t pipelineCount = device.resourceStats().pipelines;
-  const Scene scene = makeCullingScene();
-  device.clear({0, 0, 0, 255});
-  renderer.draw(scene);
-  require(device.resourceStats().pipelines == pipelineCount,
-          "legacy draws must reuse the renderer's static sidedness pipelines");
-  const auto pixels = device.pixels();
-  const auto sample = [&](float x, float z = -2.0f) {
-    return pixelOffset(scene.camera, extent, {x, 0.0f, z});
-  };
-  const Pixel front = pixels[sample(-1.1f)];
-  require(front.r > 220 && front.g < 20 && front.b < 20,
-          "legacy draw must retain a CCW single-sided front and cull a nearer backface");
-  const Pixel back = pixels[sample(-0.37f)];
-  require(back.r < 10 && back.g < 10 && back.b < 10,
-          "legacy draw must cull reversed single-sided winding");
-  const Pixel twoSided = pixels[sample(0.37f)];
-  const std::string twoSidedFailure =
-      "legacy draw must preserve reversed double-sided geometry (pixel " +
-      std::to_string(twoSided.r) + "," + std::to_string(twoSided.g) + "," +
-      std::to_string(twoSided.b) + ")";
-  require(twoSided.b > 220 && twoSided.r < 30 && twoSided.g < 30, twoSidedFailure);
-  const Pixel mirrored = pixels[sample(1.1f)];
-  const std::string mirroredFailure =
-      "legacy draw must render a single-sided front under a negative-determinant transform (pixel " +
-      std::to_string(mirrored.r) + "," + std::to_string(mirrored.g) + "," +
-      std::to_string(mirrored.b) + ")";
-  require(mirrored.r > 220 && mirrored.g > 190 && mirrored.b < 40, mirroredFailure);
-}
-
 }  // namespace
 
 int main() {
   testHdrAndPrepass();
   testShadowCulling();
   testMirroredShadowCaster();
-  testLegacyDraw();
   return 0;
 }

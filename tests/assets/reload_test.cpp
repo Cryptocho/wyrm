@@ -179,18 +179,6 @@ void requireSameSettledCounts(const Counts& baseline, const Counts& settled) {
           "settled device resource counts changed after reloads");
 }
 
-bool reloadOne(wyrm::examples::SceneSetup& setup, wyrm::render3d::Renderer& renderer,
-               const std::filesystem::path& path, std::string* error = nullptr) {
-  const std::vector<std::filesystem::path> paths{path};
-  auto results = wyrm::examples::reloadSceneComponents(setup, renderer, paths);
-  if (results.size() != 1) {
-    if (error) *error = "one component reload did not return exactly one result";
-    return false;
-  }
-  if (error) *error = results.front().error;
-  return results.front().committed;
-}
-
 void externalAssetPinProbe(const wyrm::Scene& scene, wyrm::render3d::Renderer& renderer,
                            wyrm::graphics::Device& device,
                            const std::filesystem::path& logicalAssetPath,
@@ -266,12 +254,11 @@ void run(const Options& options) {
   const auto camera = scene.camera;
   const auto lighting = scene.lighting;
   const auto sky = scene.sky;
-  const auto initialReloads = wyrm::examples::initializeSceneAssets(
-      setup, renderer, std::vector<std::filesystem::path>{logicalAssetPath});
-  require(initialReloads.size() == 1, "initial asset setup did not return one reload result");
-  require(initialReloads.front().committed,
-          initialReloads.front().error.empty() ? "initial component reload failed" :
-                                                initialReloads.front().error);
+  wyrm::examples::prepareSceneObjects(setup, renderer);
+  std::string error;
+  bool reloaded = wyrm::examples::reloadSceneComponent(setup, renderer, logicalAssetPath, &error);
+  require(reloaded,
+          error.empty() ? "initial component reload failed" : error);
   requireFixedState(scene, camera, lighting, sky, renderer, configuredSettings,
                     "initial component setup");
   renderer.renderFrame(scene);
@@ -282,8 +269,8 @@ void run(const Options& options) {
   device.savePng(evidenceDirectory / "normal.png");
 
   copyFixture(wideFixture, logicalAssetPath);
-  std::string error;
-  require(reloadOne(setup, renderer, logicalAssetPath, &error),
+  reloaded = wyrm::examples::reloadSceneComponent(setup, renderer, logicalAssetPath, &error);
+  require(reloaded,
           error.empty() ? "wide meridian reload failed" : error);
   requireFixedState(scene, camera, lighting, sky, renderer, configuredSettings,
                     "wide component reload");
@@ -294,7 +281,8 @@ void run(const Options& options) {
   require(visualDelta > 0, "normal and wide GLB variants rendered identical pixels");
 
   copyFixture(normalFixture, logicalAssetPath);
-  require(reloadOne(setup, renderer, logicalAssetPath, &error),
+  reloaded = wyrm::examples::reloadSceneComponent(setup, renderer, logicalAssetPath, &error);
+  require(reloaded,
           error.empty() ? "failed to restore normal meridian before stress reloads" : error);
   renderer.renderFrame(scene);
   renderer.renderFrame(scene);
@@ -308,7 +296,8 @@ void run(const Options& options) {
   for (std::size_t i = 0; i < reloadCount; ++i) {
     copyFixture(i % 2 == 0 ? wideFixture : normalFixture, logicalAssetPath);
     error.clear();
-    require(reloadOne(setup, renderer, logicalAssetPath, &error),
+    reloaded = wyrm::examples::reloadSceneComponent(setup, renderer, logicalAssetPath, &error);
+    require(reloaded,
             error.empty() ? "alternating GLB hot replacement failed" : error);
     requireFixedState(scene, camera, lighting, sky, renderer, configuredSettings,
                       "alternating component reload");
@@ -330,7 +319,8 @@ void run(const Options& options) {
   // the same component path must remain retryable once valid bytes return.
   copyFixture(normalFixture, logicalAssetPath);
   error.clear();
-  require(reloadOne(setup, renderer, logicalAssetPath, &error),
+  reloaded = wyrm::examples::reloadSceneComponent(setup, renderer, logicalAssetPath, &error);
+  require(reloaded,
           error.empty() ? "failed to restore normal variant before corruption check" : error);
   renderer.renderFrame(scene);
   const auto lastGoodPixels = readPixels(device);
@@ -343,7 +333,9 @@ void run(const Options& options) {
     require(corrupt.good(), "could not write corrupted runtime GLB");
   }
   error.clear();
-  require(!reloadOne(setup, renderer, logicalAssetPath, &error),
+  const bool corruptReloaded =
+      wyrm::examples::reloadSceneComponent(setup, renderer, logicalAssetPath, &error);
+  require(!corruptReloaded,
           "corrupted GLB unexpectedly replaced the active component");
   require(!error.empty(), "failed replacement returned no error diagnostic");
   require(sameObjects(scene.objects, objectsBeforeFailure),
@@ -362,7 +354,8 @@ void run(const Options& options) {
 
   copyFixture(wideFixture, logicalAssetPath);
   error.clear();
-  require(reloadOne(setup, renderer, logicalAssetPath, &error),
+  reloaded = wyrm::examples::reloadSceneComponent(setup, renderer, logicalAssetPath, &error);
+  require(reloaded,
           error.empty() ? "valid replacement did not recover after corruption" : error);
   requireFixedState(scene, camera, lighting, sky, renderer, configuredSettings,
                     "post-failure retry");

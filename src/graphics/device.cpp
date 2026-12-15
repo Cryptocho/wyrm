@@ -2,7 +2,6 @@
 
 #include "graphics/device_access.hpp"
 #include "graphics/png_writer.hpp"
-#include <wyrm/metrics/recorder.hpp>
 
 #include <lvk/vulkan/VulkanClasses.h>
 #include <volk.h>
@@ -11,7 +10,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -23,14 +21,6 @@
 
 namespace wyrm::graphics {
 namespace {
-std::string_view targetAllocationKey(std::size_t slot, std::string_view resource) noexcept {
-  constexpr std::array<std::array<std::string_view, 2>, 2> keys{{
-      {{"device.slot.0.color", "device.slot.0.depth"}},
-      {{"device.slot.1.color", "device.slot.1.depth"}},
-  }};
-  return keys[slot][resource == "color" ? 0 : 1];
-}
-
 std::string formatName(VkFormat format) {
   switch (format) {
     case VK_FORMAT_R8G8B8A8_UNORM: return "VK_FORMAT_R8G8B8A8_UNORM";
@@ -288,10 +278,6 @@ struct Device::Impl final {
     }
   }
 
-  ~Impl() {
-    releaseTargetAllocations();
-  }
-
   void createTargets(core::Extent2D targetExtent,
                      lvk::Holder<lvk::TextureHandle>& newColor,
                      lvk::Holder<lvk::TextureHandle>& newDepth) {
@@ -346,23 +332,6 @@ struct Device::Impl final {
                           "Device D32 depth target");
   }
 
-  void trackTargetAllocations() {
-    if (recorder == nullptr) return;
-    const std::uint64_t pixelCount = static_cast<std::uint64_t>(extent.width) * extent.height;
-    for (std::size_t index = 0; index < slots.size(); ++index) {
-      recorder->trackAllocation(targetAllocationKey(index, "color"), pixelCount * sizeof(Pixel));
-      recorder->trackAllocation(targetAllocationKey(index, "depth"), pixelCount * sizeof(float));
-    }
-  }
-
-  void releaseTargetAllocations() noexcept {
-    if (recorder == nullptr) return;
-    for (std::size_t index = 0; index < slots.size(); ++index) {
-      recorder->releaseAllocation(targetAllocationKey(index, "color"));
-      recorder->releaseAllocation(targetAllocationKey(index, "depth"));
-    }
-  }
-
   void clear(Pixel colorValue) {
     clear(colorValue, currentSlot);
   }
@@ -388,19 +357,9 @@ struct Device::Impl final {
     framebuffer.debugName = "wyrm-device-clear-framebuffer";
 
     lvk::ICommandBuffer& commandBuffer = context->acquireCommandBuffer();
-    if (recorder != nullptr) recorder->gpuBegin(commandBuffer, metrics::GpuStage::Clear);
     commandBuffer.cmdBeginRendering(renderPass, framebuffer);
     commandBuffer.cmdEndRendering();
-    if (recorder != nullptr) recorder->gpuEnd(commandBuffer, metrics::GpuStage::Clear);
-    const bool measure = recorder != nullptr && recorder->collectingFrame();
-    const auto submitStart = measure ? std::chrono::steady_clock::now()
-                                    : std::chrono::steady_clock::time_point{};
     (void)context->submit(commandBuffer, {});
-    if (measure) {
-      const auto elapsed = std::chrono::duration<double, std::milli>(
-          std::chrono::steady_clock::now() - submitStart).count();
-      recorder->recordSubmit(elapsed);
-    }
   }
 
   void resize(core::Extent2D newExtent) {
@@ -418,8 +377,6 @@ struct Device::Impl final {
     extent = newExtent;
     readbackPixels.clear();
     newSlots.clear();
-    releaseTargetAllocations();
-    trackTargetAllocations();
     for (std::uint32_t index = 0; index < slots.size(); ++index) {
       clear(Pixel{}, index);
     }
@@ -483,7 +440,6 @@ struct Device::Impl final {
   core::Extent2D extent;
   std::unique_ptr<lvk::VulkanContext> context;
   std::vector<FrameSlotTargets> slots;
-  metrics::Recorder* recorder = nullptr;
   std::uint32_t currentSlot = 0;
   std::vector<Pixel> readbackPixels;
 };
@@ -540,13 +496,6 @@ const Device::Impl& DeviceAccess::impl(const Device& device) noexcept {
   return *device.impl_;
 }
 
-metrics::Recorder* DeviceAccess::recorder(Device& device) noexcept {
-  return device.impl_->recorder;
-}
-
-void DeviceAccess::setRecorder(Device& device, metrics::Recorder* recorder) noexcept {
-  device.impl_->recorder = recorder;
-}
 }  // namespace detail
 void selectFrameSlot(Device& device, std::uint32_t slot) {
   auto& implementation = detail::DeviceAccess::impl(device);

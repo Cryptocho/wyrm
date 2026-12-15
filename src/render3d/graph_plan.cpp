@@ -32,8 +32,9 @@ PassId addPass(Graph& graph,
                std::string name,
                Op op,
                std::vector<ResourceRead> reads,
-               std::vector<ResourceWrite> writes) {
-  return graph.addPass(PassDesc{std::move(name), op, std::move(reads), std::move(writes), {}});
+               std::vector<ResourceWrite> writes,
+               std::uint32_t level = 0) {
+  return graph.addPass(PassDesc{std::move(name), op, std::move(reads), std::move(writes), level});
 }
 
 }  // namespace
@@ -111,7 +112,7 @@ FrameGraphPlan buildFrameGraphPlan(::wyrm::core::Extent2D extent, const PlanOpti
                                        kSampledColor);
       plan.bloomDown.push_back(down);
       addPass(plan.graph, "bloom-down." + std::to_string(level), Op::BloomDown,
-              {{previous, ReadAccess::Sampled}}, {{down, WriteAccess::ColorAttachment}});
+              {{previous, ReadAccess::Sampled}}, {{down, WriteAccess::ColorAttachment}}, level);
       previous = down;
       if (isOneByOne(bloomExtent)) {
         break;
@@ -130,7 +131,7 @@ FrameGraphPlan buildFrameGraphPlan(::wyrm::core::Extent2D extent, const PlanOpti
         plan.bloomUp[targetLevel] = up;
         addPass(plan.graph, "bloom-up." + std::to_string(targetLevel), Op::BloomUp,
                 {{accumulated, ReadAccess::Sampled}, {plan.bloomDown[targetLevel], ReadAccess::Sampled}},
-                {{up, WriteAccess::ColorAttachment}});
+                {{up, WriteAccess::ColorAttachment}}, static_cast<std::uint32_t>(targetLevel));
         accumulated = up;
       }
       plan.bloomOutput = accumulated;
@@ -149,32 +150,32 @@ FrameGraphPlan buildFrameGraphPlan(::wyrm::core::Extent2D extent, const PlanOpti
   if (plan.bloomOutput) {
     toneReads.push_back({*plan.bloomOutput, ReadAccess::Sampled});
   }
-  std::optional<ResourceId> debugResource;
   switch (static_cast<DebugView>(options.debugView)) {
     case DebugView::Final:
     case DebugView::Linear:
+      break;
     case DebugView::Normal:
     case DebugView::Roughness:
     case DebugView::Metallic:
     case DebugView::Albedo:
-      debugResource = plan.hdr;
+      plan.debugSource = plan.hdr;
       break;
     case DebugView::Depth:
-      debugResource = plan.depth;
+      plan.debugSource = plan.depth;
       break;
     case DebugView::Shadow:
-      debugResource = plan.shadow;
+      plan.debugSource = plan.shadow;
       break;
     case DebugView::AO:
-      debugResource = plan.ao;
+      plan.debugSource = plan.ao;
       break;
     case DebugView::Bloom:
-      debugResource = plan.bloomOutput;
+      plan.debugSource = plan.bloomOutput;
       break;
   }
-  if (debugResource && *debugResource != plan.resolvedHdr &&
-      (!plan.bloomOutput || *debugResource != *plan.bloomOutput)) {
-    toneReads.push_back({*debugResource, ReadAccess::Sampled});
+  if (plan.debugSource && *plan.debugSource != plan.resolvedHdr &&
+      (!plan.bloomOutput || *plan.debugSource != *plan.bloomOutput)) {
+    toneReads.push_back({*plan.debugSource, ReadAccess::Sampled});
   }
   addPass(plan.graph, "tone-map", Op::ToneMap, std::move(toneReads),
           {{toneOutput, WriteAccess::ColorAttachment}});

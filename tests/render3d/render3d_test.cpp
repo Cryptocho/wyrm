@@ -7,9 +7,6 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <filesystem>
-#include <fstream>
-#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -23,6 +20,16 @@ void require(bool condition, const char* message) {
   if (!condition) {
     throw std::runtime_error(message);
   }
+}
+
+bool hasPassLine(const std::string& graph, std::string_view pass) {
+  const std::string prefix = std::string(pass) + ':';
+  std::size_t position = graph.find(prefix);
+  while (position != std::string::npos) {
+    if (position == 0 || graph[position - 1] == '\n') return true;
+    position = graph.find(prefix, position + prefix.size());
+  }
+  return false;
 }
 
 void checkProjection(const wyrm::render3d::Camera& camera) {
@@ -63,11 +70,10 @@ void setEffectsOff(wyrm::render3d::RenderSettings& settings) {
 }
 
 struct HdrPatch final {
-  const char* name;
   glm::vec3 color;
 };
 
-void testHdrPatches(const std::filesystem::path& evidencePath, bool validation) {
+void testHdrPatches(bool validation) {
   using namespace wyrm;
   constexpr core::Extent2D extent{129, 73};
   graphics::Device device({.extent = extent, .enableValidation = validation});
@@ -99,13 +105,13 @@ void testHdrPatches(const std::filesystem::path& evidencePath, bool validation) 
   mesh->indices = {0, 1, 2, 0, 2, 3};
 
   constexpr std::array<HdrPatch, 7> patches{{
-      {"gray_0_18", {0.18f, 0.18f, 0.18f}},
-      {"gray_1", {1.0f, 1.0f, 1.0f}},
-      {"gray_4", {4.0f, 4.0f, 4.0f}},
-      {"gray_16", {16.0f, 16.0f, 16.0f}},
-      {"red", {1.0f, 0.0f, 0.0f}},
-      {"green", {0.0f, 1.0f, 0.0f}},
-      {"blue", {0.0f, 0.0f, 1.0f}},
+      {{0.18f, 0.18f, 0.18f}},
+      {{1.0f, 1.0f, 1.0f}},
+      {{4.0f, 4.0f, 4.0f}},
+      {{16.0f, 16.0f, 16.0f}},
+      {{1.0f, 0.0f, 0.0f}},
+      {{0.0f, 1.0f, 0.0f}},
+      {{0.0f, 0.0f, 1.0f}},
   }};
   for (std::size_t index = 0; index < patches.size(); ++index) {
     auto material = std::make_shared<render3d::Material>();
@@ -120,7 +126,13 @@ void testHdrPatches(const std::filesystem::path& evidencePath, bool validation) 
   settings.exposureEV = 0.0f;
   settings.toneMap = render3d::ToneMap::ACES;
   renderer.setSettings(settings);
-  const std::string referenceSettingsJson = renderer.settingsJson();
+  const auto& effectiveSettings = renderer.settings();
+  require(effectiveSettings.ibl == settings.ibl && effectiveSettings.ao == settings.ao &&
+              effectiveSettings.volume == settings.volume && effectiveSettings.bloom == settings.bloom &&
+              effectiveSettings.aa == settings.aa && effectiveSettings.pointGlow == settings.pointGlow &&
+              effectiveSettings.fog == settings.fog && effectiveSettings.exposureEV == settings.exposureEV &&
+              effectiveSettings.toneMap == settings.toneMap,
+          "renderer must retain the effective typed settings");
   renderer.renderFrame(scene);
 
   const std::vector<glm::vec4> linear = renderer.readLinear();
@@ -138,13 +150,9 @@ void testHdrPatches(const std::filesystem::path& evidencePath, bool validation) 
     std::uint32_t y;
     glm::vec3 linear;
     graphics::Pixel displayed;
-    graphics::Pixel reference;
     graphics::Pixel ev1Displayed;
-    graphics::Pixel ev1Reference;
   };
   std::array<Sample, patches.size()> samples{};
-  float maxLinearError = 0.0f;
-  unsigned int maxDisplayError = 0;
   for (std::size_t index = 0; index < patches.size(); ++index) {
     const float worldX = (static_cast<float>(index) - 3.0f) * 0.8f;
     const glm::vec4 clip = scene.camera.projection(static_cast<float>(extent.width) / extent.height) *
@@ -158,14 +166,13 @@ void testHdrPatches(const std::filesystem::path& evidencePath, bool validation) 
     const graphics::Pixel output = display[offset];
     const graphics::Pixel expected{referenceByte(patches[index].color.r), referenceByte(patches[index].color.g),
                                    referenceByte(patches[index].color.b), 255};
-    samples[index] = {x, y, glm::vec3(hdr), output, expected, {}, {}};
+    samples[index] = {x, y, glm::vec3(hdr), output, {}};
 
     for (int channel = 0; channel < 3; ++channel) {
       const float actual = hdr[channel];
       const float target = patches[index].color[channel];
       require(std::isfinite(actual), "HDR patches must not contain NaN or infinity");
       const float error = std::abs(actual - target);
-      maxLinearError = std::max(maxLinearError, error);
       // RGBA16F has at most 1/1024 relative quantization near unit values; allow
       // a small extra margin for shader arithmetic while still detecting clamping.
       require(error <= 0.0015f + target * 0.001f, "linear HDR patch differs from its independent emissive reference");
@@ -176,7 +183,6 @@ void testHdrPatches(const std::filesystem::path& evidencePath, bool validation) 
     const unsigned int pixelError =
         std::max({byteError(output.r, expected.r), byteError(output.g, expected.g), byteError(output.b, expected.b)});
     require(output.a == 255 && expected.a == 255, "final HDR tone map must write opaque display alpha");
-    maxDisplayError = std::max(maxDisplayError, pixelError);
     // One UNORM code is expected from rounding; two also covers half-float input
     // quantization at the 8-bit boundary without masking transfer-function errors.
     require(pixelError <= 2, "final patch differs from independent ACES plus sRGB CPU reference");
@@ -187,11 +193,12 @@ void testHdrPatches(const std::filesystem::path& evidencePath, bool validation) 
   auto exposureSettings = settings;
   exposureSettings.exposureEV = 1.0f;
   renderer.setSettings(exposureSettings);
+  require(renderer.settings().exposureEV == 1.0f && renderer.settings().toneMap == render3d::ToneMap::ACES,
+          "renderer must retain the effective typed exposure and tone-map settings");
   renderer.renderFrame(scene);
   const auto exposureLinear = renderer.readLinear();
   const auto exposureDisplay = device.pixels();
   require(exposureLinear.size() == linear.size(), "exposure sample must preserve the odd-size HDR readback extent");
-  unsigned int maxExposureByteError = 0;
   for (std::size_t index = 0; index < samples.size(); ++index) {
     const std::size_t offset = static_cast<std::size_t>(samples[index].y) * extent.width + samples[index].x;
     const glm::vec4 hdr = exposureLinear[offset];
@@ -203,14 +210,12 @@ void testHdrPatches(const std::filesystem::path& evidencePath, bool validation) 
                                    referenceByte(patches[index].color.b, 1.0f), 255};
     const graphics::Pixel actual = exposureDisplay[offset];
     samples[index].ev1Displayed = actual;
-    samples[index].ev1Reference = expected;
     const auto channelError = [](std::uint8_t a, std::uint8_t b) {
       return static_cast<unsigned int>(std::abs(static_cast<int>(a) - static_cast<int>(b)));
     };
     const unsigned int error =
         std::max({channelError(actual.r, expected.r), channelError(actual.g, expected.g),
                   channelError(actual.b, expected.b)});
-    maxExposureByteError = std::max(maxExposureByteError, error);
     require(error <= 2 && actual.a == 255, "exposed patch differs from independent CPU tone-map reference");
   }
   require(samples[0].ev1Displayed.r > samples[0].displayed.r + 10,
@@ -225,10 +230,8 @@ void testHdrPatches(const std::filesystem::path& evidencePath, bool validation) 
   renderer.setSettings(enabled);
   renderer.renderFrame(scene);
   const std::string enabledGraph = renderer.lastGraph();
-  require(enabledGraph.find("\"ao\"") != std::string::npos &&
-              enabledGraph.find("\"scatter\"") != std::string::npos &&
-              enabledGraph.find("\"scatter-composite\"") != std::string::npos &&
-              enabledGraph.find("\"bloom-down.") != std::string::npos,
+  require(hasPassLine(enabledGraph, "ao") && hasPassLine(enabledGraph, "scatter") &&
+              hasPassLine(enabledGraph, "scatter-composite") && hasPassLine(enabledGraph, "bloom-down.0"),
           "enabled AO, volume and bloom settings must record their executed odd-size passes");
   const auto enabledLinear = renderer.readLinear();
   require(enabledLinear.size() == linear.size(), "odd-size effect targets must preserve the full-resolution extent");
@@ -239,11 +242,9 @@ void testHdrPatches(const std::filesystem::path& evidencePath, bool validation) 
   renderer.setSettings(settings);
   renderer.renderFrame(scene);
   const std::string disabledGraph = renderer.lastGraph();
-  require(disabledGraph.find("\"ao\"") == std::string::npos &&
-              disabledGraph.find("\"prepass\"") == std::string::npos &&
-              disabledGraph.find("\"scatter\"") == std::string::npos &&
-              disabledGraph.find("\"scatter-composite\"") == std::string::npos &&
-              disabledGraph.find("\"bloom-down.") == std::string::npos,
+  require(!hasPassLine(disabledGraph, "ao") && !hasPassLine(disabledGraph, "prepass") &&
+              !hasPassLine(disabledGraph, "scatter") && !hasPassLine(disabledGraph, "scatter-composite") &&
+              !hasPassLine(disabledGraph, "bloom-down.0"),
           "disabled AO, volume and bloom settings must omit their graph passes");
   const auto restored = renderer.readLinear();
   for (std::size_t index = 0; index < linear.size(); ++index) {
@@ -457,62 +458,69 @@ void testHdrPatches(const std::filesystem::path& evidencePath, bool validation) 
   require(unrotatedAngularRms >= 0.20f && unrotatedPeakMotion >= 4.0f,
           "unrotated asymmetric IBL reference must visibly move the view-space reflection lobe");
 
-  std::ofstream evidence(evidencePath);
-  require(evidence.good(), "could not create machine-readable HDR numerical evidence");
-  evidence << std::setprecision(9) << "{\"test\":\"hdr_reference\",\"extent\":[" << extent.width << ','
-           << extent.height << "],\"exposure_ev\":0,\"exposure_sweep_ev\":1,\"ev64_rejected\":true,"
-           << "\"tone_map\":\"aces_narkowicz\",\"srgb_oetf\":\"piecewise\",\"settings\":"
-           << referenceSettingsJson
-           << ",\"odd_effect_toggle\":{\"extent\":[129,73],\"enabled\":[\"ao\",\"volume\",\"bloom\"],"
-           << "\"disabled_output_restored\":true},\"max_exposure_byte_error\":" << maxExposureByteError
-           << ",\"max_linear_abs_error\":" << maxLinearError << ",\"max_display_byte_error\":" << maxDisplayError
-           << ",\"ibl_angular\":{\"camera_yaw_radians\":" << angularYaw
-           << ",\"counter_environment_yaw_radians\":" << -angularYaw
-           << ",\"matched_relative_rms\":" << matchedAngularRms
-           << ",\"unrotated_relative_rms\":" << unrotatedAngularRms
-           << ",\"matched_peak_motion_pixels\":" << matchedPeakMotion
-           << ",\"unrotated_peak_motion_pixels\":" << unrotatedPeakMotion
-           << ",\"camera_yaw_peak_xy\":[" << cameraYaw.peakX << ',' << cameraYaw.peakY
-           << "],\"counter_environment_peak_xy\":[" << oppositeEnvironmentYaw.peakX << ','
-           << oppositeEnvironmentYaw.peakY << "],\"unrotated_peak_xy\":[" << unrotatedReference.peakX << ','
-           << unrotatedReference.peakY << "],\"peak_luminance\":[" << cameraYaw.peakLuminance << ','
-           << oppositeEnvironmentYaw.peakLuminance << ',' << unrotatedReference.peakLuminance
-           << "]},\"ibl_roughness\":[";
-  for (std::size_t index = 0; index < sphereMetrics.size(); ++index) {
-    if (index != 0) {
-      evidence << ',';
-    }
-    evidence << "{\"roughness\":" << sphereMetrics[index].roughness << ",\"peak_luminance\":"
-             << sphereMetrics[index].peak << ",\"half_peak_pixels\":" << sphereMetrics[index].halfPeakPixels << '}';
-  }
-  evidence << "],\"samples\":[";
-  for (std::size_t index = 0; index < samples.size(); ++index) {
-    if (index != 0) {
-      evidence << ',';
-    }
-    const Sample& sample = samples[index];
-    evidence << "{\"name\":\"" << patches[index].name << "\",\"xy\":[" << sample.x << ',' << sample.y
-             << "],\"linear\":[" << sample.linear.r << ',' << sample.linear.g << ',' << sample.linear.b
-             << "],\"display_u8\":[" << unsigned(sample.displayed.r) << ',' << unsigned(sample.displayed.g) << ','
-             << unsigned(sample.displayed.b) << ',' << unsigned(sample.displayed.a) << "],\"cpu_u8\":["
-             << unsigned(sample.reference.r) << ',' << unsigned(sample.reference.g) << ','
-             << unsigned(sample.reference.b) << ',' << unsigned(sample.reference.a) << "],\"ev1_display_u8\":["
-             << unsigned(sample.ev1Displayed.r) << ',' << unsigned(sample.ev1Displayed.g) << ','
-             << unsigned(sample.ev1Displayed.b) << ',' << unsigned(sample.ev1Displayed.a) << "],\"ev1_cpu_u8\":["
-             << unsigned(sample.ev1Reference.r) << ',' << unsigned(sample.ev1Reference.g) << ','
-             << unsigned(sample.ev1Reference.b) << ',' << unsigned(sample.ev1Reference.a) << "]}";
-  }
-  evidence << "]}\n";
-  require(evidence.good(), "failed writing HDR numerical evidence");
-  std::cout << "{\"test\":\"hdr_reference\",\"max_linear_abs_error\":" << maxLinearError
-            << ",\"max_display_byte_error\":" << maxDisplayError << ",\"max_exposure_byte_error\":"
-            << maxExposureByteError << ",\"samples\":" << samples.size() << "}\n";
+}
+
+void testFrameSlotResize(bool validation) {
+  using namespace wyrm;
+  constexpr core::Extent2D initialExtent{65, 49};
+  constexpr core::Extent2D resizedExtent{39, 57};
+  graphics::Device device({.extent = initialExtent, .enableValidation = validation});
+
+  Scene scene;
+  scene.camera = {.position = {0, 0, 0}, .target = {0, 0, -1},
+                  .verticalFovRadians = glm::half_pi<float>()};
+  scene.sky.enabled = false;
+  scene.sky.fogDensity = 0.0f;
+  scene.sky.starDensity = 0.0f;
+  scene.lighting.ambientColor = glm::vec3(0.0f);
+  scene.lighting.directional.intensity = 0.0f;
+  scene.lighting.directional.shadowMapSize = 128;
+
+  auto mesh = std::make_shared<render3d::MeshData>();
+  mesh->vertices = {{{-0.7f, -0.7f, 0.0f}, {0, 0, 1}, {0, 0}},
+                    {{0.7f, -0.7f, 0.0f}, {0, 0, 1}, {1, 0}},
+                    {{0.7f, 0.7f, 0.0f}, {0, 0, 1}, {1, 1}},
+                    {{-0.7f, 0.7f, 0.0f}, {0, 0, 1}, {0, 1}}};
+  mesh->indices = {0, 1, 2, 0, 2, 3};
+  auto material = std::make_shared<render3d::Material>();
+  material->baseColor = {0, 0, 0, 1};
+  material->emissive = {1.5f, 0.05f, 0.02f};
+  scene.objects.push_back(
+      {mesh, material, glm::translate(glm::mat4(1.0f), {0, 0, -2})});
+
+  {
+    render3d::Renderer renderer(device);
+    auto settings = renderer.settings();
+    setEffectsOff(settings);
+    settings.toneMap = render3d::ToneMap::Linear;
+    renderer.setSettings(settings);
+
+    // Reuse frame slots without readback, then resize while submissions may be pending.
+    renderer.renderFrame(scene);
+    renderer.renderFrame(scene);
+    renderer.renderFrame(scene);
+    device.resize(resizedExtent);
+    renderer.renderFrame(scene);
+    renderer.renderFrame(scene);
+    const auto linear = renderer.readLinear();
+    require(linear.size() == static_cast<std::size_t>(resizedExtent.width) * resizedExtent.height,
+            "resized frame-slot targets must provide the new linear readback extent");
+    const glm::vec4 center = linear[28U * resizedExtent.width + 19U];
+    require(center.r > 1.4f && center.g < 0.1f && center.b < 0.1f && center.a > 0.99f,
+            "resized renderFrame must preserve its emissive scene through slot reuse");
+
+    renderer.renderFrame(scene);
+  }  // Destroy with the latest frame potentially still in flight.
+
+  const auto display = device.pixels();
+  require(display.size() == static_cast<std::size_t>(resizedExtent.width) * resizedExtent.height &&
+              display[28U * resizedExtent.width + 19U].a == 255,
+          "device readback after renderer destruction must safely drain the final submission");
 }
 
 void run(const char* texturePath, bool validation) {
-  std::filesystem::path hdrEvidencePath(texturePath);
-  hdrEvidencePath += ".hdr.json";
-  testHdrPatches(hdrEvidencePath, validation);
+  testHdrPatches(validation);
+  testFrameSlotResize(validation);
   using namespace wyrm::render3d;
   wyrm::Scene scene;
   scene.camera = {.position = {0, 0, 0}, .target = {0, 0, -1}, .verticalFovRadians = glm::half_pi<float>()};
@@ -526,7 +534,12 @@ void run(const char* texturePath, bool validation) {
   wyrm::graphics::Device device({.extent = {96, 96}, .enableValidation = validation});
   device.clear({0, 255, 0, 255});
   device.savePng(texturePath);
+  device.clear({0, 0, 0, 255});
   Renderer renderer(device);
+  auto frameSettings = renderer.settings();
+  setEffectsOff(frameSettings);
+  frameSettings.toneMap = ToneMap::Linear;
+  renderer.setSettings(frameSettings);
   auto mesh = std::make_shared<MeshData>();
   mesh->vertices = {{{-1, -1, 0}, {0, 0, 1}, {0, 0}}, {{1, -1, 0}, {0, 0, 1}, {1, 0}},
                     {{1, 1, 0}, {0, 0, 1}, {1, 1}}, {{-1, 1, 0}, {0, 0, 1}, {0, 1}}};
@@ -538,16 +551,15 @@ void run(const char* texturePath, bool validation) {
   scene.objects = {{mesh, nearMaterial, glm::translate(glm::mat4(1), {0.5f, 0.5f, -2.0f})},
                    {mesh, farMaterial, glm::scale(glm::translate(glm::mat4(1), {0, 0, -4}), glm::vec3(3))}};
   for (int order = 0; order < 2; ++order) {
-    device.clear({0, 0, 0, 255});
-    renderer.draw(scene);
-    const auto pixels = device.pixels();
-    const auto nearPixel = pixels[24 * 96 + 60];
-    const auto farPixel = pixels[68 * 96 + 60];
-    require(nearPixel.g > 120 && nearPixel.r < 40 && nearPixel.b < 40,
+    renderer.renderFrame(scene);
+    const auto pixels = renderer.readLinear();
+    const auto nearPixel = pixels[24U * 96U + 60U];
+    const auto farPixel = pixels[68U * 96U + 60U];
+    require(nearPixel.g > 0.8f && nearPixel.r < 0.05f && nearPixel.b < 0.05f,
             "translated near surface should sample the green PNG in both draw orders");
-    require(farPixel.r > 120 && farPixel.g < 40 && farPixel.b < 40,
+    require(farPixel.r > 0.8f && farPixel.g < 0.05f && farPixel.b < 0.05f,
             "unoccluded far surface should remain red below the translated quad");
-    require(pixels[0] == wyrm::graphics::Pixel{0, 0, 0, 255}, "scene must load the existing clear color");
+    require(glm::length(glm::vec3(pixels[0])) < 0.01f, "scene background must remain clear outside its geometry");
     std::reverse(scene.objects.begin(), scene.objects.end());
   }
 
@@ -557,13 +569,12 @@ void run(const char* texturePath, bool validation) {
   scene.lighting.directional.direction = {-1, 0, -1};
   scene.lighting.directional.intensity = 4;
   scene.lighting.directional.shadowExtent = 5;
-  device.clear({0, 0, 0, 255});
-  renderer.draw(scene);
-  const auto shadow = device.pixels()[42 * 96 + 30].r;
+  renderer.renderFrame(scene);
+  const float shadow = renderer.readLinear()[42U * 96U + 30U].r;
   scene.objects.erase(scene.objects.begin());
-  device.clear({0, 0, 0, 255});
-  renderer.draw(scene);
-  require(device.pixels()[42 * 96 + 30].r > shadow + 30, "removing caster should illuminate the receiver");
+  renderer.renderFrame(scene);
+  require(renderer.readLinear()[42U * 96U + 30U].r > shadow + 0.05f,
+          "removing caster should illuminate the receiver");
 
   wyrm::Scene haloScene;
   haloScene.camera = {.position = {0, 0, 0}, .target = {0, 0, -1},
@@ -576,30 +587,31 @@ void run(const char* texturePath, bool validation) {
   haloScene.lighting.directional.intensity = 0;
   haloScene.lighting.pointLightCount = 1;
   haloScene.lighting.pointLights[0] = {{0, 0, -4}, {1, 0.35f, 0.08f}, 50, 0.25f, 0};
-  device.clear({0, 0, 0, 255});
-  renderer.drawBackground(haloScene);
-  const auto unlitSky = device.pixels()[48 * 96 + 48];
+  haloScene.lighting.ambientColor = glm::vec3(0.0f);
+  frameSettings.pointGlow = true;
+  renderer.setSettings(frameSettings);
+  require(renderer.settings().pointGlow && renderer.settings().toneMap == ToneMap::Linear,
+          "renderer must retain typed point-halo and tone-map settings");
+  haloScene.lighting.pointLights[0].glowRadius = 0.0f;
+  renderer.renderFrame(haloScene);
+  const glm::vec3 unlitSky = glm::vec3(renderer.readLinear()[48U * 96U + 48U]);
   haloScene.lighting.pointLights[0].glowRadius = 0.6f;
-  device.clear({0, 0, 0, 255});
-  renderer.drawBackground(haloScene);
-  const auto litSky = device.pixels()[48 * 96 + 48];
-  require(litSky.r > unlitSky.r + 40 && litSky.r > litSky.b + 30,
+  renderer.renderFrame(haloScene);
+  const glm::vec3 litSky = glm::vec3(renderer.readLinear()[48U * 96U + 48U]);
+  require(litSky.r > unlitSky.r + 0.05f && litSky.r > litSky.b + 0.05f,
           "opt-in point halo should appear as a warm world-space glow on the sky");
 
   auto blackMaterial = std::make_shared<Material>();
   blackMaterial->baseColor = {0, 0, 0, 1};
   haloScene.objects.push_back({mesh, blackMaterial,
                                glm::scale(glm::translate(glm::mat4(1), {0, 0, -2}), glm::vec3(4))});
-  device.clear({0, 0, 0, 255});
-  renderer.drawBackground(haloScene);
-  renderer.draw(haloScene);
-  const auto haloOccluded = device.pixels()[48 * 96 + 48];
+  renderer.renderFrame(haloScene);
+  const glm::vec3 haloOccluded = glm::vec3(renderer.readLinear()[48U * 96U + 48U]);
   haloScene.lighting.pointLights[0].glowRadius = 0;
-  device.clear({0, 0, 0, 255});
-  renderer.drawBackground(haloScene);
-  renderer.draw(haloScene);
-  const auto noHaloOccluded = device.pixels()[48 * 96 + 48];
-  require(haloOccluded == noHaloOccluded, "foreground opaque geometry must block the point halo");
+  renderer.renderFrame(haloScene);
+  const glm::vec3 noHaloOccluded = glm::vec3(renderer.readLinear()[48U * 96U + 48U]);
+  require(glm::length(haloOccluded - noHaloOccluded) < 0.01f,
+          "foreground opaque geometry must block the point halo");
 }
 
 }  // namespace

@@ -22,10 +22,6 @@ SkyOutput sky_vertex(uint vertexID : SV_VertexID) {
     return output;
 }
 
-float hash21(float2 point) {
-    return frac(sin(dot(point, float2(127.1, 311.7))) * 43758.5453);
-}
-
 // Fixed integer hash so that rotating the environment or crossing a frame
 // boundary cannot reseed the stars. All four lanes return values in [0,1).
 float4 celestialHash(uint4 key) {
@@ -93,7 +89,7 @@ float3 stellarRadiance(FrameData frame, float3 d, float2 spherical) {
 }
 
 float3 skyPointGlow(FrameData frame, float3 direction) {
-    if (frame.debugFlags.y == 0 && frame.outputParams.z <= 0.5) return 0.0;
+    if (frame.debugFlags.y == 0) return 0.0;
     float3 glow = 0.0;
     for (uint i = 0; i < min(frame.pointLightCount, 4u); ++i) {
         float radius = frame.pointGlowRadius[i];
@@ -118,43 +114,21 @@ float4 sky_fragment(SkyOutput input) : SV_Target0 {
         + frame.skyRightTanHalfFov.xyz * ndc.x * frame.skyRightTanHalfFov.w * frame.skyUpAspect.w
         + frame.skyUpAspect.xyz * ndc.y * frame.skyRightTanHalfFov.w);
 
-    bool legacyOutput = frame.outputParams.z > 0.5;
-    float3 environmentDirection = legacyOutput ? direction : rotateEnvironmentY(direction, -frame.iblParameters.y);
-    float3 color;
-    if (legacyOutput) {
-        float horizonBand = exp(-abs(direction.y) * 5.5);
-        color = lerp(frame.skyZenithStarDensity.rgb, frame.skyHorizonStarScale.rgb, horizonBand);
-    } else {
-        color = proceduralSky(frame, environmentDirection);
-    }
+    float3 environmentDirection = rotateEnvironmentY(direction, -frame.iblParameters.y);
+    float3 color = proceduralSky(frame, environmentDirection);
     float2 spherical = float2(atan2(environmentDirection.z, environmentDirection.x) * 0.15915494 + 0.5,
                               asin(clamp(environmentDirection.y, -1.0, 1.0)) * 0.31830989 + 0.5);
-    if (legacyOutput) {
-        float2 starGrid = spherical * float2(1100.0, 550.0);
-        float2 cell = floor(starGrid);
-        float2 local = frac(starGrid) - 0.5;
-        float seed = hash21(cell);
-        float size = lerp(0.035, 0.16, hash21(cell + 31.0));
-        float point = 1.0 - smoothstep(size * 0.45, size, length(local));
-        float star = step(1.0 - saturate(frame.skyZenithStarDensity.w), seed) * point;
-        color += frame.skyStarColor.rgb * star;
-    } else if (frame.skyZenithStarDensity.w > 0.0) {
+    if (frame.skyZenithStarDensity.w > 0.0) {
         color += stellarRadiance(frame, environmentDirection, spherical);
     }
     color += skyPointGlow(frame, direction);
 
-    if (frame.debugFlags.z != 0 || frame.outputParams.z > 0.5) {
+    if (frame.debugFlags.z != 0) {
         float density = frame.skyForwardFogDensity.w;
-        if (legacyOutput) {
-            float amount = exp(-abs(direction.y) * 12.0) * saturate(density * 14.0) * 0.38;
-            color = lerp(color, frame.skyFogColor.rgb, amount);
-        } else {
-            float upper = max(direction.y, 0.0);
-            float amount = 1.0 - exp(-density * 68.0 / (1.0 + 370.0 * upper * upper));
-            color = lerp(color, hazeRadiance(frame, direction, amount), amount);
-        }
+        float upper = max(direction.y, 0.0);
+        float amount = 1.0 - exp(-density * 68.0 / (1.0 + 370.0 * upper * upper));
+        color = lerp(color, hazeRadiance(frame, direction, amount), amount);
     }
-    if (frame.outputParams.z > 0.5) color = legacyDisplayEncode(color, frame.outputParams.x);
     // The renderFrame path leaves exposure/tone mapping and display encoding to post.
     return float4(max(color, 0.0), 1.0);
 }

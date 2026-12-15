@@ -1,9 +1,9 @@
 #include <wyrm/render3d.hpp>
-#include <wyrm/metrics/recorder.hpp>
 
 #include "graphics/device_access.hpp"
 #include "graphics/shader_loader.hpp"
 #include "gpu.hpp"
+#include "gpu_timings.hpp"
 #include "graph_plan.hpp"
 #include "ibl.hpp"
 #include "post.hpp"
@@ -16,20 +16,15 @@
 
 #include <algorithm>
 #include <bit>
-#include <iomanip>
-#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
-#include <locale>
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <chrono>
 #include <unordered_map>
-#include <sstream>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -60,11 +55,10 @@ namespace {
 using FrameGpu = gpu::FrameData;
 using ObjectGpu = gpu::ObjectData;
 using ScenePushConstants = gpu::MeshPushConstants;
-using SkyPushConstants = gpu::SkyPushConstants;
 constexpr std::uint32_t kNoTexture = gpu::kNoTexture;
 
-// Shared by the GPU upload and settingsJson(). Bloom is extracted in scene-linear
-// units, before exposure; the soft knee excludes sub-white contributions.
+// Bloom is extracted in scene-linear units, before exposure; the soft knee excludes
+// sub-white contributions.
 constexpr float kBloomThreshold = 1.6f;
 constexpr float kBloomSoftKnee = 0.6f;
 constexpr float kBloomIntensity = 0.14f;
@@ -77,7 +71,7 @@ constexpr std::uint32_t kVolumeSteps = 12;
 constexpr std::uint32_t kIblEnvironmentVersion = 2;  // Smooth horizon and directional reflection bands.
 constexpr detail::ibl::BakeConfig kIblBake{};
 
-static_assert(sizeof(FrameGpu) == 736);
+static_assert(sizeof(FrameGpu) == 688);
 static_assert(sizeof(ObjectGpu) == 208);
 
 // LVK negates viewport height; undo that because projection already corrects Vulkan Y.
@@ -153,7 +147,6 @@ glm::mat4 Camera::projection(float aspectRatio) const {
 struct Renderer::Impl final {
   struct MeshGpu final {
     std::string key;
-    std::string allocationKey;
     std::vector<std::weak_ptr<const MeshData>> owners;
     lvk::Holder<lvk::BufferHandle> vertices;
     lvk::Holder<lvk::BufferHandle> indices;
@@ -175,25 +168,18 @@ struct Renderer::Impl final {
     lvk::Holder<lvk::TextureHandle> texture;
     std::vector<std::weak_ptr<const ImageData>> imageOwners;
     std::vector<std::weak_ptr<const Material>> materialOwners;
-    std::string allocationKey;
-    std::uint64_t allocationBytes = 0;
   };
 
   struct ImageTarget final {
     lvk::Holder<lvk::TextureHandle> texture;
     core::Extent2D extent{};
     graph::Format format = graph::Format::RGBA16Float;
-    std::uint64_t allocationBytes = 0;
-    std::string allocationKey;
+    graph::Usage usage = graph::Usage::Sampled;
   };
 
   struct EnvironmentGpu final {
-    SkySettings sky;
-    DirectionalLight directional;
     detail::ibl::GpuData gpu;
     std::uint64_t hash = 0;
-    std::uint64_t allocationBytes = 0;
-    std::string allocationKey;
   };
 
   struct FrameSlot final {
@@ -201,13 +187,12 @@ struct Renderer::Impl final {
     lvk::Holder<lvk::BufferHandle> frameBuffer;
     lvk::Holder<lvk::BufferHandle> objectBuffer;
     std::size_t objectBufferCapacity = 0;
-    std::string frameAllocationKey;
-    std::string objectAllocationKey;
-    lvk::Holder<lvk::TextureHandle> legacyShadowTexture;
-    std::uint32_t legacyShadowTextureSize = 0;
-    std::string legacyShadowAllocationKey;
+    std::vector<ObjectGpu> objectData;
     lvk::SubmitHandle pending{};
-    std::unordered_map<std::string, ImageTarget> targets;
+    std::vector<ImageTarget> targets;
+    std::vector<lvk::TextureHandle> sampledImages;
+    std::unique_ptr<detail::GpuTimings> gpuTimings;
+    bool hasGpuTimings = false;
     std::shared_ptr<EnvironmentGpu> environment;
     std::vector<SceneObject> retainedObjects;
     std::unordered_set<std::string> retainedMeshKeys;
@@ -218,6 +203,12 @@ struct Renderer::Impl final {
     lvk::Holder<lvk::RenderPipelineHandle> doubleSided;
     lvk::Holder<lvk::RenderPipelineHandle> singleSidedCCW;
     lvk::Holder<lvk::RenderPipelineHandle> singleSidedMirrored;
+  };
+
+  struct CachedPlan final {
+    core::Extent2D extent{};
+    graph::PlanOptions options{};
+    graph::FrameGraphPlan plan;
   };
 
   template <typename T>
@@ -315,10 +306,6 @@ struct Renderer::Impl final {
     configureVertexInput(sceneDesc.vertexInput);
     scenePipelines = createRasterPipelines(sceneDesc, "wyrm-render3d-hdr-pbr");
 
-    lvk::RenderPipelineDesc legacySceneDesc = sceneDesc;
-    legacySceneDesc.color[0].format = graphics::kDeviceColorFormat;
-    legacyScenePipelines = createRasterPipelines(legacySceneDesc, "wyrm-render3d-legacy-pbr");
-
     lvk::RenderPipelineDesc shadowDesc;
     shadowDesc.smVert = shadowVertex;
     shadowDesc.depthFormat = lvk::Format_Z_F32;
@@ -346,14 +333,6 @@ struct Renderer::Impl final {
     skyDesc.debugName = "wyrm-render3d-hdr-sky";
     skyPipeline = createPipeline(skyDesc, "LVK create HDR sky pipeline");
 
-    lvk::RenderPipelineDesc legacySkyDesc;
-    legacySkyDesc.smVert = skyVertex;
-    legacySkyDesc.smFrag = skyFragment;
-    legacySkyDesc.color[0].format = graphics::kDeviceColorFormat;
-    legacySkyDesc.cullMode = lvk::CullMode_None;
-    legacySkyDesc.debugName = "wyrm-render3d-legacy-sky";
-    legacySkyPipeline = createPipeline(legacySkyDesc, "LVK create legacy sky pipeline");
-
     aoPipeline = createAirPipeline(aoFragment, lvk::Format_R_UN8, "wyrm-render3d-ao");
     aoDenoisePipeline = createAirPipeline(aoDenoiseFragment, lvk::Format_R_UN8, "wyrm-render3d-ao-denoise");
     scatterPipeline = createAirPipeline(scatterFragment, lvk::Format_RGBA_F16, "wyrm-render3d-scatter");
@@ -377,40 +356,6 @@ struct Renderer::Impl final {
   }
   ~Impl() {
     for (FrameSlot& slot : frameSlots) waitForSlot(slot);
-    auto* recorder = graphics::detail::DeviceAccess::recorder(device);
-    if (!recorder) return;
-    for (FrameSlot& slot : frameSlots) {
-      if (!slot.legacyShadowAllocationKey.empty()) {
-        recorder->releaseAllocation(slot.legacyShadowAllocationKey);
-      }
-    }
-    for (FrameSlot& slot : frameSlots) {
-      if (!slot.frameAllocationKey.empty()) recorder->releaseAllocation(slot.frameAllocationKey);
-      if (!slot.objectAllocationKey.empty()) recorder->releaseAllocation(slot.objectAllocationKey);
-      for (auto& [name, target] : slot.targets) {
-        (void)name;
-        if (!target.allocationKey.empty()) recorder->releaseAllocation(target.allocationKey);
-      }
-    }
-    for (const auto& [key, texture] : textureCache) {
-      (void)key;
-      if (!texture.allocationKey.empty()) recorder->releaseAllocation(texture.allocationKey);
-    }
-    for (const auto& [key, mesh] : meshes) {
-      (void)key;
-      if (!mesh.allocationKey.empty()) {
-        recorder->releaseAllocation(mesh.allocationKey + ":vertices");
-        recorder->releaseAllocation(mesh.allocationKey + ":indices");
-      }
-    }
-    std::unordered_set<std::string> environments;
-    const auto releaseEnvironment = [&](const std::shared_ptr<EnvironmentGpu>& environment) {
-      if (environment && environments.insert(environment->allocationKey).second) {
-        recorder->releaseAllocation(environment->allocationKey);
-      }
-    };
-    releaseEnvironment(currentEnvironment);
-    for (const FrameSlot& slot : frameSlots) releaseEnvironment(slot.environment);
   }
 
 
@@ -485,9 +430,6 @@ struct Renderer::Impl final {
     if (!buffer.valid()) {
       throw std::runtime_error(std::string("LVK returned an invalid buffer: ") + debugName);
     }
-    if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
-      recorder->trackAllocation(std::string("render3d-storage-buffer:") + debugName, size);
-    }
     return buffer;
   }
 
@@ -495,7 +437,6 @@ struct Renderer::Impl final {
     if (!slot.frameBuffer.valid()) {
       const std::string name = "wyrm-render3d-slot" + std::to_string(slot.index) + "-frame-data";
       slot.frameBuffer = createStorageBuffer(sizeof(FrameGpu), name.c_str());
-      slot.frameAllocationKey = "render3d-storage-buffer:" + name;
     }
   }
   std::size_t objectBufferCapacityForCount(std::size_t objectCount) const {
@@ -527,15 +468,9 @@ struct Renderer::Impl final {
     if (newCapacity <= slot.objectBufferCapacity) {
       return;
     }
-    if (!slot.objectAllocationKey.empty()) {
-      if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
-        recorder->releaseAllocation(slot.objectAllocationKey);
-      }
-    }
     const std::string name = "wyrm-render3d-slot" + std::to_string(slot.index) + "-object-data";
     slot.objectBuffer = createStorageBuffer(newCapacity, name.c_str());
     slot.objectBufferCapacity = newCapacity;
-    slot.objectAllocationKey = "render3d-storage-buffer:" + name;
   }
 
   static lvk::Format lvkFormat(graph::Format format) {
@@ -560,53 +495,21 @@ struct Renderer::Impl final {
     throw std::invalid_argument("render graph requested an unknown Vulkan format");
   }
 
-  static std::uint32_t bytesPerPixel(graph::Format format) {
-    switch (format) {
-      case graph::Format::R8Unorm: return 1;
-      case graph::Format::R16Float: return 2;
-      case graph::Format::RGBA8Unorm: return 4;
-      case graph::Format::RGBA16Float: return 8;
-      case graph::Format::D32Float: return 4;
-    }
-    throw std::invalid_argument("render graph requested an unknown bytes-per-pixel format");
-  }
-
-  void releaseImageTarget(ImageTarget& target) noexcept {
-    if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
-      if (!target.allocationKey.empty()) recorder->releaseAllocation(target.allocationKey);
-    }
-  }
-
   void ensureGraphTargets(FrameSlot& slot, const graph::FrameGraphPlan& plan) {
-    std::unordered_set<std::string> required;
-    for (const graph::Resource& resource : plan.graph.resources()) {
-      if (resource.desc.external) continue;
-      required.insert(resource.desc.name);
-    }
-    for (auto it = slot.targets.begin(); it != slot.targets.end();) {
-      if (required.contains(it->first)) {
-        ++it;
-      } else {
-        releaseImageTarget(it->second);
-        it = slot.targets.erase(it);
-      }
-    }
-
-    for (const graph::Resource& resource : plan.graph.resources()) {
+    const std::vector<graph::Resource>& resources = plan.graph.resources();
+    if (slot.targets.size() < resources.size()) slot.targets.resize(resources.size());
+    for (std::size_t index = 0; index < resources.size(); ++index) {
+      const graph::Resource& resource = resources[index];
       const graph::ResourceDesc& desc = resource.desc;
       if (desc.external) continue;
       if (desc.extent.empty()) {
         throw std::runtime_error("render graph produced an empty target: " + desc.name);
       }
-      auto found = slot.targets.find(desc.name);
-      if (found != slot.targets.end() && found->second.extent.width == desc.extent.width &&
-          found->second.extent.height == desc.extent.height && found->second.format == desc.format &&
-          found->second.texture.valid()) {
+      const ImageTarget& current = slot.targets[index];
+      if (current.extent.width == desc.extent.width &&
+          current.extent.height == desc.extent.height && current.format == desc.format &&
+          current.usage == desc.usage && current.texture.valid()) {
         continue;
-      }
-      if (found != slot.targets.end()) {
-        releaseImageTarget(found->second);
-        slot.targets.erase(found);
       }
 
       const bool depth = desc.format == graph::Format::D32Float;
@@ -642,17 +545,11 @@ struct Renderer::Impl final {
         throw std::runtime_error("LVK created an incompatible " + stage + " (" +
                                  std::string(graph::toString(desc.format)) + ")");
       }
-      ImageTarget target;
+      ImageTarget& target = slot.targets[index];
       target.texture = std::move(texture);
       target.extent = desc.extent;
       target.format = desc.format;
-      target.allocationBytes = static_cast<std::uint64_t>(desc.extent.width) *
-                               desc.extent.height * bytesPerPixel(desc.format);
-      target.allocationKey = "render3d." + debugName;
-      if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
-        recorder->trackAllocation(target.allocationKey, target.allocationBytes);
-      }
-      slot.targets.emplace(desc.name, std::move(target));
+      target.usage = desc.usage;
     }
   }
 
@@ -660,7 +557,7 @@ struct Renderer::Impl final {
                               graph::ResourceId id) {
     const graph::Resource& resource = plan.graph.resource(id);
     if (resource.desc.external) return graphics::colorTarget(device);
-    return slot.targets.at(resource.desc.name).texture;
+    return slot.targets[id.value].texture;
   }
 
   std::uint32_t targetIndex(FrameSlot& slot, const graph::FrameGraphPlan& plan,
@@ -671,16 +568,18 @@ struct Renderer::Impl final {
     return plan.graph.resource(id).desc.extent;
   }
 
-  std::vector<lvk::TextureHandle> sampledFor(FrameSlot& slot, const graph::FrameGraphPlan& plan,
-                                             const graph::Pass& pass) {
-    std::vector<lvk::TextureHandle> sampled;
-    std::unordered_set<std::uint32_t> seen;
+  void sampledFor(FrameSlot& slot, const graph::FrameGraphPlan& plan,
+                  const graph::Pass& pass, std::vector<lvk::TextureHandle>& sampled) {
+    sampled.clear();
     for (const graph::ResourceRead& read : pass.desc.reads) {
       if (read.access != graph::ReadAccess::Sampled) continue;
       const lvk::TextureHandle texture = targetFor(slot, plan, read.resource);
-      if (seen.insert(texture.index()).second) sampled.push_back(texture);
+      const auto found = std::find_if(sampled.begin(), sampled.end(),
+                                      [texture](lvk::TextureHandle item) {
+                                        return item.index() == texture.index();
+                                      });
+      if (found == sampled.end()) sampled.push_back(texture);
     }
-    return sampled;
   }
 
   static gpu::FullscreenPushConstants fullscreenPush(std::uint64_t frameAddress, gpu::FullscreenOp op,
@@ -692,15 +591,7 @@ struct Renderer::Impl final {
   }
   void waitForSlot(FrameSlot& slot) {
     if (!slot.pending.empty() && !context.isReady(slot.pending)) {
-      auto* recorder = graphics::detail::DeviceAccess::recorder(device);
-      const bool measure = recorder != nullptr && recorder->collectingFrame();
-      const auto waitStart = measure ? std::chrono::steady_clock::now()
-                                     : std::chrono::steady_clock::time_point{};
       context.wait(slot.pending);
-      if (measure) {
-        recorder->recordWait(std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - waitStart).count(), metrics::WaitKind::Render);
-      }
     }
     slot.pending = {};
     slot.retainedObjects.clear();
@@ -728,13 +619,6 @@ struct Renderer::Impl final {
     return hash;
   }
 
-  static std::string environmentHashString(std::uint64_t hash) {
-    std::ostringstream text;
-    text.imbue(std::locale::classic());
-    text << std::hex << std::setfill('0') << std::setw(16) << hash;
-    return text.str();
-  }
-
   void ensureEnvironment(const Scene& scene, std::uint64_t hash) {
     if (currentEnvironment && currentEnvironment->hash == hash) return;
 
@@ -746,45 +630,20 @@ struct Renderer::Impl final {
       }
     }
     if (matching) {
-      const bool oldOnlyRenderer = currentEnvironment && currentEnvironment.use_count() == 1;
-      const std::string oldKey = oldOnlyRenderer ? currentEnvironment->allocationKey : std::string{};
       currentEnvironment = std::move(matching);
-      if (oldOnlyRenderer) {
-        if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
-          recorder->releaseAllocation(oldKey);
-        }
-      }
       return;
     }
 
-    const bool oldOnlyRenderer = currentEnvironment && currentEnvironment.use_count() == 1;
-    const std::string oldKey = oldOnlyRenderer ? currentEnvironment->allocationKey : std::string{};
     detail::ibl::CpuData cpu = detail::ibl::bake(scene.sky, scene.lighting.directional, kIblBake);
-    std::uint64_t pixelCount = cpu.irradiance.pixels.size() + cpu.brdfLut.pixels.size();
-    for (const detail::ibl::Image& level : cpu.prefilteredSpecular) pixelCount += level.pixels.size();
     auto environment = std::make_shared<EnvironmentGpu>();
-    environment->sky = scene.sky;
-    environment->directional = scene.lighting.directional;
     environment->gpu = detail::ibl::upload(context, graphics::physicalDevice(device), cpu,
                                            "wyrm-render3d-ibl");
     environment->hash = hash;
-    environment->allocationBytes = pixelCount * 8U;
-    environment->allocationKey = "render3d-ibl-instance:" + std::to_string(++iblAllocationSerial) +
-                                 ":" + environmentHashString(hash);
-    if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
-      recorder->trackAllocation(environment->allocationKey, environment->allocationBytes);
-      if (oldOnlyRenderer) recorder->releaseAllocation(oldKey);
-    }
     currentEnvironment = std::move(environment);
   }
 
   void setSlotEnvironment(FrameSlot& slot, bool enabled) {
     if (slot.environment && (!enabled || slot.environment != currentEnvironment)) {
-      if (slot.environment != currentEnvironment && slot.environment.use_count() == 1) {
-        if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
-          recorder->releaseAllocation(slot.environment->allocationKey);
-        }
-      }
       slot.environment.reset();
     }
     if (enabled) slot.environment = currentEnvironment;
@@ -832,19 +691,8 @@ struct Renderer::Impl final {
       gpu.texture = std::move(texture);
       if (image) rememberOwner(gpu.imageOwners, image);
       else rememberOwner(gpu.materialOwners, owner);
-      gpu.allocationKey = "render3d-texture:" + key;
-      std::uint32_t mipWidth = width;
-      std::uint32_t mipHeight = height;
-      for (std::uint32_t level = 0; level < mipLevels; ++level) {
-        gpu.allocationBytes += static_cast<std::uint64_t>(mipWidth) * mipHeight * 4U;
-        mipWidth = std::max(1U, mipWidth / 2U);
-        mipHeight = std::max(1U, mipHeight / 2U);
-      }
       const auto [entry, inserted] = textureCache.emplace(key, std::move(gpu));
       if (inserted) {
-        if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
-          recorder->trackAllocation(entry->second.allocationKey, entry->second.allocationBytes);
-        }
         ++imageUploads;
       } else {
         if (image) rememberOwner(entry->second.imageOwners, image);
@@ -983,19 +831,12 @@ struct Renderer::Impl final {
     }
     MeshGpu gpu;
     gpu.key = key;
-    gpu.allocationKey = "render3d-mesh:" + key;
     gpu.vertices = std::move(vertices);
     gpu.indices = std::move(indices);
     gpu.indexCount = static_cast<std::uint32_t>(mesh->indices.size());
     gpu.owners.emplace_back(mesh);
     const auto [entry, inserted] = meshes.emplace(key, std::move(gpu));
     if (inserted) {
-      if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
-        recorder->trackAllocation(entry->second.allocationKey + ":vertices",
-                                  mesh->vertices.size() * sizeof(Vertex));
-        recorder->trackAllocation(entry->second.allocationKey + ":indices",
-                                  mesh->indices.size() * sizeof(std::uint32_t));
-      }
       ++meshUploads;
     } else {
       rememberOwner(entry->second.owners, mesh);
@@ -1105,14 +946,10 @@ struct Renderer::Impl final {
         }
       }
     } catch (...) {
-      auto* recorder = graphics::detail::DeviceAccess::recorder(device);
       for (auto it = textureCache.begin(); it != textureCache.end();) {
         if (oldTextures.contains(it->first)) {
           ++it;
           continue;
-        }
-        if (recorder && !it->second.allocationKey.empty()) {
-          recorder->releaseAllocation(it->second.allocationKey);
         }
         it = textureCache.erase(it);
       }
@@ -1127,10 +964,6 @@ struct Renderer::Impl final {
         if (oldMeshes.contains(it->first)) {
           ++it;
           continue;
-        }
-        if (recorder && !it->second.allocationKey.empty()) {
-          recorder->releaseAllocation(it->second.allocationKey + ":vertices");
-          recorder->releaseAllocation(it->second.allocationKey + ":indices");
         }
         it = meshes.erase(it);
       }
@@ -1160,7 +993,6 @@ struct Renderer::Impl final {
       return false;
     };
 
-    auto* recorder = graphics::detail::DeviceAccess::recorder(device);
     for (auto it = materials.begin(); it != materials.end();) {
       if (hasLiveOwner(it->second.owners) || materialInFlight(it->first)) {
         ++it;
@@ -1174,9 +1006,6 @@ struct Renderer::Impl final {
       if (externallyOwned || imageInFlight(it->first)) {
         ++it;
       } else {
-        if (recorder && !it->second.allocationKey.empty()) {
-          recorder->releaseAllocation(it->second.allocationKey);
-        }
         it = textureCache.erase(it);
       }
     }
@@ -1184,10 +1013,6 @@ struct Renderer::Impl final {
       if (hasLiveOwner(it->second.owners) || meshInFlight(it->first)) {
         ++it;
       } else {
-        if (recorder && !it->second.allocationKey.empty()) {
-          recorder->releaseAllocation(it->second.allocationKey + ":vertices");
-          recorder->releaseAllocation(it->second.allocationKey + ":indices");
-        }
         it = meshes.erase(it);
       }
     }
@@ -1241,8 +1066,8 @@ struct Renderer::Impl final {
     return projection * view;
   }
 
-  FrameGpu makeFrameData(const Scene& scene, float aspect, bool legacyOutput,
-                         lvk::TextureHandle shadow, core::Extent2D extent,
+  FrameGpu makeFrameData(const Scene& scene, float aspect, lvk::TextureHandle shadow,
+                         core::Extent2D extent,
                          glm::uvec4 screenTextureIds,
                          const EnvironmentGpu* environment = nullptr) const {
     if (scene.lighting.pointLightCount > scene.lighting.pointLights.size()) {
@@ -1262,34 +1087,29 @@ struct Renderer::Impl final {
     frame.shadowTexture = shadow.index();
     frame.linearSampler = linearSampler.index();
     frame.shadowMapSize = checkedTextureSize(directional.shadowMapSize);
-    frame.environmentZenith = glm::vec4(scene.sky.zenithColor, 1.0f);
-    frame.environmentHorizon = glm::vec4(scene.sky.horizonColor, 1.0f);
     const float fogDensity = std::max(scene.sky.fogDensity, 0.0f);
     frame.environmentFogDensity = glm::vec4(scene.sky.fogColor, fogDensity);
-    const bool useIbl = !legacyOutput && renderSettings.ibl && environment != nullptr;
+    const bool useIbl = renderSettings.ibl && environment != nullptr;
     if (useIbl) {
       frame.iblTextureIds = glm::uvec4(environment->gpu.irradianceIndex(),
                                        environment->gpu.prefilteredSpecularIndex(),
                                        environment->gpu.brdfLutIndex(), kNoTexture);
     }
     frame.iblParameters = glm::vec4(useIbl ? static_cast<float>(environment->gpu.prefilteredMipCount) : 0.0f,
-                                   legacyOutput ? 0.0f : renderSettings.iblRotationRadians,
+                                   renderSettings.iblRotationRadians,
                                    1.0f,
                                    static_cast<float>(useIbl ? environment->gpu.samplerIndex()
                                                              : linearSampler.index()));
-    frame.effectFlags = legacyOutput
-                            ? glm::uvec4(0)
-                            : glm::uvec4(static_cast<std::uint32_t>(useIbl),
-                                         static_cast<std::uint32_t>(renderSettings.ao),
-                                         static_cast<std::uint32_t>(renderSettings.volume),
-                                         static_cast<std::uint32_t>(renderSettings.bloom));
-    frame.debugFlags = glm::uvec4(legacyOutput ? 0U : static_cast<std::uint32_t>(renderSettings.aa),
-                                  legacyOutput ? 1U : static_cast<std::uint32_t>(renderSettings.pointGlow),
-                                  legacyOutput ? 1U : static_cast<std::uint32_t>(renderSettings.fog),
-                                  legacyOutput ? 0U : static_cast<std::uint32_t>(renderSettings.debugView));
-    frame.outputParams = glm::vec4(legacyOutput ? 0.0f : renderSettings.exposureEV,
-                                   legacyOutput ? 0.0f : static_cast<float>(renderSettings.toneMap),
-                                   legacyOutput ? 1.0f : 0.0f, 0.0f);
+    frame.effectFlags = glm::uvec4(static_cast<std::uint32_t>(useIbl),
+                                   static_cast<std::uint32_t>(renderSettings.ao),
+                                   static_cast<std::uint32_t>(renderSettings.volume),
+                                   static_cast<std::uint32_t>(renderSettings.bloom));
+    frame.debugFlags = glm::uvec4(static_cast<std::uint32_t>(renderSettings.aa),
+                                  static_cast<std::uint32_t>(renderSettings.pointGlow),
+                                  static_cast<std::uint32_t>(renderSettings.fog),
+                                  static_cast<std::uint32_t>(renderSettings.debugView));
+    frame.outputParams = glm::vec4(renderSettings.exposureEV,
+                                   static_cast<float>(renderSettings.toneMap), 0.0f, 0.0f);
     frame.cameraPlanes = glm::vec4(scene.camera.nearPlane, scene.camera.farPlane,
                                    static_cast<float>(extent.width), static_cast<float>(extent.height));
     frame.bloomParameters = glm::vec4(kBloomThreshold, kBloomSoftKnee, kBloomIntensity, 0.0f);
@@ -1309,7 +1129,6 @@ struct Renderer::Impl final {
     frame.skyZenithStarDensity = glm::vec4(scene.sky.zenithColor, std::clamp(scene.sky.starDensity, 0.0f, 1.0f));
     frame.skyHorizonStarScale = glm::vec4(scene.sky.horizonColor, 1.0f);
     frame.skyStarColor = glm::vec4(scene.sky.starColor, 1.0f);
-    frame.skyFogColor = glm::vec4(scene.sky.fogColor, 1.0f);
 
     for (std::uint32_t i = 0; i < scene.lighting.pointLightCount; ++i) {
       const PointLight& light = scene.lighting.pointLights[i];
@@ -1325,60 +1144,11 @@ struct Renderer::Impl final {
     return frame;
   }
 
-  void prepareFrame(const Scene& scene, float aspect, FrameSlot& slot, bool legacyOutput = false) {
-    const std::uint32_t shadowSize = checkedTextureSize(scene.lighting.directional.shadowMapSize);
-    ensureLegacyShadowTexture(slot, shadowSize);
-    const FrameGpu frame = makeFrameData(scene, aspect, legacyOutput, slot.legacyShadowTexture,
-                                         device.extent(), glm::uvec4(kNoTexture));
-    requireResult(context.upload(slot.frameBuffer, &frame, sizeof(frame)), "LVK upload frame data");
-  }
-
-  void ensureLegacyShadowTexture(FrameSlot& slot, std::uint32_t size) {
-    if (slot.legacyShadowTexture.valid() && slot.legacyShadowTextureSize == size) {
-      return;
-    }
-    constexpr VkFormatFeatureFlags features = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-                                             VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
-                                             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
-                                             VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-    constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT |
-                                        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-                                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                                        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    graphics::requireImageFormat(device, VK_FORMAT_D32_SFLOAT, features, usage, {size, size},
-                                 "render3d legacy shadow map D32");
-    if (!slot.legacyShadowAllocationKey.empty()) {
-      if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
-        recorder->releaseAllocation(slot.legacyShadowAllocationKey);
-      }
-    }
-    const std::string name = "wyrm-render3d-slot" + std::to_string(slot.index) + "-legacy-shadow-map";
-    lvk::Result result;
-    auto texture = context.createTexture({
-        .type = lvk::TextureType_2D,
-        .format = lvk::Format_Z_F32,
-        .dimensions = {size, size, 1},
-        .usage = static_cast<lvk::TextureUsageFlags>(lvk::TextureUsageBits_Sampled |
-                                                     lvk::TextureUsageBits_Attachment),
-        .debugName = name.c_str()},
-        name.c_str(), &result);
-    requireResult(result, "LVK create directional shadow map");
-    if (!texture.valid() || context.getFormat(texture) != lvk::Format_Z_F32) {
-      throw std::runtime_error("LVK returned an incompatible D32 shadow map");
-    }
-    slot.legacyShadowTexture = std::move(texture);
-    slot.legacyShadowTextureSize = size;
-    slot.legacyShadowAllocationKey = "render3d-shadow-map:" + name;
-    if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
-      const std::uint64_t shadowBytes = static_cast<std::uint64_t>(size) * size * sizeof(float);
-      recorder->trackAllocation(slot.legacyShadowAllocationKey, shadowBytes);
-    }
-  }
-
   void prepareObjects(const Scene& scene, FrameSlot& slot) {
     ensureObjectBuffer(scene.objects.size(), slot);
-    std::vector<ObjectGpu> objects;
-    objects.reserve(scene.objects.size());
+    std::vector<ObjectGpu>& objects = slot.objectData;
+    objects.clear();
+    if (objects.capacity() < scene.objects.size()) objects.reserve(scene.objects.size());
     for (const SceneObject& object : scene.objects) {
       const MeshGpu& cachedMesh = meshFor(object.mesh);
       const MaterialGpu& cachedMaterial = materialFor(object.material);
@@ -1428,24 +1198,14 @@ struct Renderer::Impl final {
       commands.cmdBindVertexBuffer(0, mesh.vertices);
       commands.cmdBindIndexBuffer(mesh.indices, lvk::IndexFormat_UI32);
       commands.cmdPushConstants(ScenePushConstants{frameAddress, objectAddress});
-      if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
-        recorder->recordDraw(mesh.indexCount / 3);
-      }
       commands.cmdDrawIndexed(mesh.indexCount);
     }
   }
 
 
   void drawShadowPass(lvk::ICommandBuffer& commands, const Scene& scene,
-                      lvk::TextureHandle target = {}, FrameSlot* slot = nullptr,
-                      bool legacyTiming = true) {
+                      lvk::TextureHandle target, FrameSlot& slot) {
     const std::uint32_t size = checkedTextureSize(scene.lighting.directional.shadowMapSize);
-    if (!target.valid()) {
-      if (slot == nullptr || !slot->legacyShadowTexture.valid()) {
-        throw std::logic_error("legacy shadow pass requires a prepared frame slot target");
-      }
-      target = slot->legacyShadowTexture;
-    }
     const lvk::TextureHandle shadowTarget = target;
     lvk::RenderPass pass;
     pass.depth.loadOp = lvk::LoadOp_Clear;
@@ -1454,11 +1214,6 @@ struct Renderer::Impl final {
     lvk::Framebuffer framebuffer;
     framebuffer.depthStencil.texture = shadowTarget;
 
-    if (legacyTiming) {
-      if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
-        recorder->gpuBegin(commands, metrics::GpuStage::Shadow);
-      }
-    }
     commands.cmdBeginRendering(pass, framebuffer);
     commands.cmdBindViewport(viewport({size, size}));
     commands.cmdBindScissorRect({0, 0, size, size});
@@ -1467,41 +1222,10 @@ struct Renderer::Impl final {
     commands.cmdSetDepthBiasEnable(true);
     commands.cmdSetDepthBias(1.25f, 1.75f, 0.0f);
 
-    drawMeshes(commands, scene, *slot, shadowPipelines);
+    drawMeshes(commands, scene, slot, shadowPipelines);
     commands.cmdSetDepthBiasEnable(false);
     commands.cmdEndRendering();
     commands.cmdTransitionToShaderReadOnly({shadowTarget}, lvk::Stage_Frag);
-    if (legacyTiming) {
-      if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
-        recorder->gpuEnd(commands, metrics::GpuStage::Shadow);
-      }
-    }
-  }
-
-  void drawScenePass(lvk::ICommandBuffer& commands, const Scene& scene, core::Extent2D extent,
-                     FrameSlot& slot) {
-    lvk::RenderPass pass;
-    pass.color[0].loadOp = lvk::LoadOp_Load;
-    pass.color[0].storeOp = lvk::StoreOp_Store;
-    pass.depth.loadOp = lvk::LoadOp_Load;
-    pass.depth.storeOp = lvk::StoreOp_Store;
-    lvk::Framebuffer framebuffer;
-    framebuffer.color[0].texture = graphics::colorTarget(device);
-    framebuffer.depthStencil.texture = graphics::depthTarget(device);
-
-    if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
-      recorder->gpuBegin(commands, metrics::GpuStage::Scene);
-    }
-    commands.cmdBeginRendering(pass, framebuffer);
-    commands.cmdBindViewport(viewport(extent));
-    commands.cmdBindScissorRect({0, 0, extent.width, extent.height});
-    commands.cmdBindRenderPipeline(legacyScenePipelines.doubleSided);
-    commands.cmdBindDepthState({.compareOp = lvk::CompareOp_Less, .isDepthWriteEnabled = true});
-    drawMeshes(commands, scene, slot, legacyScenePipelines);
-    commands.cmdEndRendering();
-    if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
-      recorder->gpuEnd(commands, metrics::GpuStage::Scene);
-    }
   }
 
   void drawPrepass(lvk::ICommandBuffer& commands, const Scene& scene, core::Extent2D extent,
@@ -1576,9 +1300,6 @@ struct Renderer::Impl final {
       commands.cmdBindDepthState({.compareOp = lvk::CompareOp_AlwaysPass, .isDepthWriteEnabled = false});
       commands.cmdPushConstants(gpu::SkyPushConstants{context.gpuAddress(slot.frameBuffer)});
       commands.cmdDraw(3);
-      if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
-        recorder->recordDraw(1);
-      }
     }
     if (!scene.objects.empty()) {
       commands.cmdBindRenderPipeline(scenePipelines.doubleSided);
@@ -1591,7 +1312,7 @@ struct Renderer::Impl final {
 
   void renderFrame(const Scene& scene) {
     if (frameSlots.empty()) throw std::logic_error("Render3D Device has no frame slots");
-    environmentFingerprint = environmentHash(scene.sky, scene.lighting.directional);
+    lastRenderedSlot.reset();
     const std::uint32_t slotIndex = static_cast<std::uint32_t>(renderSerial % frameSlots.size());
     graphics::selectFrameSlot(device, slotIndex);
     FrameSlot& slot = frameSlots.at(slotIndex);
@@ -1606,26 +1327,45 @@ struct Renderer::Impl final {
     options.aa = renderSettings.aa;
     options.shadowSize = checkedTextureSize(scene.lighting.directional.shadowMapSize);
     options.debugView = static_cast<std::uint32_t>(renderSettings.debugView);
-    graph::FrameGraphPlan plan = graph::buildFrameGraphPlan(extent, options);
+    if (!cachedPlan || cachedPlan->extent.width != extent.width ||
+        cachedPlan->extent.height != extent.height || cachedPlan->options != options) {
+      cachedPlan = CachedPlan{extent, options, graph::buildFrameGraphPlan(extent, options)};
+    }
+    const graph::FrameGraphPlan& plan = cachedPlan->plan;
 
     ensureGraphTargets(slot, plan);
     ensureFrameSlotBuffers(slot);
     prepareObjects(scene, slot);
-    if (renderSettings.ibl) ensureEnvironment(scene, *environmentFingerprint);
+    if (renderSettings.ibl) {
+      ensureEnvironment(scene, environmentHash(scene.sky, scene.lighting.directional));
+    }
     setSlotEnvironment(slot, renderSettings.ibl);
 
     const std::uint32_t aoId = plan.ao ? targetIndex(slot, plan, *plan.ao) : kNoTexture;
     const std::uint32_t depthId = targetIndex(slot, plan, plan.depth);
     const std::uint32_t normalId = plan.normal ? targetIndex(slot, plan, *plan.normal) : kNoTexture;
     const glm::uvec4 screenIds{aoId, depthId, normalId, kNoTexture};
-    const FrameGpu frame = makeFrameData(scene, aspect, false, targetFor(slot, plan, plan.shadow),
+    const FrameGpu frame = makeFrameData(scene, aspect, targetFor(slot, plan, plan.shadow),
                                          extent, screenIds, slot.environment.get());
     requireResult(context.upload(slot.frameBuffer, &frame, sizeof(frame)), "LVK upload frame-slot data");
 
     lvk::ICommandBuffer& commands = context.acquireCommandBuffer();
-    auto* recorder = graphics::detail::DeviceAccess::recorder(device);
-    if (recorder) recorder->gpuFrameBegin(commands);
+    bool recordGpuTimings = false;
+    if (renderSettings.gpuTimings) {
+      if (!slot.gpuTimings) {
+        slot.gpuTimings = std::make_unique<detail::GpuTimings>(
+            graphics::physicalDevice(device), graphics::vkDevice(device),
+            graphics::graphicsQueueFamilyIndex(device));
+      }
+      if (slot.gpuTimings->supported()) {
+        recordGpuTimings = slot.gpuTimings->beginFrame(
+            static_cast<VkCommandBuffer>(commands), plan.execution.order.size());
+      }
+    }
     const std::uint64_t frameAddress = context.gpuAddress(slot.frameBuffer);
+    std::vector<lvk::TextureHandle>& sampled = slot.sampledImages;
+    sampled.clear();
+    if (sampled.capacity() < 4) sampled.reserve(4);
 
     const auto makeSampledPush = [&](const graph::Pass& pass, gpu::FullscreenOp op,
                                      std::uint32_t level, glm::uvec4 sources,
@@ -1646,10 +1386,9 @@ struct Renderer::Impl final {
 
     for (graph::PassId passId : plan.execution.order) {
       const graph::Pass& pass = plan.graph.pass(passId);
-      if (recorder) recorder->gpuBegin(commands, std::string_view(pass.desc.name));
       switch (pass.desc.op) {
         case graph::Op::Shadow: {
-          drawShadowPass(commands, scene, targetFor(slot, plan, plan.shadow), &slot, false);
+          drawShadowPass(commands, scene, targetFor(slot, plan, plan.shadow), slot);
           break;
         }
         case graph::Op::Prepass: {
@@ -1659,66 +1398,60 @@ struct Renderer::Impl final {
         }
         case graph::Op::AO: {
           const graph::ResourceId output = *plan.aoRaw;
-          auto sampled = sampledFor(slot, plan, pass);
+          sampledFor(slot, plan, pass, sampled);
           const auto push = makeSampledPush(pass, gpu::FullscreenOp::AO, 0,
                                             sourceIds({plan.depth, *plan.normal}),
                                             plan.depth, output);
           drawAirPass(commands, aoPipeline, targetFor(slot, plan, output),
                       resourceExtent(plan, output), sampled, push);
-          if (recorder) recorder->recordDraw(1);
           break;
         }
         case graph::Op::AODenoise: {
           const graph::ResourceId output = *plan.ao;
-          auto sampled = sampledFor(slot, plan, pass);
+          sampledFor(slot, plan, pass, sampled);
           const auto push = makeSampledPush(pass, gpu::FullscreenOp::AODenoise, 0,
                                             sourceIds({*plan.aoRaw, plan.depth, *plan.normal}),
                                             *plan.aoRaw, output);
           drawAirPass(commands, aoDenoisePipeline, targetFor(slot, plan, output),
                       resourceExtent(plan, output), sampled, push);
-          if (recorder) recorder->recordDraw(1);
           break;
         }
         case graph::Op::SkyOpaque: {
-          auto sampled = sampledFor(slot, plan, pass);
+          sampledFor(slot, plan, pass, sampled);
           drawSkyOpaque(commands, scene, extent, plan, slot, targetFor(slot, plan, plan.hdr),
                         targetFor(slot, plan, plan.depth), sampled);
           break;
         }
         case graph::Op::Scatter: {
           const graph::ResourceId output = *plan.scatter;
-          auto sampled = sampledFor(slot, plan, pass);
+          sampledFor(slot, plan, pass, sampled);
           const auto push = makeSampledPush(pass, gpu::FullscreenOp::Scatter, 0,
                                             sourceIds({plan.depth, plan.shadow}),
                                             plan.depth, output);
           drawAirPass(commands, scatterPipeline, targetFor(slot, plan, output),
                       resourceExtent(plan, output), sampled, push);
-          if (recorder) recorder->recordDraw(1);
           break;
         }
         case graph::Op::ScatterComposite: {
           const graph::ResourceId output = *plan.scatteredHdr;
-          auto sampled = sampledFor(slot, plan, pass);
+          sampledFor(slot, plan, pass, sampled);
           const auto push = makeSampledPush(pass, gpu::FullscreenOp::ScatterComposite, 0,
                                             sourceIds({plan.hdr, *plan.scatter, plan.depth}),
                                             plan.hdr, output);
           drawAirPass(commands, scatterCompositePipeline, targetFor(slot, plan, output),
                       resourceExtent(plan, output), sampled, push);
-          if (recorder) recorder->recordDraw(1);
           break;
         }
         case graph::Op::BloomDown:
         case graph::Op::BloomUp: {
           const graph::ResourceId output = pass.desc.writes.front().resource;
-          auto sampled = sampledFor(slot, plan, pass);
+          sampledFor(slot, plan, pass, sampled);
           if (sampled.empty()) throw std::logic_error("Bloom pass has no sampled input");
           glm::uvec4 sources(kNoTexture);
           for (std::size_t i = 0; i < std::min<std::size_t>(sampled.size(), 2); ++i) {
             sources[static_cast<glm::length_t>(i)] = sampled[i].index();
           }
-          const std::size_t dot = pass.desc.name.find('.');
-          const std::uint32_t level = dot == std::string::npos ? 0U
-              : static_cast<std::uint32_t>(std::stoul(pass.desc.name.substr(dot + 1U)));
+          const std::uint32_t level = pass.desc.level;
           const graph::ResourceId firstInput = pass.desc.reads.front().resource;
           const auto push = makeSampledPush(pass,
               pass.desc.op == graph::Op::BloomDown ? gpu::FullscreenOp::BloomDown : gpu::FullscreenOp::BloomUp,
@@ -1732,36 +1465,18 @@ struct Renderer::Impl final {
               pass.desc.op == graph::Op::BloomDown ? detail::PostPass::BloomDown : detail::PostPass::BloomUp,
               renderPass, framebuffer, resourceExtent(plan, output),
               ldr::Span<lvk::TextureHandle>(sampled.data(), sampled.size()), push, lvk::Format_RGBA_F16);
-          if (recorder) recorder->recordDraw(1);
           break;
         }
         case graph::Op::ToneMap: {
           const graph::ResourceId output = pass.desc.writes.front().resource;
-          auto sampled = sampledFor(slot, plan, pass);
+          sampledFor(slot, plan, pass, sampled);
           std::uint32_t bloomTexture = plan.bloomOutput ? targetIndex(slot, plan, *plan.bloomOutput) : kNoTexture;
-          std::uint32_t debugTexture = targetIndex(slot, plan, plan.resolvedHdr);
-          switch (renderSettings.debugView) {
-            case DebugView::Normal:
-            case DebugView::Roughness:
-            case DebugView::Metallic:
-            case DebugView::Albedo:
-              debugTexture = targetIndex(slot, plan, plan.hdr);
-              break;
-            case DebugView::Depth:
-              debugTexture = targetIndex(slot, plan, plan.depth);
-              break;
-            case DebugView::Shadow:
-              debugTexture = targetIndex(slot, plan, plan.shadow);
-              break;
-            case DebugView::AO:
-              debugTexture = plan.ao ? targetIndex(slot, plan, *plan.ao) : kNoTexture;
-              break;
-            case DebugView::Bloom:
-              debugTexture = plan.bloomOutput ? targetIndex(slot, plan, *plan.bloomOutput) : kNoTexture;
-              break;
-            case DebugView::Final:
-            case DebugView::Linear:
-              break;
+          std::uint32_t debugTexture = kNoTexture;
+          if (plan.debugSource) {
+            debugTexture = targetIndex(slot, plan, *plan.debugSource);
+          } else if (renderSettings.debugView == DebugView::Final ||
+                     renderSettings.debugView == DebugView::Linear) {
+            debugTexture = targetIndex(slot, plan, plan.resolvedHdr);
           }
           const graph::ResourceId firstInput = plan.resolvedHdr;
           const auto push = fullscreenPush(frameAddress, gpu::FullscreenOp::ToneMap, 0,
@@ -1778,13 +1493,12 @@ struct Renderer::Impl final {
                               resourceExtent(plan, output),
                               ldr::Span<lvk::TextureHandle>(sampled.data(), sampled.size()), push,
                               lvkFormat(plan.graph.resource(output).desc.format));
-          if (recorder) recorder->recordDraw(1);
           break;
         }
         case graph::Op::FXAA: {
           const graph::ResourceId input = pass.desc.reads.front().resource;
           const graph::ResourceId output = pass.desc.writes.front().resource;
-          auto sampled = sampledFor(slot, plan, pass);
+          sampledFor(slot, plan, pass, sampled);
           const auto push = fullscreenPush(frameAddress, gpu::FullscreenOp::FXAA, 0,
                                            glm::uvec4(targetIndex(slot, plan, input), kNoTexture,
                                                       kNoTexture, kNoTexture),
@@ -1798,30 +1512,44 @@ struct Renderer::Impl final {
                               resourceExtent(plan, output),
                               ldr::Span<lvk::TextureHandle>(sampled.data(), sampled.size()), push,
                               lvk::Format_RGBA_UN8);
-          if (recorder) recorder->recordDraw(1);
           break;
         }
       }
-      if (recorder) recorder->gpuEnd(commands, std::string_view(pass.desc.name));
+      if (recordGpuTimings) {
+        slot.gpuTimings->endPass(static_cast<VkCommandBuffer>(commands));
+      }
     }
 
-    if (recorder) recorder->gpuFrameEnd(commands);
-    const bool measureSubmit = recorder != nullptr && recorder->collectingFrame();
-    const auto submitStart = measureSubmit ? std::chrono::steady_clock::now()
-                                           : std::chrono::steady_clock::time_point{};
     slot.retainedObjects = scene.objects;
     slot.pending = context.submit(commands, {});
     pruneCompletedResources();
-    if (measureSubmit) {
-      recorder->recordSubmit(std::chrono::duration<double, std::milli>(
-          std::chrono::steady_clock::now() - submitStart).count());
-    }
     ++renderSerial;
     lastRenderedSlot = slot.index;
-    lastLinearName = plan.graph.resource(plan.resolvedHdr).desc.name;
-    lastLinearExtent = extent;
-    graphDump = plan.execution.dump();
+    slot.hasGpuTimings = recordGpuTimings;
   }
+
+  std::string lastGraph() const {
+    if (!lastRenderedSlot || !cachedPlan) return {};
+    return cachedPlan->plan.graph.dump();
+  }
+
+  std::vector<PassTiming> lastGpuTimings() {
+    if (!lastRenderedSlot || !cachedPlan) return {};
+    FrameSlot& slot = frameSlots.at(*lastRenderedSlot);
+    if (!slot.hasGpuTimings || !slot.gpuTimings || !slot.gpuTimings->supported()) return {};
+    waitForSlot(slot);
+    const std::vector<double> durations = slot.gpuTimings->read();
+    const graph::FrameGraphPlan& plan = cachedPlan->plan;
+    if (durations.size() != plan.execution.order.size()) return {};
+    std::vector<PassTiming> timings;
+    timings.reserve(durations.size());
+    for (std::size_t index = 0; index < durations.size(); ++index) {
+      const graph::Pass& pass = plan.graph.pass(plan.execution.order[index]);
+      timings.push_back({pass.desc.name, durations[index]});
+    }
+    return timings;
+  }
+
   static float decodeHalf(std::uint16_t value) {
     const std::uint32_t sign = static_cast<std::uint32_t>(value & 0x8000U) << 16U;
     std::uint32_t exponent = (value >> 10U) & 0x1fU;
@@ -1848,27 +1576,31 @@ struct Renderer::Impl final {
   }
 
   std::vector<glm::vec4> readLinear() {
-    if (!lastRenderedSlot) throw std::logic_error("readLinear requires a completed renderFrame");
+    if (!lastRenderedSlot || !cachedPlan) {
+      throw std::logic_error("readLinear requires a completed renderFrame");
+    }
     FrameSlot& slot = frameSlots.at(*lastRenderedSlot);
     waitForSlot(slot);
-    const auto found = slot.targets.find(lastLinearName);
-    if (found == slot.targets.end() || !found->second.texture.valid()) {
+    const graph::FrameGraphPlan& plan = cachedPlan->plan;
+    const graph::ResourceDesc& resolved = plan.graph.resource(plan.resolvedHdr).desc;
+    const ImageTarget& target = slot.targets.at(plan.resolvedHdr.value);
+    if (!target.texture.valid()) {
       throw std::logic_error("readLinear HDR target is no longer available");
     }
-    const std::uint64_t pixelCount = static_cast<std::uint64_t>(lastLinearExtent.width) *
-                                     lastLinearExtent.height;
+    const std::uint64_t pixelCount = static_cast<std::uint64_t>(resolved.extent.width) *
+                                     resolved.extent.height;
     constexpr std::uint64_t kMaxReadbackBytes = 120ULL * 1024ULL * 1024ULL;
     if (pixelCount > kMaxReadbackBytes / 8ULL ||
         pixelCount > std::numeric_limits<std::size_t>::max() / 4U) {
       throw std::runtime_error("readLinear exceeds the 120 MiB HDR staging limit");
     }
-    if (context.getFormat(found->second.texture) != lvk::Format_RGBA_F16) {
+    if (context.getFormat(target.texture) != lvk::Format_RGBA_F16) {
       throw std::runtime_error("readLinear expected an RGBA16F resolved HDR resource");
     }
     std::vector<std::uint16_t> packed(static_cast<std::size_t>(pixelCount) * 4U);
     lvk::TextureRangeDesc range;
-    range.dimensions = {lastLinearExtent.width, lastLinearExtent.height, 1};
-    requireResult(context.download(found->second.texture, range, packed.data()),
+    range.dimensions = {resolved.extent.width, resolved.extent.height, 1};
+    requireResult(context.download(target.texture, range, packed.data()),
                   "LVK download resolved HDR readLinear");
     std::vector<glm::vec4> linear;
     linear.reserve(static_cast<std::size_t>(pixelCount));
@@ -1879,81 +1611,6 @@ struct Renderer::Impl final {
     }
     return linear;
   }
-
-
-  void drawBackground(const Scene& scene) {
-    if (!scene.sky.enabled) {
-      return;
-    }
-    if (frameSlots.empty()) throw std::logic_error("Render3D Device has no frame slots");
-    FrameSlot& slot = frameSlots.at(graphics::frameSlot(device));
-    waitForSlot(slot);
-    ensureFrameSlotBuffers(slot);
-    const float aspect = safeAspect(device.extent());
-    prepareFrame(scene, aspect, slot, true);
-    const SkyPushConstants parameters{context.gpuAddress(slot.frameBuffer)};
-
-    const core::Extent2D extent = device.extent();
-    lvk::RenderPass pass;
-    pass.color[0].loadOp = lvk::LoadOp_Load;
-    pass.color[0].storeOp = lvk::StoreOp_Store;
-    lvk::Framebuffer framebuffer;
-    framebuffer.color[0].texture = graphics::colorTarget(device);
-
-    lvk::ICommandBuffer& commands = context.acquireCommandBuffer();
-    if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
-      recorder->gpuBegin(commands, metrics::GpuStage::Sky);
-    }
-    commands.cmdBeginRendering(pass, framebuffer);
-    commands.cmdBindViewport(viewport(extent));
-    commands.cmdBindScissorRect({0, 0, extent.width, extent.height});
-    commands.cmdBindRenderPipeline(legacySkyPipeline);
-    commands.cmdPushConstants(parameters);
-    commands.cmdDraw(3);
-    if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
-      recorder->recordDraw(1);
-    }
-    commands.cmdEndRendering();
-    if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
-      recorder->gpuEnd(commands, metrics::GpuStage::Sky);
-    }
-    auto* recorder = graphics::detail::DeviceAccess::recorder(device);
-    const bool measure = recorder != nullptr && recorder->collectingFrame();
-    const auto submitStart = measure ? std::chrono::steady_clock::now()
-                                     : std::chrono::steady_clock::time_point{};
-    slot.pending = context.submit(commands, {});
-    if (measure) {
-      recorder->recordSubmit(std::chrono::duration<double, std::milli>(
-          std::chrono::steady_clock::now() - submitStart).count());
-    }
-  }
-
-  void draw(const Scene& scene) {
-    if (frameSlots.empty()) throw std::logic_error("Render3D Device has no frame slots");
-    FrameSlot& slot = frameSlots.at(graphics::frameSlot(device));
-    waitForSlot(slot);
-    ensureFrameSlotBuffers(slot);
-    const core::Extent2D extent = device.extent();
-    const float aspect = safeAspect(extent);
-    prepareFrame(scene, aspect, slot, true);
-    prepareObjects(scene, slot);
-
-    auto& commands = context.acquireCommandBuffer();
-    drawShadowPass(commands, scene, {}, &slot);
-    drawScenePass(commands, scene, extent, slot);
-    auto* recorder = graphics::detail::DeviceAccess::recorder(device);
-    const bool measure = recorder != nullptr && recorder->collectingFrame();
-    const auto submitStart = measure ? std::chrono::steady_clock::now()
-                                     : std::chrono::steady_clock::time_point{};
-    slot.retainedObjects = scene.objects;
-    slot.pending = context.submit(commands, {});
-    pruneCompletedResources();
-    if (measure) {
-      recorder->recordSubmit(std::chrono::duration<double, std::milli>(
-          std::chrono::steady_clock::now() - submitStart).count());
-    }
-  }
-
   graphics::Device& device;
   lvk::IContext& context;
   std::size_t maxStorageBufferRange = 0;
@@ -1970,11 +1627,9 @@ struct Renderer::Impl final {
   lvk::Holder<lvk::ShaderModuleHandle> scatterFragment;
   lvk::Holder<lvk::ShaderModuleHandle> scatterCompositeFragment;
   RasterPipelines scenePipelines;
-  RasterPipelines legacyScenePipelines;
   RasterPipelines shadowPipelines;
   RasterPipelines prepassPipelines;
   lvk::Holder<lvk::RenderPipelineHandle> skyPipeline;
-  lvk::Holder<lvk::RenderPipelineHandle> legacySkyPipeline;
   lvk::Holder<lvk::RenderPipelineHandle> aoPipeline;
   lvk::Holder<lvk::RenderPipelineHandle> aoDenoisePipeline;
   lvk::Holder<lvk::RenderPipelineHandle> scatterPipeline;
@@ -1982,22 +1637,18 @@ struct Renderer::Impl final {
   std::unique_ptr<detail::PostProcessor> postProcessor;
   lvk::Holder<lvk::SamplerHandle> linearSampler;
   std::vector<FrameSlot> frameSlots;
+  std::optional<CachedPlan> cachedPlan;
   std::shared_ptr<EnvironmentGpu> currentEnvironment;
-  std::optional<std::uint64_t> environmentFingerprint;
-  std::uint64_t iblAllocationSerial = 0;
   std::uint64_t renderSerial = 0;
   std::uint64_t meshUploads = 0;
   std::uint64_t materialUploads = 0;
   std::uint64_t imageUploads = 0;
   std::uint64_t cacheHits = 0;
   std::optional<std::uint32_t> lastRenderedSlot;
-  std::string lastLinearName;
-  core::Extent2D lastLinearExtent{};
   std::unordered_map<std::string, MeshGpu> meshes;
   std::unordered_map<std::string, MaterialGpu> materials;
   std::unordered_map<std::string, TextureGpu> textureCache;
   RenderSettings renderSettings{};
-  std::string graphDump;
 };
 
 Renderer::Renderer(graphics::Device& device) : impl_(std::make_unique<Impl>(device)) {}
@@ -2022,14 +1673,6 @@ std::vector<glm::vec4> Renderer::readLinear() {
   return impl_->readLinear();
 }
 
-
-void Renderer::drawBackground(const wyrm::Scene& scene) {
-  impl_->drawBackground(scene);
-}
-
-void Renderer::draw(const wyrm::Scene& scene) {
-  impl_->draw(scene);
-}
 void Renderer::setSettings(const RenderSettings& settings) {
   if (!std::isfinite(settings.exposureEV) || !std::isfinite(settings.iblRotationRadians)) {
     throw std::invalid_argument("render settings exposure and IBL rotation must be finite");
@@ -2050,64 +1693,12 @@ const RenderSettings& Renderer::settings() const noexcept {
   return impl_->renderSettings;
 }
 
-const std::string& Renderer::lastGraph() const noexcept {
-  return impl_->graphDump;
+std::string Renderer::lastGraph() const {
+  return impl_->lastGraph();
 }
 
-std::string Renderer::settingsJson() const {
-  const RenderSettings& s = impl_->renderSettings;
-  std::ostringstream json;
-  json.imbue(std::locale::classic());
-  const char* debug = "final";
-  switch (s.debugView) {
-    case DebugView::Final: debug = "final"; break;
-    case DebugView::Linear: debug = "linear"; break;
-    case DebugView::Normal: debug = "normal"; break;
-    case DebugView::Roughness: debug = "roughness"; break;
-    case DebugView::Depth: debug = "depth"; break;
-    case DebugView::Shadow: debug = "shadow"; break;
-    case DebugView::AO: debug = "ao"; break;
-    case DebugView::Bloom: debug = "bloom"; break;
-    case DebugView::Metallic: debug = "metallic"; break;
-    case DebugView::Albedo: debug = "albedo"; break;
-  }
-  const std::string environmentHash = impl_->environmentFingerprint
-      ? Impl::environmentHashString(*impl_->environmentFingerprint) : "uninitialized";
-  json << std::setprecision(9)
-       << "{\"ibl\":" << (s.ibl ? "true" : "false")
-       << ",\"ao\":" << (s.ao ? "true" : "false")
-       << ",\"volume\":" << (s.volume ? "true" : "false")
-       << ",\"bloom\":" << (s.bloom ? "true" : "false")
-       << ",\"aa\":" << (s.aa ? "true" : "false")
-       << ",\"point_glow\":" << (s.pointGlow ? "true" : "false")
-       << ",\"fog\":" << (s.fog ? "true" : "false")
-       << ",\"exposure_ev\":" << s.exposureEV
-       << ",\"tone_map\":\"" << (s.toneMap == ToneMap::ACES ? "aces" : "linear") << "\""
-       << ",\"debug\":\"" << debug << "\""
-       << ",\"ibl_rotation_radians\":" << s.iblRotationRadians
-       << ",\"ibl_environment_version\":\"procedural-sky-v" << kIblEnvironmentVersion << "\""
-       << ",\"ibl_environment_hash\":\"" << environmentHash << "\""
-       << ",\"ibl_bake\":{\"specular_width\":" << kIblBake.specularWidth
-       << ",\"specular_height\":" << kIblBake.specularHeight
-       << ",\"irradiance_width\":" << kIblBake.irradianceWidth
-       << ",\"irradiance_height\":" << kIblBake.irradianceHeight
-       << ",\"brdf_width\":" << kIblBake.brdfSize
-       << ",\"brdf_height\":" << kIblBake.brdfSize
-       << ",\"irradiance_samples\":" << kIblBake.irradianceSamples
-       << ",\"specular_samples\":" << kIblBake.specularSamples
-       << ",\"brdf_samples\":" << kIblBake.brdfSamples << '}'
-       << std::setprecision(std::numeric_limits<float>::digits10)
-       << ",\"tuning\":{\"bloom_threshold\":" << kBloomThreshold
-       << ",\"bloom_soft_knee\":" << kBloomSoftKnee
-       << ",\"bloom_intensity\":" << kBloomIntensity
-       << ",\"ao_radius\":" << kAoRadius
-       << ",\"ao_intensity\":" << kAoIntensity
-       << ",\"ao_depth_bias\":" << kAoDepthBias
-       << ",\"ao_denoise_strength\":" << kAoDenoiseStrength
-       << ",\"volume_start_distance\":" << kVolumeStartDistance
-       << ",\"volume_steps\":" << kVolumeSteps << '}'
-       << '}';
-  return json.str();
+std::vector<PassTiming> Renderer::lastGpuTimings() {
+  return impl_->lastGpuTimings();
 }
 
 }  // namespace wyrm::render3d

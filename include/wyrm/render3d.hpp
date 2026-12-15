@@ -23,7 +23,7 @@ struct Vertex final {
 struct MeshData final {
   std::vector<Vertex> vertices;
   std::vector<std::uint32_t> indices;
-  // Stable imported-resource identity; empty values retain pointer-identity caching for legacy callers.
+  // Stable imported-resource identity; empty values use pointer-identity caching.
   std::string assetId;
   std::uint64_t generation = 0;
   std::uint32_t meshIndex = 0;
@@ -61,7 +61,7 @@ struct Material final {
   std::shared_ptr<const ImageData> normalImage;
   std::shared_ptr<const ImageData> emissiveImage;
   std::shared_ptr<const ImageData> occlusionImage;
-  // Stable imported-resource identity; empty values retain pointer-identity caching for legacy callers.
+  // Stable imported-resource identity; empty values use pointer-identity caching.
   std::string assetId;
   std::uint64_t generation = 0;
   std::uint32_t materialIndex = 0;
@@ -174,6 +174,13 @@ struct RenderSettings final {
   DebugView debugView = DebugView::Final;
   // Positive angles yaw the environment about world +Y using the right-handed convention.
   float iblRotationRadians = 0.0f;
+  // Opt-in GPU pass timestamps; retrieval blocks only when explicitly requested.
+  bool gpuTimings = false;
+};
+
+struct PassTiming final {
+  std::string name;
+  double milliseconds = 0.0;
 };
 
 }  // namespace wyrm::render3d
@@ -195,7 +202,7 @@ struct CacheStats final {
 };
 
 // Device must outlive Renderer. Use both on the same thread. Cached GPU resources
-// are keyed by stable asset/generation identity; legacy path-based textures remain supported.
+// use stable asset/generation identity or pointer identity for unlabelled assets.
 class Renderer final {
  public:
   explicit Renderer(graphics::Device& device);
@@ -218,17 +225,13 @@ class Renderer final {
   void renderFrame(const wyrm::Scene& scene);
   void setSettings(const RenderSettings& settings);
   [[nodiscard]] const RenderSettings& settings() const noexcept;
-  // Actual executed graph dump from the latest renderFrame call.
-  [[nodiscard]] const std::string& lastGraph() const noexcept;
-  // Stable JSON for effective settings and fixed tuning values.
-  [[nodiscard]] std::string settingsJson() const;
+  // Serialize the latest validated graph on demand.
+  [[nodiscard]] std::string lastGraph() const;
+  // Explicitly waits for and reads the latest submitted frame's GPU pass timings.
+  [[nodiscard]] std::vector<PassTiming> lastGpuTimings();
   // Test-only synchronous pre-exposure/pre-tone-map linear RGBA16F readback.
   // Returns width*height row-major RGBA32F values from resolved HDR (no bloom).
   [[nodiscard]] std::vector<glm::vec4> readLinear();
-  // Draws only the sky over the existing target; legacy independent entry point.
-  void drawBackground(const wyrm::Scene& scene);
-  // Draws scene meshes into the existing target; legacy independent entry point.
-  void draw(const wyrm::Scene& scene);
 
  private:
   struct Impl;

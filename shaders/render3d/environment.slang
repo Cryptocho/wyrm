@@ -8,15 +8,6 @@ float3 rotateEnvironmentY(float3 direction, float angle) {
     return float3(c * direction.x + s * direction.z, direction.y,
                   c * direction.z - s * direction.x);
 }
-float3 legacyDisplayEncode(float3 hdrColor, float exposureEV) {
-    float3 exposed = max(hdrColor, 0.0) * exp2(exposureEV);
-    float3 numerator = exposed * (2.51 * exposed + 0.03);
-    float3 denominator = exposed * (2.43 * exposed + 0.59) + 0.14;
-    float3 mapped = saturate(numerator / max(denominator, 1e-6));
-    float3 low = 12.92 * mapped;
-    float3 high = 1.055 * pow(mapped, 1.0 / 2.4) - 0.055;
-    return lerp(low, high, step(0.0031308, mapped));
-}
 
 // Smooth at the horizon, exactly the authored sky colors at y = 0 and +/-1.
 // Keep the radiance profile in sync with evaluateEnvironment in ibl.cpp.

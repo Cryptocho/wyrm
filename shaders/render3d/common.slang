@@ -14,8 +14,6 @@ struct FrameData {
     uint shadowTexture;
     uint linearSampler;
     uint shadowMapSize;
-    float4 environmentZenith;
-    float4 environmentHorizon;
     float4 environmentFogDensity;
     float4 skyRightTanHalfFov;
     float4 skyUpAspect;
@@ -23,7 +21,6 @@ struct FrameData {
     float4 skyZenithStarDensity;
     float4 skyHorizonStarScale;
     float4 skyStarColor;
-    float4 skyFogColor;
 
     float4x4 inverseViewProjection;
     uint4 iblTextureIds;
@@ -33,7 +30,7 @@ struct FrameData {
     uint4 effectFlags;
     // {aa, pointGlow, fog, DebugView ordinal}
     uint4 debugFlags;
-    // {exposure EV, ToneMap ordinal, legacy display output (0/1), reserved}
+    // {exposure EV, ToneMap ordinal, reserved, reserved}
     float4 outputParams;
     // {near, far, width, height}
     float4 cameraPlanes;

@@ -90,7 +90,7 @@ float sampleFullResolutionAo(FrameData frame, float2 fragmentPosition) {
 }
 
 float3 pointGlow(FrameData frame, float3 worldPosition) {
-    if (frame.debugFlags.y == 0 && frame.outputParams.z <= 0.5) return 0.0;
+    if (frame.debugFlags.y == 0) return 0.0;
     float3 cameraToSurface = worldPosition - frame.cameraPosition.xyz;
     float surfaceDepth = length(cameraToSurface);
     float3 rayDirection = cameraToSurface / max(surfaceDepth, 1e-5);
@@ -117,8 +117,7 @@ float linearizeDepth(FrameData frame, float depth) {
     return nearPlane * farPlane / max(farPlane - depth * (farPlane - nearPlane), 1e-5);
 }
 
-float4 sceneOutput(FrameData frame, float3 color) {
-    if (frame.outputParams.z > 0.5) color = legacyDisplayEncode(color, frame.outputParams.x);
+float4 sceneOutput(float3 color) {
     return float4(max(color, 0.0), 1.0);
 }
 
@@ -148,7 +147,7 @@ float4 scene_fragment(VertexOutput input, bool frontFace : SV_IsFrontFace) : SV_
     geometricNormal *= side;
     normal *= side;
     uint debugView = frame.debugFlags.w;
-    if (debugView == 2u) return sceneOutput(frame, normal * 0.5 + 0.5);
+    if (debugView == 2u) return sceneOutput(normal * 0.5 + 0.5);
     float3 viewDirection = normalize(frame.cameraPosition.xyz - input.worldPosition);
     float3 directDirection = normalize(-frame.directionalDirectionIntensity.xyz);
     float shadow = surfaceShadowVisibility(frame, input.worldPosition, geometricNormal);
@@ -184,22 +183,21 @@ float4 scene_fragment(VertexOutput input, bool frontFace : SV_IsFrontFace) : SV_
             kSamplers[NonUniformResourceIndex(frame.linearSampler)], input.texCoord).rgb;
     }
     float3 color = directLighting + indirectLighting + emission + pointGlow(frame, input.worldPosition);
-    if (frame.debugFlags.z != 0 || frame.outputParams.z > 0.5) {
+    if (frame.debugFlags.z != 0) {
         float distanceToCamera = length(frame.cameraPosition.xyz - input.worldPosition);
         float fogAmount = 1.0 - exp(-max(frame.environmentFogDensity.w, 0.0) * max(distanceToCamera - 4.0, 0.0));
-        float3 haze = frame.outputParams.z > 0.5 ? frame.environmentFogDensity.rgb
-                                                 : hazeRadiance(frame, -viewDirection, fogAmount);
+        float3 haze = hazeRadiance(frame, -viewDirection, fogAmount);
         color = lerp(color, haze, saturate(fogAmount));
     }
 
-    if (debugView == 3u) return sceneOutput(frame, roughness.xxx);
-    if (debugView == 4u) return sceneOutput(frame, (linearizeDepth(frame, input.position.z) / max(frame.cameraPlanes.y, 1e-3)).xxx);
-    if (debugView == 5u) return sceneOutput(frame, shadow.xxx);
-    if (debugView == 6u) return sceneOutput(frame, globalAo.xxx);
-    if (debugView == 8u) return sceneOutput(frame, metallic.xxx);
-    if (debugView == 9u) return sceneOutput(frame, albedo);
+    if (debugView == 3u) return sceneOutput(roughness.xxx);
+    if (debugView == 4u) return sceneOutput((linearizeDepth(frame, input.position.z) / max(frame.cameraPlanes.y, 1e-3)).xxx);
+    if (debugView == 5u) return sceneOutput(shadow.xxx);
+    if (debugView == 6u) return sceneOutput(globalAo.xxx);
+    if (debugView == 8u) return sceneOutput(metallic.xxx);
+    if (debugView == 9u) return sceneOutput(albedo);
     // Final and linear debug values remain linear HDR for the shared tone/output stage.
-    return sceneOutput(frame, color);
+    return sceneOutput(color);
 }
 
 struct PrepassOutput {

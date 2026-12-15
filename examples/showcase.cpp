@@ -60,8 +60,8 @@ int main(int argc, char** argv) {
     if ((!options.sequenceDir.empty() || options.playPath) && options.frames != wyrm::examples::kCameraPathFrameCount)
       throw std::invalid_argument("path playback frame count does not match the 480-frame camera path");
 
-    if (!options.widthExplicit) options.width = wyrm::examples::kDefaultRenderWidth;
-    if (!options.heightExplicit) options.height = wyrm::examples::kDefaultRenderHeight;
+    if (options.width == 0) options.width = wyrm::examples::kDefaultRenderWidth;
+    if (options.height == 0) options.height = wyrm::examples::kDefaultRenderHeight;
     if (!options.sequenceDir.empty()) {
       std::error_code error;
       std::filesystem::create_directories(options.sequenceDir, error);
@@ -83,8 +83,8 @@ int main(int argc, char** argv) {
                                    .enableValidationSync = options.validationSync});
     wyrm::render3d::Renderer renderer(device);
 #ifdef WYRM_WITH_ASSETS
-    wyrm::examples::reportReloadResults(
-        wyrm::examples::initializeSceneAssets(setup, renderer, options.reloads));
+    wyrm::examples::prepareSceneObjects(setup, renderer);
+    wyrm::examples::reloadSceneComponentsAndReport(setup, renderer, options.reloads);
 #endif
     wyrm::examples::applyRenderSettings(renderer, options);
 
@@ -118,6 +118,7 @@ int main(int argc, char** argv) {
           std::chrono::steady_clock::now() - statsStart).count();
       std::cout << "Frame timing: " << options.frames << " frames, mean wall time "
                 << wallMilliseconds / double(options.frames) << " ms/frame (including render and readback).\n";
+      wyrm::examples::printGpuTimings(renderer);
     }
     std::cout << "Rendered the " << kScene << " scene at " << options.width << 'x' << options.height
               << " for " << options.frames << " frame(s)\n";

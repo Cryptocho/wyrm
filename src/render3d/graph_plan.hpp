@@ -16,6 +16,8 @@ struct PlanOptions final {
   std::uint32_t shadowSize = 2048;
   std::uint32_t maxBloomLevels = 6;
   std::uint32_t debugView = 0;
+
+  friend bool operator==(const PlanOptions&, const PlanOptions&) = default;
 };
 
 struct FrameGraphPlan final {
@@ -34,6 +36,7 @@ struct FrameGraphPlan final {
   std::optional<ResourceId> scatteredHdr;
   std::optional<ResourceId> toneMapped;
   std::optional<ResourceId> bloomOutput;
+  std::optional<ResourceId> debugSource;
   std::vector<ResourceId> bloomDown;
   std::vector<ResourceId> bloomUp;
 };

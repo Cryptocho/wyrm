@@ -45,14 +45,14 @@ void navigate(const wyrm::platform::Window& window, wyrm::render3d::Camera& came
 }  // namespace
 
 int main(int argc, char** argv) try {
-  auto options = wyrm::examples::parseCommandLine(argc, argv, "3d");
+  auto options = wyrm::examples::parseCommandLine(argc, argv, "3d", true);
   if (options.headless || options.scene != "3d")
     throw std::invalid_argument("Use wyrm_showcase_3d for offscreen rendering");
 
   const bool fixedCamera = options.cameraExplicit || options.playPath;
-  if (!options.widthExplicit)
+  if (options.width == 0)
     options.width = fixedCamera ? wyrm::examples::kDefaultRenderWidth : 1600;
-  if (!options.heightExplicit)
+  if (options.height == 0)
     options.height = fixedCamera ? wyrm::examples::kDefaultRenderHeight : 900;
 
 #ifdef WYRM_WITH_ASSETS
@@ -70,23 +70,13 @@ int main(int argc, char** argv) try {
                                  .instanceExtensions = extensions, .framesInFlight = 2,
                                  .enableValidationSync = options.validationSync});
   wyrm::platform::VulkanPresenter presenter(window, device);
+  wyrm::render3d::Renderer renderer(device);
 #ifdef WYRM_WITH_ASSETS
-  wyrm::render3d::Renderer renderer(device);
-  wyrm::examples::reportReloadResults(
-      wyrm::examples::initializeSceneAssets(setup, renderer, options.reloads));
-  wyrm::examples::applyRenderSettings(renderer, options);
+  wyrm::examples::prepareSceneObjects(setup, renderer);
+  wyrm::examples::reloadSceneComponentsAndReport(setup, renderer, options.reloads);
   bool reloadKeyWasDown = false;
-  const auto reloadOnRisingEdge = [&] {
-    const bool isDown = window.keyDown(Key::R);
-    if (wyrm::examples::shouldReloadOnRisingEdge(isDown, reloadKeyWasDown) && setup.assets) {
-      wyrm::examples::reportReloadResults(wyrm::examples::reloadSceneComponents(
-          setup, renderer, wyrm::examples::desktopReloadTargets(*setup.assets, options.reloads)));
-    }
-  };
-#else
-  wyrm::render3d::Renderer renderer(device);
-  wyrm::examples::applyRenderSettings(renderer, options);
 #endif
+  wyrm::examples::applyRenderSettings(renderer, options);
   const auto draw = [&] {
     const auto size = window.framebufferExtent();
     if (size.empty()) return false;
@@ -118,7 +108,11 @@ int main(int argc, char** argv) try {
          (!options.playPath || pathFrame < wyrm::examples::kCameraPathFrameCount)) {
     window.pollEvents();
 #ifdef WYRM_WITH_ASSETS
-    reloadOnRisingEdge();
+    const bool reloadKeyIsDown = window.keyDown(Key::R);
+    const bool reloadRisingEdge = reloadKeyIsDown && !reloadKeyWasDown;
+    reloadKeyWasDown = reloadKeyIsDown;
+    if (reloadRisingEdge && setup.assets)
+      wyrm::examples::reloadDesktopComponentsAndReport(setup, renderer, options.reloads);
 #endif
     if (window.keyDown(Key::Escape)) break;
     if (options.playPath) {
@@ -143,6 +137,7 @@ int main(int argc, char** argv) try {
     std::cout << "Frame timing: " << presentedFrames << " frames, mean wall time "
               << wallMilliseconds / double(presentedFrames)
               << " ms/frame (including present, readback, and playback cap).\n";
+    wyrm::examples::printGpuTimings(renderer);
   }
   return 0;
 } catch (const std::exception& error) {

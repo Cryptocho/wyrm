@@ -54,15 +54,6 @@ float3 evaluateIndirectIbl(FrameData frame, float3 normal, float3 viewDirection,
                            float3 albedo, float metallic, float roughness) {
     float3 f0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
     float nDotV = max(saturate(dot(normal, viewDirection)), 1e-4);
-    if (frame.outputParams.z > 0.5) {
-        // Preserve the independent legacy draw() appearance while routing its display output through ACES/sRGB.
-        float3 reflected = reflect(-viewDirection, normal);
-        float3 environment = lerp(frame.environmentHorizon.rgb, frame.environmentZenith.rgb,
-                                  saturate(reflected.y * 0.5 + 0.5));
-        float3 fresnel = fresnelSchlick(nDotV, f0);
-        return frame.ambientColor.rgb * albedo * (1.0 - metallic) * 0.7 +
-               environment * fresnel * (1.0 - roughness * 0.78) * 0.65;
-    }
     // Authored, non-directional bounce is independent of the sky probe.
     // Disabling IBL removes only the probe, not this ambient term.
     float3 ambient = max(frame.ambientColor.rgb, 0.0) * albedo * (1.0 - metallic);
