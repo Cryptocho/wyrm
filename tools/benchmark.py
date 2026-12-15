@@ -19,6 +19,8 @@ WARMUP_FRAMES = 120
 SAMPLE_FRAMES = 600
 ROUNDS = 3
 SIZES = ((1280, 720), (2560, 1440))
+ASSET_COMPONENTS = ("meridian", "orbits", "shrine", "arcade", "dressing")
+PRESENT_MODES = {"IMMEDIATE", "MAILBOX", "FIFO", "FIFO_RELAXED"}
 B_EFFECTS_OFF = (
     "--disable", "ibl",
     "--disable", "ao",
@@ -38,6 +40,52 @@ def sha256_file(path: Path) -> str:
         for block in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+def validate_assets_directory(assets_path: Path) -> None:
+    if not assets_path.is_dir():
+        raise BenchmarkError(f"C assets directory does not exist: {assets_path}")
+    missing = [str(assets_path / f"{name}.glb") for name in ASSET_COMPONENTS
+               if not (assets_path / f"{name}.glb").is_file()]
+    if missing:
+        raise BenchmarkError("full C assets are missing required GLBs: " + ", ".join(missing))
+
+
+def validate_asset_identity(raw: dict[str, Any], path: Path, stage: str,
+                            assets_path: Path | None) -> None:
+    identities = raw.get("assetIdentity")
+    if stage != "C":
+        if "assetIdentity" in raw:
+            raise BenchmarkError(f"stage {stage} unexpectedly loaded C assets: {path}")
+        return
+    if assets_path is None:
+        raise BenchmarkError("stage C requires the full --assets directory")
+    validate_assets_directory(assets_path)
+    if not isinstance(identities, list) or len(identities) != len(ASSET_COMPONENTS):
+        raise BenchmarkError(f"stage C must report all five loaded component assets: {path}")
+    for identity, component in zip(identities, ASSET_COMPONENTS, strict=True):
+        if not isinstance(identity, dict) or identity.get("component") != component:
+            raise BenchmarkError(f"stage C assetIdentity must list {component!r} in canonical order: {path}")
+        asset_file = (assets_path / f"{component}.glb").resolve()
+        runtime_path = identity.get("path")
+        if not isinstance(runtime_path, str) or not Path(runtime_path).is_absolute():
+            raise BenchmarkError(f"stage C {component} identity path must be absolute: {path}")
+        try:
+            resolved_runtime_path = Path(runtime_path).resolve(strict=True)
+        except OSError as error:
+            raise BenchmarkError(f"stage C {component} identity path is unavailable: {path}") from error
+        if runtime_path != str(resolved_runtime_path) or resolved_runtime_path != asset_file:
+            raise BenchmarkError(f"stage C {component} identity path differs from the requested GLB: {path}")
+        if identity.get("sha256") != sha256_file(asset_file):
+            raise BenchmarkError(f"stage C {component} loaded SHA differs from the requested GLB: {path}")
+        stats = identity.get("stats")
+        if not isinstance(stats, dict):
+            raise BenchmarkError(f"stage C {component} identity is missing importer statistics: {path}")
+        for key in ("nodes", "primitives", "triangles", "materials", "images"):
+            value = stats.get(key)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                raise BenchmarkError(f"stage C {component} identity has invalid stats.{key}: {path}")
+        if any(stats[key] == 0 for key in ("nodes", "primitives", "triangles", "materials")):
+            raise BenchmarkError(f"stage C {component} identity reports an empty asset: {path}")
 
 
 def shader_digest(shader_root: Path) -> str | None:
@@ -120,7 +168,7 @@ def run_program(args: argparse.Namespace, output_dir: Path, run_id: str,
         command.extend(B_EFFECTS_OFF)
 
     environment = os.environ.copy()
-    for name in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"):
+    for name in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE"):
         environment.pop(name, None)
     environment["WYRM_WAYLAND_DRIVER"] = args.driver
     environment["WYRM_WAYLAND_OUTPUT_SIZE"] = args.wayland_output_size
@@ -144,11 +192,7 @@ def run_program(args: argparse.Namespace, output_dir: Path, run_id: str,
         raw = json.loads(raw_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
         raise BenchmarkError(f"invalid native metrics JSON {raw_path}: {error}") from error
-    validate_raw(raw, raw_path, width, height, args.stage, effects_off)
-    if args.stage == "A" and raw.get("version") != "A":
-        raise BenchmarkError(f"stage A requires the immutable A executable, got version={raw.get('version')!r}")
-    if args.stage != "A" and raw.get("version") == "A":
-        raise BenchmarkError(f"stage {args.stage} cannot be measured with the immutable A executable")
+    validate_raw(raw, raw_path, width, height, args.stage, effects_off, args.assets)
     raw["device"]["icd"] = args.driver
     raw["round"] = round_index
     raw["run_log"] = log_path.relative_to(output_dir).as_posix()
@@ -175,9 +219,15 @@ def assert_legacy_effects_unchanged(full_settings: dict[str, Any],
 
 
 def validate_raw(raw: Any, path: Path, width: int, height: int,
-                 stage: str, effects_off: bool) -> None:
+                 stage: str, effects_off: bool, assets_path: Path | None = None) -> None:
     if not isinstance(raw, dict) or raw.get("schema_version") != 1:
         raise BenchmarkError(f"unsupported native benchmark schema in {path}")
+    expected_version = "A" if stage == "A" else "current"
+    if raw.get("version") != expected_version:
+        raise BenchmarkError(
+            f"stage {stage} requires native version {expected_version!r}, got {raw.get('version')!r}: {path}"
+        )
+    validate_asset_identity(raw, path, stage, assets_path)
     if raw.get("resolution_stable") is not True:
         raise BenchmarkError(f"benchmark frame extent changed during the run: {path}")
     if raw.get("width") != width or raw.get("height") != height:
@@ -193,6 +243,19 @@ def validate_raw(raw: Any, path: Path, width: int, height: int,
         raise BenchmarkError(f"one or more benchmark frames were not presented: {path}")
     if any(sample.get("width") != width or sample.get("height") != height for sample in samples):
         raise BenchmarkError(f"one or more samples used a different render extent: {path}")
+    vsync = raw.get("vsync")
+    if not isinstance(vsync, dict) or vsync.get("present_mode") not in PRESENT_MODES:
+        raise BenchmarkError(f"native benchmark is missing a recognized present mode: {path}")
+    expected_vsync = vsync["present_mode"] != "IMMEDIATE"
+    if vsync.get("enabled") is not expected_vsync or vsync.get("wait_included") is not True:
+        raise BenchmarkError(f"native present mode/VSync identity is inconsistent: {path}")
+    for sample in samples:
+        for key in ("cpu_frame_ms", "cpu_submit_ms", "acquire_ms", "present_call_ms",
+                    "render_wait_ms", "present_wait_ms", "other_wait_ms"):
+            value = sample.get(key) if isinstance(sample, dict) else None
+            if (not isinstance(value, (int, float)) or isinstance(value, bool) or
+                    not math.isfinite(float(value)) or value < 0):
+                raise BenchmarkError(f"native timing {key} must be finite and non-negative: {path}")
     device = raw.get("device")
     if not isinstance(device, dict) or not device.get("gpu") or not device.get("driver"):
         raise BenchmarkError(f"native benchmark is missing GPU/driver identity: {path}")
@@ -298,16 +361,21 @@ def validate_raw(raw: Any, path: Path, width: int, height: int,
 
     if device.get("timestamp_queries"):
         misses = device.get("timestamp_query_read_misses")
-        if not isinstance(misses, int) or misses != 0:
+        if not isinstance(misses, int) or isinstance(misses, bool) or misses != 0:
             raise BenchmarkError(f"nonblocking timestamp query reads were unavailable; complete existing GPU work before writing: {path}")
         for sample in samples:
             gpu_frame = sample.get("gpu_frame_ms")
             span = sample.get("gpu_render_span_ms")
-            if not isinstance(gpu_frame, (int, float)) or not isinstance(span, (int, float)):
+            if (not isinstance(gpu_frame, (int, float)) or isinstance(gpu_frame, bool) or
+                    not math.isfinite(float(gpu_frame)) or gpu_frame < 0 or
+                    not isinstance(span, (int, float)) or isinstance(span, bool) or
+                    not math.isfinite(float(span)) or span < 0):
                 raise BenchmarkError(f"timestamp queries are reported available but GPU samples are incomplete: {path}")
             stages = sample.get("gpu_stages_ms")
-            if not isinstance(stages, dict) or any(not isinstance(stages.get(name), (int, float))
-                                                   for name in ("clear", "sky", "shadow", "scene")):
+            if not isinstance(stages, dict) or any(
+                    not isinstance(stages.get(name), (int, float)) or isinstance(stages.get(name), bool) or
+                    not math.isfinite(float(stages[name])) or stages[name] < 0
+                    for name in ("clear", "sky", "shadow", "scene")):
                 raise BenchmarkError(f"timestamp stage samples are incomplete: {path}")
             if not math.isclose(float(gpu_frame), sum(float(stages[name]) for name in
                                                      ("clear", "sky", "shadow", "scene")),
@@ -610,8 +678,9 @@ def main() -> int:
     if not args.wayland_wrapper.is_file():
         raise BenchmarkError(f"isolated Wayland launcher is missing: {args.wayland_wrapper}")
     if args.stage == "C":
-        if args.assets is None or not args.assets.is_dir():
+        if args.assets is None:
             raise BenchmarkError("stage C requires an existing --assets directory")
+        validate_assets_directory(args.assets)
     elif args.assets is not None:
         raise BenchmarkError("--assets is valid only for stage C; A/B must use their frozen procedural inputs")
     args.output.mkdir(parents=True, exist_ok=True)
@@ -668,6 +737,9 @@ def main() -> int:
             "B effects-off disables only IBL, AO, volume, Bloom and AA; point glow and fog remain at their full-run defaults and are cross-checked.",
             "One final device drain and any presenter-slot fence waits are reported separately as shutdown_* and excluded from frame samples.",
             "Benchmark captures no screenshot and performs no per-frame image readback.",
+            "A and B/C use native stage identities A and current respectively; C additionally verifies all five actual loaded GLB hashes.",
+            "The full C benchmark uses --assets without --component; B rejects asset identities to prevent procedural fallback.",
+            "Raw per-frame CPU, GPU, acquire, present, render-wait and present-wait timings remain separate in benchmark_raw.",
         ],
     }
     final_path = args.output / "benchmark.json"
