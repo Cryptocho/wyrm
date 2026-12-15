@@ -1,6 +1,7 @@
 #include <wyrm/render3d.hpp>
 
 #include "graphics/device_access.hpp"
+#include "graphics/image.hpp"
 #include "graphics/shader_loader.hpp"
 #include "gpu.hpp"
 #include "gpu_timings.hpp"
@@ -9,8 +10,6 @@
 #include "post.hpp"
 
 #include <lvk/LVK.h>
-#define STB_IMAGE_IMPLEMENTATION
-#include <stb_image.h>
 
 #include <glm/gtc/matrix_transform.hpp>
 
@@ -738,7 +737,7 @@ struct Renderer::Impl final {
 
     if (transaction) transaction->textures.push_back(key);
     const auto upload = [&](const std::string& debugName, std::uint32_t width,
-                            std::uint32_t height, const stbi_uc* pixels, bool useSrgb) {
+                            std::uint32_t height, const std::uint8_t* pixels, bool useSrgb) {
       graphics::checkTransferExtent({width, height});
       const std::uint32_t mipLevels = lvk::calcNumMipLevels(width, height);
       lvk::Result result;
@@ -772,32 +771,8 @@ struct Renderer::Impl final {
                     image->rgba8.data(), image->colorSpace == ImageColorSpace::SRGB);
     }
 
-    int width = 0;
-    int height = 0;
-    int sourceChannels = 0;
-    if (!stbi_info(filename.c_str(), &width, &height, &sourceChannels)) {
-      throw std::runtime_error("cannot inspect render3d texture '" + filename + "': " +
-                               stbi_failure_reason());
-    }
-    if (width <= 0 || height <= 0) {
-      throw std::runtime_error("render3d texture has invalid dimensions: " + filename);
-    }
-    graphics::checkTransferExtent({static_cast<std::uint32_t>(width),
-                                    static_cast<std::uint32_t>(height)});
-    int decodedWidth = 0;
-    int decodedHeight = 0;
-    stbi_uc* pixels = stbi_load(filename.c_str(), &decodedWidth, &decodedHeight,
-                                &sourceChannels, STBI_rgb_alpha);
-    if (!pixels) {
-      throw std::runtime_error("cannot load render3d texture '" + filename + "': " +
-                               stbi_failure_reason());
-    }
-    const auto releasePixels = std::unique_ptr<stbi_uc, decltype(&stbi_image_free)>(pixels, stbi_image_free);
-    if (decodedWidth != width || decodedHeight != height) {
-      throw std::runtime_error("render3d texture dimensions changed while loading: " + filename);
-    }
-    return upload(filename, static_cast<std::uint32_t>(width),
-                  static_cast<std::uint32_t>(height), pixels, srgb);
+    const graphics::detail::RgbaImage decoded = graphics::detail::loadRgbaImage(filename);
+    return upload(filename, decoded.width, decoded.height, decoded.pixels.data(), srgb);
   }
 
   std::shared_ptr<MeshGpu> meshFor(const std::shared_ptr<const MeshData>& mesh,
@@ -979,7 +954,6 @@ struct Renderer::Impl final {
     for (FrameSlot& slot : frameSlots) waitForSlot(slot);
     pruneCompletedResources();
     cacheDirty = false;
-    device.collectGarbage();
   }
 
   CacheStats cacheStats() const noexcept {
@@ -1272,11 +1246,11 @@ struct Renderer::Impl final {
   void renderFrame(const Scene& scene) {
     if (frameSlots.empty()) throw std::logic_error("Render3D Device has no frame slots");
     lastRenderedSlot.reset();
-    const std::uint32_t slotIndex = static_cast<std::uint32_t>(renderSerial % frameSlots.size());
-    graphics::selectFrameSlot(device, slotIndex);
+    const std::uint32_t slotIndex = graphics::beginFrame(device);
+    const std::uint64_t currentFrameSerial = graphics::frameSerial(device);
     FrameSlot& slot = frameSlots.at(slotIndex);
     waitForSlot(slot);
-    if (cacheDirty || renderSerial % 60U == 0U) {
+    if (cacheDirty || currentFrameSerial % 60U == 0U) {
       pruneCompletedResources();
       cacheDirty = false;
     }
@@ -1483,8 +1457,7 @@ struct Renderer::Impl final {
       }
     }
 
-    slot.pending = context.submit(commands, {});
-    ++renderSerial;
+    slot.pending = graphics::submit(device, commands);
     lastRenderedSlot = slot.index;
     slot.hasGpuTimings = recordGpuTimings;
   }
@@ -1600,7 +1573,6 @@ struct Renderer::Impl final {
   std::vector<FrameSlot> frameSlots;
   std::optional<CachedPlan> cachedPlan;
   std::shared_ptr<EnvironmentGpu> currentEnvironment;
-  std::uint64_t renderSerial = 0;
   std::uint64_t meshUploads = 0;
   std::uint64_t materialUploads = 0;
   std::uint64_t imageUploads = 0;

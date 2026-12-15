@@ -82,11 +82,6 @@ bool testDeviceLifecycleAndPixels(bool enableValidation, bool enableValidationSy
   {
     wyrm::graphics::Device device({.extent = {4, 3}, .enableValidation = enableValidation,
                                    .enableValidationSync = enableValidationSync});
-    passed &= expect(wyrm::graphics::frameSlotCount(device) == 1 &&
-                         wyrm::graphics::frameSlot(device) == 0,
-                     "original Device configuration defaults to one selected frame slot");
-    passed &= expect(device.trackedResourceCount() == 2 && device.trackedResourceBytes() == 96,
-                     "single-slot target resource diagnostics");
     passed &= expectThrows<std::runtime_error>([] { wyrm::graphics::Device second({.extent = {1, 1}}); },
                                                 "second simultaneous LVK context");
 
@@ -149,51 +144,32 @@ bool testFrameSlotConfiguration() {
 bool testDeviceFrameSlots() {
   bool passed = true;
   wyrm::graphics::Device device({.extent = {4, 3}, .framesInFlight = 2});
-  passed &= expect(wyrm::graphics::frameSlotCount(device) == 2 &&
-                       wyrm::graphics::frameSlot(device) == 0,
-                   "two frame slots are created with slot zero selected");
-  passed &= expect(device.trackedResourceCount() == 4 && device.trackedResourceBytes() == 192,
-                   "two-slot target resource diagnostics");
-
-  const VkImage firstImage = wyrm::graphics::colorImage(device);
-  wyrm::graphics::selectFrameSlot(device, 1);
-  const VkImage secondImage = wyrm::graphics::colorImage(device);
-  passed &= expect(wyrm::graphics::frameSlot(device) == 1 && firstImage != VK_NULL_HANDLE &&
-                       secondImage != VK_NULL_HANDLE && firstImage != secondImage,
-                   "selected slot exposes its own final color image");
-
   device.clear({31, 57, 93, 255});
   auto pixels = device.pixels();
   passed &= expect(pixels.size() == 12 && pixels[0] == wyrm::graphics::Pixel{31, 57, 93, 255},
-                   "clear and readback use the selected frame slot");
-  wyrm::graphics::selectFrameSlot(device, 0);
+                   "clear and readback work with two frames in flight");
+  device.clear({9, 73, 181, 255});
   pixels = device.pixels();
-  passed &= expect(pixels.size() == 12 && pixels[0] == wyrm::graphics::Pixel{},
-                   "frame slots retain independent color contents");
+  passed &= expect(pixels.size() == 12 && pixels[0] == wyrm::graphics::Pixel{9, 73, 181, 255},
+                   "successive frames update the public readback target");
 
-  wyrm::graphics::selectFrameSlot(device, 1);
   device.resize({2, 3});
-  const auto resizedExtent = wyrm::graphics::frameSlotExtent(device);
-  passed &= expect(wyrm::graphics::frameSlot(device) == 1 && resizedExtent.width == 2 &&
-                       resizedExtent.height == 3,
-                   "resize preserves the selected slot while updating all slot extents");
-  passed &= expect(device.trackedResourceCount() == 4 && device.trackedResourceBytes() == 96,
-                   "resize updates two-slot resource diagnostics");
+  passed &= expect(device.extent().width == 2 && device.extent().height == 3,
+                   "resize updates the public extent with two frames in flight");
   pixels = device.pixels();
   passed &= expect(pixels.size() == 6 && pixels[0] == wyrm::graphics::Pixel{},
-                   "resized selected slot is initialized and readable");
-  device.collectGarbage();
-  const wyrm::graphics::ResourceStats stableResources = device.resourceStats();
+                   "resized target is initialized and readable");
   const std::array<wyrm::core::Extent2D, 3> resizeCycles{
       wyrm::core::Extent2D{1, 2}, wyrm::core::Extent2D{3, 4}, wyrm::core::Extent2D{4, 3}};
   for (const wyrm::core::Extent2D cycleExtent : resizeCycles) {
     device.resize(cycleExtent);
-    device.collectGarbage();
-    passed &= expect(device.resourceStats() == stableResources,
-                     "LVK live resource counts return to baseline after resize collection");
+    pixels = device.pixels();
+    passed &= expect(device.extent().width == cycleExtent.width &&
+                         device.extent().height == cycleExtent.height &&
+                         pixels.size() == static_cast<std::size_t>(cycleExtent.width) * cycleExtent.height &&
+                         pixels[0] == wyrm::graphics::Pixel{},
+                     "repeated resize leaves a cleared, readable target");
   }
-  passed &= expectThrows<std::out_of_range>(
-      [&] { wyrm::graphics::selectFrameSlot(device, 2); }, "frame slot index range");
   return passed;
 }
 

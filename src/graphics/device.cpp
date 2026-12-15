@@ -234,6 +234,7 @@ struct Device::Impl final {
   struct FrameSlotTargets final {
     lvk::Holder<lvk::TextureHandle> color;
     lvk::Holder<lvk::TextureHandle> depth;
+    lvk::SubmitHandle tail{};
   };
 
   explicit Impl(DeviceConfig config)
@@ -275,6 +276,12 @@ struct Device::Impl final {
     }
     for (std::uint32_t index = 0; index < slots.size(); ++index) {
       clear(Pixel{}, index);
+    }
+  }
+
+  ~Impl() {
+    if (context) {
+      context->wait({});
     }
   }
 
@@ -332,10 +339,6 @@ struct Device::Impl final {
                           "Device D32 depth target");
   }
 
-  void clear(Pixel colorValue) {
-    clear(colorValue, currentSlot);
-  }
-
   void clear(Pixel colorValue, std::uint32_t slotIndex) {
     FrameSlotTargets& slot = slots[slotIndex];
     lvk::RenderPass renderPass;
@@ -359,7 +362,25 @@ struct Device::Impl final {
     lvk::ICommandBuffer& commandBuffer = context->acquireCommandBuffer();
     commandBuffer.cmdBeginRendering(renderPass, framebuffer);
     commandBuffer.cmdEndRendering();
-    (void)context->submit(commandBuffer, {});
+    (void)submitToSlot(commandBuffer, slotIndex);
+  }
+
+  [[nodiscard]] lvk::SubmitHandle submitToSlot(lvk::ICommandBuffer& commandBuffer,
+                                                std::uint32_t slotIndex) {
+    const lvk::SubmitHandle handle = context->submit(commandBuffer, {});
+    if (!handle.empty()) {
+      slots[slotIndex].tail = handle;
+    }
+    return handle;
+  }
+
+  void waitForTail(FrameSlotTargets& slot) {
+    if (!slot.tail.empty()) {
+      if (!context->isReady(slot.tail)) {
+        context->wait(slot.tail);
+      }
+      slot.tail = {};
+    }
   }
 
   void resize(core::Extent2D newExtent) {
@@ -367,7 +388,13 @@ struct Device::Impl final {
     if (newExtent.width == extent.width && newExtent.height == extent.height) {
       return;
     }
+    // Device resize is an explicit synchronization boundary. Drain native queue
+    // work as well as LVK submissions before replacing images (the presenter
+    // may be reading the current color target on this same VkDevice).
     context->wait({});
+    for (FrameSlotTargets& slot : slots) {
+      slot.tail = {};
+    }
 
     std::vector<FrameSlotTargets> newSlots(slots.size());
     for (FrameSlotTargets& slot : newSlots) {
@@ -387,7 +414,8 @@ struct Device::Impl final {
     readbackPixels.resize(checkedPixelCount(extent));
     lvk::TextureRangeDesc range;
     range.dimensions = {extent.width, extent.height, 1};
-    context->wait({});
+    FrameSlotTargets& slot = slots[currentSlot];
+    waitForTail(slot);
     const lvk::Result result = context->download(slots[currentSlot].color, range, readbackPixels.data());
     requireResult(result, "LVK color target readback");
     for (Pixel& pixel : readbackPixels) {
@@ -405,35 +433,6 @@ struct Device::Impl final {
     return readbackPixels;
   }
 
-  [[nodiscard]] std::uint64_t trackedResourceCount() const noexcept {
-    return static_cast<std::uint64_t>(slots.size()) * 2;
-  }
-
-  [[nodiscard]] std::uint64_t trackedResourceBytes() const noexcept {
-    const std::uint64_t pixelCount = static_cast<std::uint64_t>(extent.width) * extent.height;
-    return pixelCount * (sizeof(Pixel) + sizeof(float)) * slots.size();
-  }
-
-  [[nodiscard]] ResourceStats resourceStats() const noexcept {
-    const lvk::VulkanContext& lvkContext = *context;
-    return {
-        .textures = lvkContext.texturesPool_.numObjects(),
-        .buffers = lvkContext.buffersPool_.numObjects(),
-        .samplers = lvkContext.samplersPool_.numObjects(),
-        .pipelines = static_cast<std::uint64_t>(lvkContext.renderPipelinesPool_.numObjects()) +
-                     lvkContext.computePipelinesPool_.numObjects() +
-                     lvkContext.rayTracingPipelinesPool_.numObjects() +
-                     lvkContext.dataGraphPipelinesPool_.numObjects(),
-    };
-  }
-
-  void collectGarbage() {
-    // wait() does not process LVK's deferred destruction queue; a harmless submit does.
-    context->wait({});
-    lvk::ICommandBuffer& commandBuffer = context->acquireCommandBuffer();
-    (void)context->submit(commandBuffer, {});
-  }
-
   // Declared before all LVK resources so it outlives them during teardown.
   ContextLease contextLease;
   std::vector<std::string> instanceExtensionNames;
@@ -441,6 +440,7 @@ struct Device::Impl final {
   std::unique_ptr<lvk::VulkanContext> context;
   std::vector<FrameSlotTargets> slots;
   std::uint32_t currentSlot = 0;
+  std::uint64_t serial = 0;
   std::vector<Pixel> readbackPixels;
 };
 
@@ -454,28 +454,13 @@ core::Extent2D Device::extent() const noexcept {
   return impl_->extent;
 }
 
-std::uint64_t Device::trackedResourceCount() const noexcept {
-  return impl_->trackedResourceCount();
-}
-
-std::uint64_t Device::trackedResourceBytes() const noexcept {
-  return impl_->trackedResourceBytes();
-}
-ResourceStats Device::resourceStats() const noexcept {
-  return impl_->resourceStats();
-}
-
-void Device::collectGarbage() {
-  impl_->collectGarbage();
-}
-
-
 void Device::resize(core::Extent2D newExtent) {
   impl_->resize(newExtent);
 }
 
 void Device::clear(Pixel color) {
-  impl_->clear(color);
+  (void)beginFrame(*this);
+  impl_->clear(color, impl_->currentSlot);
 }
 
 std::span<const Pixel> Device::pixels() const {
@@ -497,12 +482,24 @@ const Device::Impl& DeviceAccess::impl(const Device& device) noexcept {
 }
 
 }  // namespace detail
-void selectFrameSlot(Device& device, std::uint32_t slot) {
+std::uint32_t beginFrame(Device& device) {
   auto& implementation = detail::DeviceAccess::impl(device);
-  if (slot >= implementation.slots.size()) {
-    throw std::out_of_range("graphics frame slot index is out of range");
-  }
-  implementation.currentSlot = slot;
+  const std::uint32_t nextSlot =
+      (implementation.currentSlot + 1) % static_cast<std::uint32_t>(implementation.slots.size());
+  auto& slot = implementation.slots[nextSlot];
+  implementation.waitForTail(slot);
+  implementation.currentSlot = nextSlot;
+  ++implementation.serial;
+  return nextSlot;
+}
+
+std::uint64_t frameSerial(const Device& device) noexcept {
+  return detail::DeviceAccess::impl(device).serial;
+}
+
+lvk::SubmitHandle submit(Device& device, lvk::ICommandBuffer& commandBuffer) {
+  auto& implementation = detail::DeviceAccess::impl(device);
+  return implementation.submitToSlot(commandBuffer, implementation.currentSlot);
 }
 
 std::uint32_t frameSlot(Device& device) noexcept {

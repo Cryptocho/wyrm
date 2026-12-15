@@ -21,8 +21,12 @@ void checkTransferExtent(core::Extent2D extent);
 
 inline constexpr lvk::Format kDeviceColorFormat = lvk::Format_RGBA_UN8;
 inline constexpr lvk::Format kDeviceDepthFormat = lvk::Format_Z_F32;
-// Current slot is selected by the renderer and remains current until selected again.
-void selectFrameSlot(Device& device, std::uint32_t slot);
+// Advances the device-owned frame slot, waits only for that slot's previous tail,
+// and increments the frame serial once.
+[[nodiscard]] std::uint32_t beginFrame(Device& device);
+[[nodiscard]] std::uint64_t frameSerial(const Device& device) noexcept;
+// Submits on the Device context and records the submission as the current slot tail.
+[[nodiscard]] lvk::SubmitHandle submit(Device& device, lvk::ICommandBuffer& commandBuffer);
 [[nodiscard]] std::uint32_t frameSlot(Device& device) noexcept;
 [[nodiscard]] std::uint32_t frameSlotCount(const Device& device) noexcept;
 [[nodiscard]] core::Extent2D frameSlotExtent(const Device& device) noexcept;

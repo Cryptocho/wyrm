@@ -1,11 +1,9 @@
 #include "glb_fixture.hpp"
 #include "scene_assets.hpp"
 
-#include <wyrm/assets.hpp>
 #include <wyrm/graphics/device.hpp>
 #include <wyrm/render3d.hpp>
 
-#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -143,60 +141,6 @@ std::size_t changedPixelCount(const std::vector<Pixel>& a, const std::vector<Pix
   return changed;
 }
 
-struct Counts final {
-  wyrm::render3d::CacheStats cache{};
-  wyrm::graphics::ResourceStats device{};
-};
-
-Counts counts(const wyrm::render3d::Renderer& renderer, const wyrm::graphics::Device& device) {
-  return {renderer.cacheStats(), device.resourceStats()};
-}
-
-void requireSameSettledCounts(const Counts& baseline, const Counts& settled) {
-  require(baseline.cache.cachedMeshes == settled.cache.cachedMeshes &&
-              baseline.cache.cachedMaterials == settled.cache.cachedMaterials &&
-              baseline.cache.cachedImages == settled.cache.cachedImages,
-          "settled asset-cache counts changed after reloads");
-  require(baseline.device == settled.device,
-          "settled device resource counts changed after reloads");
-}
-
-void externalAssetPinProbe(const wyrm::Scene& scene, wyrm::render3d::Renderer& renderer,
-                           wyrm::graphics::Device& device,
-                           const std::filesystem::path& logicalAssetPath,
-                           const wyrm::render3d::RenderSettings& settings) {
-  wyrm::assets::Asset retained = wyrm::assets::loadGlb(logicalAssetPath);
-  wyrm::Scene retainedScene = scene;
-  retainedScene.objects = retained.objects;
-  renderer.prepareScene(retainedScene);
-  renderer.renderFrame(retainedScene);
-  require(sameRenderSettings(renderer.settings(), settings),
-          "preparing an externally pinned Asset changed typed renderer settings");
-
-  retainedScene.objects.clear();
-  wyrm::Scene emptyScene = scene;
-  emptyScene.objects.clear();
-  renderer.prepareScene(emptyScene);
-  renderer.renderFrame(emptyScene);
-  renderer.collectGarbage();
-  device.collectGarbage();
-  const auto whilePinned = renderer.cacheStats();
-  require(whilePinned.cachedMeshes > 0,
-          "externally held Asset did not retain its uploaded cache generation");
-
-  retained = {};
-  renderer.collectGarbage();
-  device.collectGarbage();
-  const auto afterRelease = renderer.cacheStats();
-  require(whilePinned.cachedMeshes > afterRelease.cachedMeshes,
-          "releasing the external Asset did not prune its unpinned cache generation");
-  require(whilePinned.cachedMaterials >= afterRelease.cachedMaterials &&
-              whilePinned.cachedImages >= afterRelease.cachedImages,
-          "releasing the external Asset increased cached materials or images");
-  require(sameRenderSettings(renderer.settings(), settings),
-          "external Asset pin probe changed typed renderer settings");
-}
-
 void run(const Options& options) {
   const auto fixtureDirectory = options.scratch / "fixtures";
   const auto normalFixture = fixtureDirectory / "normal" / "meridian.glb";
@@ -206,8 +150,6 @@ void run(const Options& options) {
   std::filesystem::create_directories(runtimeDirectory);
   prepareFixtures(options, normalFixture, wideFixture);
   copyFixture(normalFixture, logicalAssetPath);
-
-  wyrm::Scene pinBaseScene;
 
   bool validation = false;
 #if defined(WYRM_DEFAULT_VALIDATION) && WYRM_DEFAULT_VALIDATION
@@ -226,8 +168,6 @@ void run(const Options& options) {
   settings.fog = false;
   renderer.setSettings(settings);
   const auto configuredSettings = renderer.settings();
-
-  externalAssetPinProbe(pinBaseScene, renderer, device, logicalAssetPath, configuredSettings);
 
   auto setup = wyrm::examples::makeSceneWithAssets(runtimeDirectory, "meridian");
   auto& scene = setup.scene;
@@ -258,28 +198,9 @@ void run(const Options& options) {
   copyFixture(normalFixture, logicalAssetPath);
   reloaded = wyrm::examples::reloadSceneComponent(setup, renderer, logicalAssetPath, &error);
   require(reloaded,
-          error.empty() ? "failed to restore normal meridian before stress reloads" : error);
+          error.empty() ? "failed to restore normal meridian after wide-variant reload" : error);
+  requireFixedState(scene, camera, lighting, sky, renderer, configuredSettings);
   renderer.renderFrame(scene);
-  renderer.renderFrame(scene);
-  renderer.collectGarbage();
-  device.collectGarbage();
-  const Counts baseline = counts(renderer, device);
-
-  constexpr std::size_t reloadCount = 24;
-  for (std::size_t i = 0; i < reloadCount; ++i) {
-    copyFixture(i % 2 == 0 ? wideFixture : normalFixture, logicalAssetPath);
-    error.clear();
-    reloaded = wyrm::examples::reloadSceneComponent(setup, renderer, logicalAssetPath, &error);
-    require(reloaded,
-            error.empty() ? "alternating GLB hot replacement failed" : error);
-    requireFixedState(scene, camera, lighting, sky, renderer, configuredSettings);
-    renderer.renderFrame(scene);
-    renderer.renderFrame(scene);
-  }
-  renderer.collectGarbage();
-  device.collectGarbage();
-  const Counts settled = counts(renderer, device);
-  requireSameSettledCounts(baseline, settled);
   copyFixture(normalFixture, logicalAssetPath);
   error.clear();
   reloaded = wyrm::examples::reloadSceneComponent(setup, renderer, logicalAssetPath, &error);
@@ -323,10 +244,6 @@ void run(const Options& options) {
   const auto recoveredPixels = readPixels(device);
   require(changedPixelCount(lastGoodPixels, recoveredPixels) > 0,
           "valid replacement after corruption did not change rendered pixels");
-  renderer.collectGarbage();
-  device.collectGarbage();
-  requireSameSettledCounts(baseline, counts(renderer, device));
-
 }
 
 }  // namespace

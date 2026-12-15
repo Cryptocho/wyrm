@@ -128,15 +128,12 @@ void testHdrAndPrepass() {
   constexpr Extent2D extent{256, 160};
   wyrm::graphics::Device device({.extent = extent, .enableValidation = kEnableValidation});
   Renderer renderer(device);
-  const std::uint64_t pipelineCount = device.resourceStats().pipelines;
   const Scene scene = makeCullingScene();
   const auto sample = [&](float x, float z = -2.0f) {
     return pixelOffset(scene.camera, extent, {x, 0.0f, z});
   };
   configure(renderer, false);
   renderer.renderFrame(scene);
-  require(device.resourceStats().pipelines == pipelineCount,
-          "material-sidedness variants must not create pipelines during frame rendering");
   const auto withoutAo = renderer.readLinear();
   expectLinearColor(withoutAo, sample(-1.1f), {2.0f, 0.0f, 0.0f},
                    "CCW front-facing single-sided material must render while its nearer backface stays absent");
@@ -148,8 +145,6 @@ void testHdrAndPrepass() {
 
   configure(renderer, true);
   renderer.renderFrame(scene);
-  require(device.resourceStats().pipelines == pipelineCount,
-          "AO and prepass frames must reuse the renderer's static sidedness pipelines");
   const auto withAo = renderer.readLinear();
   expectLinearColor(withAo, sample(-1.1f), {2.0f, 0.0f, 0.0f},
                    "single-sided backside must not occlude a visible CCW front face in the AO prepass");

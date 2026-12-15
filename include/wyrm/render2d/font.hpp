@@ -1,0 +1,45 @@
+#pragma once
+
+#include <filesystem>
+#include <memory>
+#include <string_view>
+
+#include <glm/vec2.hpp>
+
+namespace wyrm::graphics {
+class Device;
+}
+
+namespace wyrm::render2d {
+
+struct Color;
+class SpriteBatch;
+
+class Font final {
+ public:
+  // Creates a self-contained 8x8 bitmap font for printable ASCII.
+  [[nodiscard]] static Font builtin(graphics::Device& device);
+  // Loads a FreeType face and shapes UTF-8 text with HarfBuzz.
+  [[nodiscard]] static Font load(graphics::Device& device, const std::filesystem::path& path,
+                                 float pixelHeight);
+
+  ~Font();
+
+  Font(const Font&) = delete;
+  Font& operator=(const Font&) = delete;
+  Font(Font&&) noexcept;
+  Font& operator=(Font&&) noexcept;
+
+  // Returns the maximum line width and total line height in pixels at the requested scale.
+  [[nodiscard]] glm::vec2 measureText(std::string_view utf8, float scale = 1.0f) const;
+  [[nodiscard]] float lineHeight() const noexcept;
+
+ private:
+  struct Impl;
+  explicit Font(std::unique_ptr<Impl> impl) noexcept;
+  std::unique_ptr<Impl> impl_;
+
+  friend class SpriteBatch;
+};
+
+}  // namespace wyrm::render2d

@@ -18,19 +18,6 @@ struct Pixel final {
 
   friend bool operator==(const Pixel&, const Pixel&) = default;
 };
-// Counts of live LVK pool entries (not pool capacity); LVK's context-owned fallback
-// texture/default sampler are included. Call collectGarbage() before comparing after destruction.
-struct ResourceStats final {
-  std::uint64_t textures = 0;
-  std::uint64_t buffers = 0;
-  std::uint64_t samplers = 0;
-  // Sum of render, compute, ray-tracing, and data-graph pipeline pool entries.
-  std::uint64_t pipelines = 0;
-
-  friend bool operator==(const ResourceStats&, const ResourceStats&) = default;
-};
-
-
 struct DeviceConfig final {
   core::Extent2D extent{64, 64};
   bool enableValidation = false;
@@ -59,12 +46,6 @@ class Device final {
   Device(Device&&) = delete;
   Device& operator=(Device&&) = delete;
 
-  // Number of Device-owned render targets and their estimated allocation size.
-  [[nodiscard]] std::uint64_t trackedResourceCount() const noexcept;
-  [[nodiscard]] ResourceStats resourceStats() const noexcept;
-  // Explicit device-wide wait plus LVK deferred-task processing; do not call per frame.
-  void collectGarbage();
-  [[nodiscard]] std::uint64_t trackedResourceBytes() const noexcept;
   [[nodiscard]] core::Extent2D extent() const noexcept;
   void resize(core::Extent2D extent);
   // Pixel colors are straight-alpha; Device stores them premultiplied internally.
