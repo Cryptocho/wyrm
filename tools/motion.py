@@ -35,6 +35,7 @@ from motion_review import FRAME_COUNT, FPS, LANDMARKS, review_sequence, _frame_p
 ROOT = Path(__file__).resolve().parents[1]
 WIDTH, HEIGHT, STILL_FRAME = 1280, 720, 0
 DEFAULT_SHOTS = "examples/archive/shots.json"
+ASSET_COMPONENTS = ("meridian", "orbits", "shrine", "arcade", "dressing")
 
 
 def _repo_path(value: str | Path) -> Path:
@@ -101,6 +102,7 @@ def _git_metadata() -> dict[str, Any]:
 
 def _clean_headless_env() -> dict[str, str]:
     env = clean_child_environment()
+    env.pop("XDG_SESSION_TYPE", None)
     env["LC_ALL"] = "C"
     env["LANG"] = "C"
     return env
@@ -128,8 +130,58 @@ def _pixel_signature(path: Path) -> dict[str, Any]:
                 "rgba_sha256": hashlib.sha256(pixels.tobytes()).hexdigest()}
 
 
+def _validate_assets_directory(assets_path: Path) -> None:
+    missing = [str(assets_path / f"{name}.glb") for name in ASSET_COMPONENTS
+               if not (assets_path / f"{name}.glb").is_file()]
+    if missing:
+        raise ValueError("C full asset set is missing required GLBs: " + ", ".join(missing))
+
+
+def _validate_asset_identity(native: dict[str, Any], *, stage: str,
+                             assets_path: Path | None) -> list[dict[str, Any]]:
+    if stage != "C":
+        if "assetIdentity" in native:
+            raise ValueError(f"stage {stage} native metadata unexpectedly reports C asset replacements")
+        return []
+    if assets_path is None:
+        raise ValueError("C native metadata validation requires --assets")
+    _validate_assets_directory(assets_path)
+    identities = native.get("assetIdentity")
+    if not isinstance(identities, list) or len(identities) != len(ASSET_COMPONENTS):
+        raise ValueError("C native metadata must report exactly five loaded component assets")
+    for identity, component in zip(identities, ASSET_COMPONENTS, strict=True):
+        if not isinstance(identity, dict) or identity.get("component") != component:
+            raise ValueError(f"C assetIdentity must list {component!r} in canonical order")
+        runtime_path = identity.get("path")
+        if not isinstance(runtime_path, str) or not Path(runtime_path).is_absolute():
+            raise ValueError(f"C {component} assetIdentity path must be absolute")
+        expected_path = (assets_path / f"{component}.glb").resolve(strict=True)
+        try:
+            resolved_path = Path(runtime_path).resolve(strict=True)
+        except OSError as error:
+            raise ValueError(f"C {component} assetIdentity path is unavailable") from error
+        if runtime_path != str(resolved_path) or resolved_path != expected_path:
+            raise ValueError(f"C {component} assetIdentity path differs from requested GLB")
+        sha256 = identity.get("sha256")
+        if not isinstance(sha256, str) or len(sha256) != 64 or any(c not in "0123456789abcdef" for c in sha256):
+            raise ValueError(f"C {component} assetIdentity SHA-256 is malformed")
+        if sha256 != _sha256_file(expected_path):
+            raise ValueError(f"C {component} loaded SHA differs from the requested GLB")
+        stats = identity.get("stats")
+        if not isinstance(stats, dict):
+            raise ValueError(f"C {component} assetIdentity has no importer statistics")
+        for key in ("nodes", "primitives", "triangles", "materials", "images"):
+            value = stats.get(key)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                raise ValueError(f"C {component} assetIdentity stats.{key} is invalid")
+        if any(stats[key] == 0 for key in ("nodes", "primitives", "triangles", "materials")):
+            raise ValueError(f"C {component} assetIdentity reports an empty asset")
+    return identities
+
+
 def _validate_native_metadata(path: Path, *, stage: str, shots: dict[str, Any],
-                              program_sha256: str, source_commit: str) -> dict[str, Any]:
+                              program_sha256: str, source_commit: str,
+                              assets_path: Path | None) -> dict[str, Any]:
     native = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(native, dict) or native.get("schemaVersion") != 1:
         raise ValueError(f"native metadata must be schema v1 JSON: {path}")
@@ -163,6 +215,7 @@ def _validate_native_metadata(path: Path, *, stage: str, shots: dict[str, Any],
     if (not isinstance(native_shaders, dict) or not native_shaders
             or any(not isinstance(value, str) or len(value) != 64 for value in native_shaders.values())):
         raise ValueError("native shader source identity is missing or malformed")
+    _validate_asset_identity(native, stage=stage, assets_path=assets_path)
     return native
 
 
@@ -270,6 +323,7 @@ def _capture(stage: str, program: Path, sequence_dir: Path, preserve_dir: Path,
         assets_path = assets_path.resolve()
         if not assets_path.is_dir() or not assets_path.is_relative_to((ROOT / "build").resolve()):
             raise ValueError("C 阶段资产必须是 build/ 下的现存目录")
+        _validate_assets_directory(assets_path)
         asset_sha_before, _ = sha256_tree(assets_path)
     if not program.is_file() or not os.access(program, os.X_OK):
         raise FileNotFoundError(f"可执行程序不存在或不可执行：{program}")
@@ -361,7 +415,8 @@ def _capture(stage: str, program: Path, sequence_dir: Path, preserve_dir: Path,
     try:
         native = _validate_native_metadata(native_metadata_path, stage=stage, shots=shots,
                                             program_sha256=program_sha_before,
-                                            source_commit=source_info.get("commit"))
+                                            source_commit=source_info.get("commit"),
+                                            assets_path=assets_path)
         frames = _frame_paths(sequence_dir)
         dimensions = set()
         for path in frames:
@@ -391,6 +446,7 @@ def _capture(stage: str, program: Path, sequence_dir: Path, preserve_dir: Path,
     metadata["native_metadata_file"] = str(native_metadata_path)
     metadata["native_metadata_sha256"] = _sha256_file(native_metadata_path)
     metadata["native_metadata"] = native
+    metadata["asset_identity"] = native.get("assetIdentity")
     metadata["frame_count"] = len(frames)
     metadata["frame_size"] = {"width": WIDTH, "height": HEIGHT}
     metadata["preserved_landmark_pngs"] = [str(path) for path in preserved]
@@ -432,6 +488,7 @@ def _recover_sequence(stage: str, program: Path, sequence_dir: Path, shots_path:
         assets_path = assets_path.resolve()
         if not assets_path.is_dir() or not assets_path.is_relative_to((ROOT / "build").resolve()):
             raise ValueError("C 阶段资产必须是 build/ 下的现存目录")
+        _validate_assets_directory(assets_path)
         asset_sha_before, _ = sha256_tree(assets_path)
     if not program.is_file() or not os.access(program, os.X_OK):
         raise FileNotFoundError(f"可执行程序不存在或不可执行：{program}")
@@ -468,7 +525,8 @@ def _recover_sequence(stage: str, program: Path, sequence_dir: Path, shots_path:
     if not isinstance(source_commit, str):
         raise ValueError("原捕获元数据未记录源提交")
     native = _validate_native_metadata(native_path, stage=stage, shots=shots,
-                                       program_sha256=program_sha_before, source_commit=source_commit)
+                                       program_sha256=program_sha_before, source_commit=source_commit,
+                                       assets_path=assets_path)
     frames = _frame_paths(sequence_dir)
     for frame in frames:
         with Image.open(frame) as image:
@@ -513,6 +571,7 @@ def _recover_sequence(stage: str, program: Path, sequence_dir: Path, shots_path:
         "native_source_commit": source_commit,
         "native_scene_inputs_verified": True,
         "native_metadata": native,
+        "asset_identity": native.get("assetIdentity"),
         "frame_count": FRAME_COUNT,
         "frame_size": {"width": WIDTH, "height": HEIGHT},
         "preserved_landmark_pngs": [str(path) for path in preserved],

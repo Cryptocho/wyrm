@@ -18,7 +18,7 @@ ICDS = {"radeon": Path("/usr/share/vulkan/icd.d/radeon_icd.x86_64.json"), "lvp":
 ROIS = {"detail_rim": ("detail", (300, 80, 980, 680)), "ground_lamp": ("ground", (300, 260, 980, 720)),
         "core": ("detail", (450, 170, 830, 550))}
 RESERVED = {"--headless", "--scene", "--shots", "--camera", "--frame", "--frames", "--width", "--height",
-            "--screenshot", "--metadata", "--assets", "--validation", "--no-validation"}
+            "--screenshot", "--metadata", "--assets", "--component", "--validation", "--no-validation"}
 
 def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__)
@@ -54,7 +54,6 @@ def diff_report(left: np.ndarray, right: np.ndarray) -> dict:
 def reference_root(path: Path) -> Path:
     path = path.resolve()
     return path / "captures" if (path / "captures").is_dir() else path
-
 def roi_reports(images: dict[str, Path], out: Path) -> dict:
     reports = {}
     for label, (view, box) in ROIS.items():
@@ -97,7 +96,7 @@ def main() -> int:
     output.mkdir(parents=True)
     for name in ("captures", "metadata", "logs"): (output/name).mkdir()
     env0 = os.environ.copy()
-    for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XDG_RUNTIME_DIR"): env0.pop(key, None)
+    for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE"): env0.pop(key, None)
     env0["WYRM_SOURCE_CACHE_DIR"] = "/var/cache/distfiles"
     validation = args.validation or args.cross_icd
     base, runs, failures = {}, [], []
