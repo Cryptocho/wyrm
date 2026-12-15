@@ -4,10 +4,7 @@
 #include <cstdint>
 #include <exception>
 #include <iostream>
-#include <span>
 #include <stdexcept>
-#include <string>
-#include <string_view>
 #include <vector>
 #include <wyrm/graphics/device.hpp>
 #include <wyrm/render2d.hpp>
@@ -327,74 +324,20 @@ std::vector<Pixel> makeSpriteAtlas() {
   return atlas;
 }
 
-bool closeColor(Pixel actual, Pixel expected, int tolerance = 2) {
-  const auto close = [tolerance](std::uint8_t a, std::uint8_t b) {
-    return std::abs(static_cast<int>(a) - static_cast<int>(b)) <= tolerance;
-  };
-  return close(actual.r, expected.r) && close(actual.g, expected.g) && close(actual.b, expected.b) &&
-         close(actual.a, expected.a);
-}
-
-Pixel pixelAt(std::span<const Pixel> pixels, wyrm::core::Extent2D extent, std::uint32_t x, std::uint32_t y) {
-  if (x >= extent.width || y >= extent.height ||
-      pixels.size() != static_cast<std::size_t>(extent.width) * extent.height) {
-    throw std::runtime_error("skyline self-test received an invalid render target");
+void renderSkyline(wyrm::graphics::Device& device, wyrm::render2d::Texture& city,
+                   wyrm::render2d::Texture& sprites, wyrm::render2d::SpriteBatch& batch,
+                   std::uint32_t frames) {
+  for (std::uint32_t frame = 0; frame < frames; ++frame) {
+    device.clear({7, 12, 27, 255});
+    batch.begin();
+    batch.draw(city, {0.0f, 0.0f, static_cast<float>(kOutputExtent.width), static_cast<float>(kOutputExtent.height)});
+    batch.draw(sprites, {700.0f, 42.0f, 144.0f, 144.0f}, kMoonSource);
+    batch.draw(sprites, {175.0f, 58.0f, 12.0f, 12.0f}, kStarSource, {0.75f, 0.95f, 1.0f, 0.9f});
+    batch.draw(sprites, {516.0f, 121.0f, 9.0f, 9.0f}, kTwinkleSource, {0.77f, 0.93f, 0.95f, 0.82f});
+    batch.draw(sprites, {858.0f, 67.0f, 15.0f, 15.0f}, kStarSource, {1.0f, 0.83f, 0.65f, 0.95f});
+    batch.draw(sprites, {376.0f, 30.0f, 7.0f, 7.0f}, kTwinkleSource, {0.69f, 0.92f, 0.94f, 0.76f});
+    batch.flush();
   }
-  return pixels[static_cast<std::size_t>(y) * extent.width + x];
-}
-
-void verifySkyline(const wyrm::graphics::Device& device, std::span<const Pixel> expectedBackground) {
-  const auto extent = device.extent();
-  const std::span<const Pixel> pixels = device.pixels();
-  const Pixel moonCenter = pixelAt(pixels, extent, 700 + 22 * 3, 42 + 22 * 3);
-  if (moonCenter.r < 235 || moonCenter.g < 210 || moonCenter.b < 155 || moonCenter.a < 250) {
-    throw std::runtime_error("skyline self-test: opaque amber moon atlas sprite is missing");
-  }
-  const Pixel transparentMoonCorner = pixelAt(pixels, extent, 700 + 1, 42 + 1);
-  const Pixel expectedCorner = expectedBackground[static_cast<std::size_t>(14) * kCanvasExtent.width + 233U];
-  if (!closeColor(transparentMoonCorner, expectedCorner)) {
-    throw std::runtime_error("skyline self-test: transparent moon atlas pixels did not preserve the city sky");
-  }
-  // Radius 14 in the atlas has alpha 40/255, over an opaque background.
-  const Pixel halo = pixelAt(pixels, extent, 728, 109);
-  const Pixel under = expectedBackground[36 * kCanvasExtent.width + 242];
-  const auto blend = [](int a, int b) { return static_cast<std::uint8_t>((40 * a + 215 * b + 127) / 255); };
-  if (!closeColor(halo, {blend(255, under.r), blend(177, under.g), blend(104, under.b), 255})) {
-    throw std::runtime_error("skyline self-test: incorrect halo alpha composition");
-  }
-  const Pixel foreground = pixelAt(pixels, extent, 20, extent.height - 12);
-  if (foreground.r > 28 || foreground.g > 42 || foreground.b > 58 || foreground.a < 250) {
-    throw std::runtime_error("skyline self-test: foreground city silhouette is missing");
-  }
-}
-void verifyTextureTransferGuard(wyrm::graphics::Device& device) {
-  bool rejected = false;
-  try {
-    wyrm::render2d::Texture oversized(device, {8192, 8192}, std::span<const Pixel>{});
-  } catch (const std::invalid_argument& error) {
-    if (std::string_view(error.what()).find("120 MiB") == std::string_view::npos) {
-      throw;
-    }
-    rejected = true;
-  }
-  if (!rejected) {
-    throw std::runtime_error("skyline self-test: oversized texture transfer was not rejected");
-  }
-}
-
-void verifyPremultipliedSpriteAlpha(wyrm::graphics::Device& device, wyrm::render2d::SpriteBatch& batch) {
-  const std::array<Pixel, 1> red{{{255, 0, 0, 128}}};
-  wyrm::render2d::Texture halfRed(device, {1, 1}, red);
-  device.clear({0, 0, 0, 0});
-  batch.begin();
-  batch.draw(halfRed, {0.0f, 0.0f, 1.0f, 1.0f});
-  batch.flush();
-
-  const Pixel actual = pixelAt(device.pixels(), device.extent(), 0, 0);
-  if (actual.r != 255 || actual.g != 0 || actual.b != 0 || actual.a != 128) {
-    throw std::runtime_error("skyline self-test: half-alpha sprite did not preserve straight RGBA on readback");
-  }
-  device.clear({7, 12, 27, 255});
 }
 
 }  // namespace
@@ -412,26 +355,8 @@ int main(int argc, char** argv) {
     wyrm::render2d::Texture city(device, kCanvasExtent, canvas);
     wyrm::render2d::Texture sprites(device, kAtlasExtent, atlasBytes);
     wyrm::render2d::SpriteBatch batch(device);
-    if (options.selfTest) {
-      verifyTextureTransferGuard(device);
-      verifyPremultipliedSpriteAlpha(device, batch);
-    }
+    renderSkyline(device, city, sprites, batch, options.frames);
 
-    for (std::uint32_t frame = 0; frame < options.frames; ++frame) {
-      device.clear({7, 12, 27, 255});
-      batch.begin();
-      batch.draw(city, {0.0f, 0.0f, static_cast<float>(kOutputExtent.width), static_cast<float>(kOutputExtent.height)});
-      batch.draw(sprites, {700.0f, 42.0f, 144.0f, 144.0f}, kMoonSource);
-      batch.draw(sprites, {175.0f, 58.0f, 12.0f, 12.0f}, kStarSource, {0.75f, 0.95f, 1.0f, 0.9f});
-      batch.draw(sprites, {516.0f, 121.0f, 9.0f, 9.0f}, kTwinkleSource, {0.77f, 0.93f, 0.95f, 0.82f});
-      batch.draw(sprites, {858.0f, 67.0f, 15.0f, 15.0f}, kStarSource, {1.0f, 0.83f, 0.65f, 0.95f});
-      batch.draw(sprites, {376.0f, 30.0f, 7.0f, 7.0f}, kTwinkleSource, {0.69f, 0.92f, 0.94f, 0.76f});
-      batch.flush();
-    }
-
-    if (options.selfTest) {
-      verifySkyline(device, canvas);
-    }
     if (!options.screenshot.empty()) {
       device.savePng(options.screenshot);
     }

@@ -1,15 +1,15 @@
 #pragma once
 
-#include "archive/manifest.hpp"
-#include "procedural_spans.hpp"
+#include "observatory.hpp"
 
-#include <wyrm/assets/component_selection.hpp>
+#include <wyrm/assets.hpp>
 #include <wyrm/render3d.hpp>
 
 #include <algorithm>
 #include <array>
 #include <filesystem>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -18,131 +18,138 @@
 
 namespace wyrm::examples {
 
+struct SceneAssetComponent final {
+  std::string component;
+  std::filesystem::path path;
+  std::vector<render3d::SceneObject> objects;
+};
+
 struct SceneAssetRuntime final {
-  std::vector<render3d::SceneObject> proceduralBase;
-  std::vector<assets::ComponentSelection> components;
-  // Absolute normalized invocation paths preserve symlink aliases for native metadata and reloads.
-  std::vector<std::filesystem::path> logicalPaths;
-  bool active = false;
+  std::vector<render3d::SceneObject> proceduralObjects;
+  std::vector<SceneAssetComponent> components;
+};
+
+struct SceneSetup final {
+  wyrm::Scene scene;
+  std::optional<SceneAssetRuntime> assets;
+};
+
+struct ReloadResult final {
+  std::filesystem::path path;
+  bool committed = false;
+  std::string error;
 };
 
 inline std::filesystem::path logicalAssetPath(const std::filesystem::path& source) {
   return (source.is_absolute() ? source : std::filesystem::absolute(source)).lexically_normal();
 }
 
-inline bool hasSunArchiveComponentPrefix(std::string_view component, std::string_view nodeName) {
-  if (component == "dressing")
-    return nodeName.starts_with("Lamp.") || nodeName.starts_with("Standard.") ||
-           nodeName.starts_with("Dressing.");
-  if (component.empty()) return false;
-  std::string prefix(component);
-  prefix.front() = static_cast<char>(prefix.front() - 'a' + 'A');
-  prefix += '.';
-  return nodeName.starts_with(prefix);
+inline std::optional<std::string_view> knownComponentPrefix(std::string_view nodeName) {
+  constexpr std::array<std::string_view, 5> prefixes{
+      "Meridian.", "Orbits.", "Shrine.", "Arcade.", "Dressing."};
+  for (std::size_t index = 0; index < prefixes.size(); ++index)
+    if (nodeName.starts_with(prefixes[index])) return observatory::kComponentNames[index];
+  if (nodeName.starts_with("Lamp.") || nodeName.starts_with("Standard.")) return "dressing";
+  return std::nullopt;
 }
 
-inline void validateSunArchiveComponentIdentity(const assets::ComponentSelection& selection) {
-  for (const auto& object : selection.objects)
-    if (!hasSunArchiveComponentPrefix(selection.identity.component, object.name))
-      throw std::runtime_error("component GLB has unrelated internal node '" + object.name +
-                               "' for '" + selection.identity.component + "'");
+inline SceneAssetComponent loadSceneComponent(std::string_view component,
+                                             const std::filesystem::path& source) {
+  if (source.extension() != ".glb" || source.stem().string() != component)
+    throw std::invalid_argument("component GLB filename must be '" + std::string(component) + ".glb'");
+  auto asset = assets::loadGlb(source);
+  if (asset.objects.empty()) throw std::runtime_error("component GLB has no drawable objects");
+  for (const auto& object : asset.objects) {
+    if (const auto prefix = knownComponentPrefix(object.name); prefix && *prefix != component)
+      throw std::runtime_error("component GLB has an obvious mismatched node '" + object.name +
+                               "' for '" + std::string(component) + "'");
+  }
+  return {std::string(component), logicalAssetPath(source), std::move(asset.objects)};
 }
 
-inline assets::ComponentSelection loadSunArchiveComponent(
-    std::string_view component, const std::filesystem::path& source) {
-  auto selection = assets::loadComponentSelection(component, source, procedural_spans::spansFor(component));
-  validateSunArchiveComponentIdentity(selection);
-  return selection;
-}
-
-
-inline SceneAssetRuntime attachSceneAssets(
-    wyrm::Scene& scene, render3d::Renderer& renderer,
-    const std::filesystem::path& assetsDirectory, std::string_view selectedComponent,
-    std::string_view geometrySha256) {
-  if (!assetsDirectory.empty() && !std::filesystem::is_directory(assetsDirectory))
+inline SceneSetup makeSceneWithAssets(const std::filesystem::path& assetsDirectory,
+                                      std::string_view selectedComponent) {
+  if (assetsDirectory.empty()) {
+    if (!selectedComponent.empty())
+      throw std::invalid_argument("--component requires --assets");
+    return {observatory::makeScene(), std::nullopt};
+  }
+  if (!std::filesystem::is_directory(assetsDirectory))
     throw std::runtime_error("asset directory does not exist or is not a directory: " + assetsDirectory.string());
-  if (!procedural_spans::verifyFrozenProceduralBase(scene, geometrySha256))
-    throw std::runtime_error("frozen procedural component span invariants failed; refusing asset replacement");
   if (!selectedComponent.empty() &&
-      std::find(kAssetComponentNames.begin(), kAssetComponentNames.end(), selectedComponent) == kAssetComponentNames.end())
+      std::find(observatory::kComponentNames.begin(), observatory::kComponentNames.end(), selectedComponent) ==
+          observatory::kComponentNames.end())
     throw std::invalid_argument("unsupported scene component: " + std::string(selectedComponent));
 
   SceneAssetRuntime runtime;
-  runtime.proceduralBase = scene.objects;
   const auto loadOne = [&](std::string_view component) {
-    const auto source = assetsDirectory / (std::string(component) + ".glb");
-    auto selection = loadSunArchiveComponent(component, source);
-    runtime.logicalPaths.push_back(logicalAssetPath(source));
-    runtime.components.push_back(std::move(selection));
+    runtime.components.push_back(loadSceneComponent(
+        component, assetsDirectory / (std::string(component) + ".glb")));
   };
   if (selectedComponent.empty()) {
-    runtime.components.reserve(kAssetComponentNames.size());
-    runtime.logicalPaths.reserve(kAssetComponentNames.size());
-    for (const auto component : kAssetComponentNames) loadOne(component);
+    runtime.components.reserve(observatory::kComponentNames.size());
+    for (const auto component : observatory::kComponentNames) loadOne(component);
   } else {
     runtime.components.reserve(1);
-    runtime.logicalPaths.reserve(1);
     loadOne(selectedComponent);
   }
 
-  std::string error;
-  if (!assets::replaceComponents(scene, renderer, runtime.proceduralBase, runtime.components, &error))
-    throw std::runtime_error("cannot prepare component assets: " + error);
-  runtime.active = true;
-  return runtime;
+  std::vector<std::string_view> omitted;
+  omitted.reserve(runtime.components.size());
+  for (const auto& component : runtime.components) omitted.push_back(component.component);
+  SceneSetup setup{observatory::makeScene(omitted), std::move(runtime)};
+  setup.assets->proceduralObjects = std::move(setup.scene.objects);
+  return setup;
 }
 
-inline const assets::ComponentSelection* findSceneComponent(
-    const SceneAssetRuntime& runtime, std::string_view component) {
-  const auto found = std::find_if(runtime.components.begin(), runtime.components.end(),
-                                  [&](const auto& entry) { return entry.identity.component == component; });
-  return found == runtime.components.end() ? nullptr : &*found;
-}
-
-inline std::vector<std::filesystem::path> desktopReloadTargets(
-    const SceneAssetRuntime& runtime, const std::vector<std::filesystem::path>& configured) {
-  if (runtime.logicalPaths.size() != runtime.components.size())
-    throw std::logic_error("component asset logical-path table is inconsistent");
-  std::vector<std::filesystem::path> targets;
-  targets.reserve(runtime.components.size());
+inline void prepareSceneObjects(SceneSetup& setup, render3d::Renderer& renderer,
+                                std::optional<std::size_t> replacementIndex = std::nullopt,
+                                const std::vector<render3d::SceneObject>* replacementObjects = nullptr) {
+  if (!setup.assets) return;
+  const auto& runtime = *setup.assets;
+  wyrm::Scene candidate;
+  candidate.camera = setup.scene.camera;
+  candidate.lighting = setup.scene.lighting;
+  candidate.sky = setup.scene.sky;
+  std::size_t objectCount = runtime.proceduralObjects.size();
+  for (std::size_t index = 0; index < runtime.components.size(); ++index)
+    objectCount += (replacementIndex == index && replacementObjects)
+                       ? replacementObjects->size()
+                       : runtime.components[index].objects.size();
+  candidate.objects.reserve(objectCount);
+  candidate.objects.insert(candidate.objects.end(), runtime.proceduralObjects.begin(),
+                           runtime.proceduralObjects.end());
   for (std::size_t index = 0; index < runtime.components.size(); ++index) {
-    const std::filesystem::path* selected = configured.empty() ? &runtime.logicalPaths[index] : nullptr;
-    for (const auto& path : configured)
-      if (path.stem() == runtime.components[index].identity.component) selected = &path;
-    if (selected) targets.push_back(*selected);
+    const auto& objects = replacementIndex == index && replacementObjects
+                              ? *replacementObjects
+                              : runtime.components[index].objects;
+    candidate.objects.insert(candidate.objects.end(), objects.begin(), objects.end());
   }
-  return targets;
+  renderer.prepareScene(candidate);
+  setup.scene.objects.swap(candidate.objects);
 }
 
-inline bool reloadSceneComponent(SceneAssetRuntime& runtime, wyrm::Scene& scene,
-                                 render3d::Renderer& renderer,
+inline bool reloadSceneComponent(SceneSetup& setup, render3d::Renderer& renderer,
                                  const std::filesystem::path& source, std::string* error = nullptr) {
-  if (!runtime.active) {
-    if (error) *error = "no component asset is active";
+  if (!setup.assets) {
+    if (error) *error = "no component assets are active";
     return false;
   }
   const auto component = source.stem().string();
-  const auto current = std::find_if(runtime.components.begin(), runtime.components.end(),
-                                    [&](const auto& entry) { return entry.identity.component == component; });
-  if (current == runtime.components.end()) {
+  auto& runtime = *setup.assets;
+  const auto found = std::find_if(runtime.components.begin(), runtime.components.end(),
+                                  [&](const auto& entry) { return entry.component == component; });
+  if (found == runtime.components.end()) {
     if (error) *error = "component '" + component + "' is not active in this scene";
     return false;
   }
   try {
-    auto replacement = loadSunArchiveComponent(component, source);
-    const auto index = static_cast<std::size_t>(current - runtime.components.begin());
-    auto candidates = runtime.components;
-    auto candidatePaths = runtime.logicalPaths;
-    candidates[index] = std::move(replacement);
-    candidatePaths[index] = logicalAssetPath(source);
-    std::string preparationError;
-    if (!assets::replaceComponents(scene, renderer, runtime.proceduralBase, candidates, &preparationError)) {
-      if (error) *error = std::move(preparationError);
-      return false;
-    }
-    runtime.components.swap(candidates);
-    runtime.logicalPaths.swap(candidatePaths);
+    auto replacement = loadSceneComponent(component, source);
+    const auto index = static_cast<std::size_t>(found - runtime.components.begin());
+    prepareSceneObjects(setup, renderer, index, &replacement.objects);
+    found->objects.swap(replacement.objects);
+    found->path.swap(replacement.path);
+    if (error) error->clear();
     return true;
   } catch (const std::exception& exception) {
     if (error) *error = exception.what();
@@ -153,31 +160,55 @@ inline bool reloadSceneComponent(SceneAssetRuntime& runtime, wyrm::Scene& scene,
   }
 }
 
-inline std::vector<archive::AssetIdentityMetadata> assetIdentityMetadata(const SceneAssetRuntime& runtime) {
-  if (runtime.logicalPaths.size() != runtime.components.size())
-    throw std::logic_error("component asset logical-path table is inconsistent");
-  std::vector<archive::AssetIdentityMetadata> result;
-  result.reserve(runtime.components.size());
-  for (std::size_t index = 0; index < runtime.components.size(); ++index) {
-    const auto& identity = runtime.components[index].identity;
-    result.push_back({identity.component, runtime.logicalPaths[index].generic_string(), identity.sha256,
-                      identity.stats.nodeCount, identity.stats.primitiveCount, identity.stats.triangleCount,
-                      identity.stats.materialCount, identity.stats.imageCount});
+inline std::vector<ReloadResult> reloadSceneComponents(
+    SceneSetup& setup, render3d::Renderer& renderer,
+    const std::vector<std::filesystem::path>& paths) {
+  std::vector<ReloadResult> results;
+  results.reserve(paths.size());
+  for (const auto& path : paths) {
+    ReloadResult result;
+    result.path = path;
+    result.committed = reloadSceneComponent(setup, renderer, path, &result.error);
+    results.push_back(std::move(result));
   }
-  return result;
+  return results;
 }
 
-inline void emitAssetReloadEvent(std::string_view status, const std::filesystem::path& attempted,
-                                const SceneAssetRuntime& runtime, std::string_view error = {}) {
-  const auto component = attempted.stem().string();
-  const auto* current = findSceneComponent(runtime, component);
-  std::cout << "ASSET_RELOAD_JSON {\"status\":" << archive::escape(status)
-            << ",\"component\":" << archive::escape(component)
-            << ",\"path\":" << archive::escape(attempted.generic_string());
-  if (current) std::cout << ",\"sha256\":" << archive::escape(current->identity.sha256);
-  if (!error.empty()) std::cout << ",\"error\":" << archive::escape(error);
-  std::cout << "}\n";
+inline std::vector<std::filesystem::path> desktopReloadTargets(
+    const SceneAssetRuntime& runtime, const std::vector<std::filesystem::path>& configured) {
+  std::vector<std::filesystem::path> targets;
+  targets.reserve(runtime.components.size());
+  for (const auto& component : runtime.components) {
+    const std::filesystem::path* selected = configured.empty() ? &component.path : nullptr;
+    for (const auto& path : configured)
+      if (path.stem() == component.component) selected = &path;
+    if (selected) targets.push_back(*selected);
+  }
+  return targets;
 }
 
+inline bool shouldReloadOnRisingEdge(bool isDown, bool& wasDown) noexcept {
+  const bool risingEdge = isDown && !wasDown;
+  wasDown = isDown;
+  return risingEdge;
+}
+
+inline void reportReloadResults(const std::vector<ReloadResult>& results) {
+  for (const auto& result : results)
+    if (!result.committed)
+      std::cerr << "Reload failed; keeping the current component (" << result.path << "): "
+                << result.error << '\n';
+}
+
+inline std::vector<ReloadResult> initializeSceneAssets(
+    SceneSetup& setup, render3d::Renderer& renderer,
+    const std::vector<std::filesystem::path>& initialReloads = {}) {
+  if (!setup.assets) {
+    if (!initialReloads.empty()) throw std::invalid_argument("--reload requires --assets");
+    return {};
+  }
+  prepareSceneObjects(setup, renderer);
+  return reloadSceneComponents(setup, renderer, initialReloads);
+}
 
 }  // namespace wyrm::examples

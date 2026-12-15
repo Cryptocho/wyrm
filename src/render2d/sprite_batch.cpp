@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstring>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -12,12 +13,15 @@
 #include "graphics/shader_loader.hpp"
 #include "texture_impl.hpp"
 
-#ifndef WYRM_RENDER2D_VERTEX_SPIRV_FILE
-#error WYRM_RENDER2D_VERTEX_SPIRV_FILE must be provided by CMake
+#ifndef WYRM_RENDER2D_VERTEX_SPIRV_HEADER
+#error WYRM_RENDER2D_VERTEX_SPIRV_HEADER must be provided by CMake
 #endif
-#ifndef WYRM_RENDER2D_FRAGMENT_SPIRV_FILE
-#error WYRM_RENDER2D_FRAGMENT_SPIRV_FILE must be provided by CMake
+#ifndef WYRM_RENDER2D_FRAGMENT_SPIRV_HEADER
+#error WYRM_RENDER2D_FRAGMENT_SPIRV_HEADER must be provided by CMake
 #endif
+
+#include WYRM_RENDER2D_VERTEX_SPIRV_HEADER
+#include WYRM_RENDER2D_FRAGMENT_SPIRV_HEADER
 
 namespace wyrm::render2d {
 namespace {
@@ -111,27 +115,11 @@ void appendQuad(std::vector<Vertex>& vertices, const DrawItem& item) {
 }  // namespace
 
 struct SpriteBatch::Impl final {
-  explicit Impl(graphics::Device& renderDevice, const std::filesystem::path& vertexSpirvPath,
-                const std::filesystem::path& fragmentSpirvPath)
+  explicit Impl(graphics::Device& renderDevice, std::span<const std::uint32_t> vertexCode,
+                std::span<const std::uint32_t> fragmentCode)
       : device(renderDevice), context(&graphics::context(renderDevice)) {
-    const std::vector<std::uint32_t> vertexCode = graphics::loadShaderSpirv(vertexSpirvPath);
-    const std::vector<std::uint32_t> fragmentCode = graphics::loadShaderSpirv(fragmentSpirvPath);
-
-    lvk::ShaderModuleDesc vertexDesc(vertexCode.data(), vertexCode.size() * sizeof(std::uint32_t), lvk::Stage_Vert,
-                                     "wyrm-render2d-vertex");
-    vertexShader = context->createShaderModule(vertexDesc, &result);
-    requireResult(result, "LVK create sprite vertex shader");
-    if (!vertexShader.valid()) {
-      throw std::runtime_error("LVK createShaderModule returned an invalid sprite vertex shader");
-    }
-
-    lvk::ShaderModuleDesc fragmentDesc(fragmentCode.data(), fragmentCode.size() * sizeof(std::uint32_t),
-                                       lvk::Stage_Frag, "wyrm-render2d-fragment");
-    fragmentShader = context->createShaderModule(fragmentDesc, &result);
-    requireResult(result, "LVK create sprite fragment shader");
-    if (!fragmentShader.valid()) {
-      throw std::runtime_error("LVK createShaderModule returned an invalid sprite fragment shader");
-    }
+    vertexShader = graphics::createShaderModule(*context, vertexCode, lvk::Stage_Vert, "wyrm-render2d-vertex");
+    fragmentShader = graphics::createShaderModule(*context, fragmentCode, lvk::Stage_Frag, "wyrm-render2d-fragment");
 
     lvk::SamplerStateDesc samplerDesc;
     samplerDesc.minFilter = lvk::SamplerFilter_Nearest;
@@ -199,14 +187,18 @@ struct SpriteBatch::Impl final {
 };
 
 SpriteBatch::SpriteBatch(graphics::Device& device)
-    : SpriteBatch(device, WYRM_RENDER2D_VERTEX_SPIRV_FILE, WYRM_RENDER2D_FRAGMENT_SPIRV_FILE) {}
+    : impl_(std::make_unique<Impl>(
+          device, std::span{wyrm::embedded::WYRM_RENDER2D_VERTEX_SPIRV},
+          std::span{wyrm::embedded::WYRM_RENDER2D_FRAGMENT_SPIRV})) {}
 
 SpriteBatch::SpriteBatch(graphics::Device& device, const std::filesystem::path& vertexSpirvPath,
                          const std::filesystem::path& fragmentSpirvPath) {
   if (vertexSpirvPath.empty() || fragmentSpirvPath.empty()) {
     throw std::invalid_argument("sprite vertex and fragment SPIR-V paths must be set");
   }
-  impl_ = std::make_unique<Impl>(device, vertexSpirvPath, fragmentSpirvPath);
+  const std::vector<std::uint32_t> vertexCode = graphics::loadShaderSpirv(vertexSpirvPath);
+  const std::vector<std::uint32_t> fragmentCode = graphics::loadShaderSpirv(fragmentSpirvPath);
+  impl_ = std::make_unique<Impl>(device, vertexCode, fragmentCode);
 }
 
 SpriteBatch::~SpriteBatch() = default;

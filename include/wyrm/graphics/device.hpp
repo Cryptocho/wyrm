@@ -46,7 +46,7 @@ namespace detail {
 struct DeviceAccess;
 }
 
-// A single process-wide LVK context is allowed (shared with OffscreenRenderer).
+// A single process-wide LVK context is allowed.
 // Device methods are not thread-safe; create/use/destroy it on one thread, and
 // destroy all LVK resources created from it before destroying the Device.
 class Device final {

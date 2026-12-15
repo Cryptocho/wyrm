@@ -34,6 +34,25 @@
 #include <utility>
 #include <vector>
 #include <string_view>
+#include <span>
+
+#include WYRM_RENDER3D_VERTEX_SPIRV_HEADER
+#include WYRM_RENDER3D_FRAGMENT_SPIRV_HEADER
+#include WYRM_RENDER3D_SHADOW_VERTEX_SPIRV_HEADER
+#include WYRM_RENDER3D_PREPASS_VERTEX_SPIRV_HEADER
+#include WYRM_RENDER3D_PREPASS_FRAGMENT_SPIRV_HEADER
+#include WYRM_RENDER3D_SKY_VERTEX_SPIRV_HEADER
+#include WYRM_RENDER3D_SKY_FRAGMENT_SPIRV_HEADER
+#include WYRM_RENDER3D_AIR_VERTEX_SPIRV_HEADER
+#include WYRM_RENDER3D_AO_FRAGMENT_SPIRV_HEADER
+#include WYRM_RENDER3D_AO_DENOISE_FRAGMENT_SPIRV_HEADER
+#include WYRM_RENDER3D_SCATTER_FRAGMENT_SPIRV_HEADER
+#include WYRM_RENDER3D_SCATTER_COMPOSITE_FRAGMENT_SPIRV_HEADER
+#include WYRM_RENDER3D_POST_VERTEX_SPIRV_HEADER
+#include WYRM_RENDER3D_BLOOM_DOWN_SPIRV_HEADER
+#include WYRM_RENDER3D_BLOOM_UP_SPIRV_HEADER
+#include WYRM_RENDER3D_TONE_MAP_SPIRV_HEADER
+#include WYRM_RENDER3D_FXAA_SPIRV_HEADER
 
 namespace wyrm::render3d {
 namespace {
@@ -71,21 +90,6 @@ void requireResult(const lvk::Result& result, const char* operation) {
   if (!result.isOk()) {
     throw std::runtime_error(std::string(operation) + ": " + result.message);
   }
-}
-
-lvk::Holder<lvk::ShaderModuleHandle> createShader(lvk::IContext& context,
-                                                   const std::filesystem::path& path,
-                                                   lvk::ShaderStage stage,
-                                                   const char* debugName) {
-  const std::vector<std::uint32_t> code = graphics::loadShaderSpirv(path);
-  lvk::Result result;
-  auto shader = context.createShaderModule(
-      lvk::ShaderModuleDesc(code.data(), code.size() * sizeof(std::uint32_t), stage, debugName), &result);
-  requireResult(result, "LVK create shader module");
-  if (!shader.valid()) {
-    throw std::runtime_error(std::string("LVK returned an invalid shader module: ") + debugName);
-  }
-  return shader;
 }
 
 bool finiteVec3(const glm::vec3& value) {
@@ -249,18 +253,42 @@ struct Renderer::Impl final {
     VkPhysicalDeviceProperties deviceProperties{};
     vkGetPhysicalDeviceProperties(graphics::physicalDevice(device), &deviceProperties);
     maxStorageBufferRange = deviceProperties.limits.maxStorageBufferRange;
-    sceneVertex = createShader(context, WYRM_RENDER3D_VERTEX_SPIRV_FILE, lvk::Stage_Vert, "wyrm-render3d-vertex");
-    sceneFragment = createShader(context, WYRM_RENDER3D_FRAGMENT_SPIRV_FILE, lvk::Stage_Frag, "wyrm-render3d-fragment");
-    shadowVertex = createShader(context, WYRM_RENDER3D_SHADOW_VERTEX_SPIRV_FILE, lvk::Stage_Vert, "wyrm-render3d-shadow-vertex");
-    prepassVertex = createShader(context, WYRM_RENDER3D_PREPASS_VERTEX_SPIRV_FILE, lvk::Stage_Vert, "wyrm-render3d-prepass-vertex");
-    prepassFragment = createShader(context, WYRM_RENDER3D_PREPASS_FRAGMENT_SPIRV_FILE, lvk::Stage_Frag, "wyrm-render3d-prepass-fragment");
-    skyVertex = createShader(context, WYRM_RENDER3D_SKY_VERTEX_SPIRV_FILE, lvk::Stage_Vert, "wyrm-render3d-sky-vertex");
-    skyFragment = createShader(context, WYRM_RENDER3D_SKY_FRAGMENT_SPIRV_FILE, lvk::Stage_Frag, "wyrm-render3d-sky-fragment");
-    airVertex = createShader(context, WYRM_RENDER3D_AIR_VERTEX_SPIRV_FILE, lvk::Stage_Vert, "wyrm-render3d-air-vertex");
-    aoFragment = createShader(context, WYRM_RENDER3D_AO_FRAGMENT_SPIRV_FILE, lvk::Stage_Frag, "wyrm-render3d-ao-fragment");
-    aoDenoiseFragment = createShader(context, WYRM_RENDER3D_AO_DENOISE_FRAGMENT_SPIRV_FILE, lvk::Stage_Frag, "wyrm-render3d-ao-denoise-fragment");
-    scatterFragment = createShader(context, WYRM_RENDER3D_SCATTER_FRAGMENT_SPIRV_FILE, lvk::Stage_Frag, "wyrm-render3d-scatter-fragment");
-    scatterCompositeFragment = createShader(context, WYRM_RENDER3D_SCATTER_COMPOSITE_FRAGMENT_SPIRV_FILE, lvk::Stage_Frag, "wyrm-render3d-scatter-composite-fragment");
+    sceneVertex = graphics::createShaderModule(
+        context, std::span{wyrm::embedded::WYRM_RENDER3D_VERTEX_SPIRV}, lvk::Stage_Vert,
+        "wyrm-render3d-vertex");
+    sceneFragment = graphics::createShaderModule(
+        context, std::span{wyrm::embedded::WYRM_RENDER3D_FRAGMENT_SPIRV}, lvk::Stage_Frag,
+        "wyrm-render3d-fragment");
+    shadowVertex = graphics::createShaderModule(
+        context, std::span{wyrm::embedded::WYRM_RENDER3D_SHADOW_VERTEX_SPIRV}, lvk::Stage_Vert,
+        "wyrm-render3d-shadow-vertex");
+    prepassVertex = graphics::createShaderModule(
+        context, std::span{wyrm::embedded::WYRM_RENDER3D_PREPASS_VERTEX_SPIRV}, lvk::Stage_Vert,
+        "wyrm-render3d-prepass-vertex");
+    prepassFragment = graphics::createShaderModule(
+        context, std::span{wyrm::embedded::WYRM_RENDER3D_PREPASS_FRAGMENT_SPIRV}, lvk::Stage_Frag,
+        "wyrm-render3d-prepass-fragment");
+    skyVertex = graphics::createShaderModule(
+        context, std::span{wyrm::embedded::WYRM_RENDER3D_SKY_VERTEX_SPIRV}, lvk::Stage_Vert,
+        "wyrm-render3d-sky-vertex");
+    skyFragment = graphics::createShaderModule(
+        context, std::span{wyrm::embedded::WYRM_RENDER3D_SKY_FRAGMENT_SPIRV}, lvk::Stage_Frag,
+        "wyrm-render3d-sky-fragment");
+    airVertex = graphics::createShaderModule(
+        context, std::span{wyrm::embedded::WYRM_RENDER3D_AIR_VERTEX_SPIRV}, lvk::Stage_Vert,
+        "wyrm-render3d-air-vertex");
+    aoFragment = graphics::createShaderModule(
+        context, std::span{wyrm::embedded::WYRM_RENDER3D_AO_FRAGMENT_SPIRV}, lvk::Stage_Frag,
+        "wyrm-render3d-ao-fragment");
+    aoDenoiseFragment = graphics::createShaderModule(
+        context, std::span{wyrm::embedded::WYRM_RENDER3D_AO_DENOISE_FRAGMENT_SPIRV}, lvk::Stage_Frag,
+        "wyrm-render3d-ao-denoise-fragment");
+    scatterFragment = graphics::createShaderModule(
+        context, std::span{wyrm::embedded::WYRM_RENDER3D_SCATTER_FRAGMENT_SPIRV}, lvk::Stage_Frag,
+        "wyrm-render3d-scatter-fragment");
+    scatterCompositeFragment = graphics::createShaderModule(
+        context, std::span{wyrm::embedded::WYRM_RENDER3D_SCATTER_COMPOSITE_FRAGMENT_SPIRV}, lvk::Stage_Frag,
+        "wyrm-render3d-scatter-composite-fragment");
 
     lvk::Result result;
     linearSampler = context.createSampler({
@@ -333,11 +361,12 @@ struct Renderer::Impl final {
                                                    "wyrm-render3d-scatter-composite");
 
     postProcessor = std::make_unique<detail::PostProcessor>(
-        context, detail::PostShaderFiles{WYRM_RENDER3D_POST_VERTEX_SPIRV_FILE,
-                                         WYRM_RENDER3D_BLOOM_DOWN_SPIRV_FILE,
-                                         WYRM_RENDER3D_BLOOM_UP_SPIRV_FILE,
-                                         WYRM_RENDER3D_TONE_MAP_SPIRV_FILE,
-                                         WYRM_RENDER3D_FXAA_SPIRV_FILE});
+        context, detail::PostShaderFiles{
+                     std::span{wyrm::embedded::WYRM_RENDER3D_POST_VERTEX_SPIRV},
+                     std::span{wyrm::embedded::WYRM_RENDER3D_BLOOM_DOWN_SPIRV},
+                     std::span{wyrm::embedded::WYRM_RENDER3D_BLOOM_UP_SPIRV},
+                     std::span{wyrm::embedded::WYRM_RENDER3D_TONE_MAP_SPIRV},
+                     std::span{wyrm::embedded::WYRM_RENDER3D_FXAA_SPIRV}});
 
     const std::uint32_t slots = graphics::frameSlotCount(device);
     frameSlots.reserve(slots);

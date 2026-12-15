@@ -9,7 +9,6 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
-#include <vector>
 
 namespace wyrm::render3d::detail {
 namespace {
@@ -18,21 +17,6 @@ void requireResult(const lvk::Result& result, const char* operation) {
   if (!result.isOk()) {
     throw std::runtime_error(std::string(operation) + ": " + result.message);
   }
-}
-
-lvk::Holder<lvk::ShaderModuleHandle> loadShader(lvk::IContext& context,
-                                                  const std::filesystem::path& path,
-                                                  lvk::ShaderStage stage,
-                                                  const char* name) {
-  const std::vector<std::uint32_t> code = graphics::loadShaderSpirv(path);
-  lvk::Result result;
-  auto shader = context.createShaderModule(
-      lvk::ShaderModuleDesc(code.data(), code.size() * sizeof(std::uint32_t), stage, name), &result);
-  requireResult(result, "LVK create post shader module");
-  if (!shader.valid()) {
-    throw std::runtime_error(std::string("LVK returned an invalid post shader module: ") + name);
-  }
-  return shader;
 }
 
 std::size_t passIndex(PostPass pass) {
@@ -58,12 +42,12 @@ const char* passName(PostPass pass) {
 struct PostProcessor::Impl final {
   Impl(lvk::IContext& renderContext, const PostShaderFiles& shaders)
       : context(renderContext),
-        vertex(loadShader(context, shaders.vertex, lvk::Stage_Vert, "wyrm-post-vertex")),
+        vertex(graphics::createShaderModule(context, shaders.vertex, lvk::Stage_Vert, "wyrm-post-vertex")),
         fragments{
-            loadShader(context, shaders.bloomDown, lvk::Stage_Frag, "wyrm-post-bloom-down"),
-            loadShader(context, shaders.bloomUp, lvk::Stage_Frag, "wyrm-post-bloom-up"),
-            loadShader(context, shaders.toneMap, lvk::Stage_Frag, "wyrm-post-tone-map"),
-            loadShader(context, shaders.fxaa, lvk::Stage_Frag, "wyrm-post-fxaa")} {
+            graphics::createShaderModule(context, shaders.bloomDown, lvk::Stage_Frag, "wyrm-post-bloom-down"),
+            graphics::createShaderModule(context, shaders.bloomUp, lvk::Stage_Frag, "wyrm-post-bloom-up"),
+            graphics::createShaderModule(context, shaders.toneMap, lvk::Stage_Frag, "wyrm-post-tone-map"),
+            graphics::createShaderModule(context, shaders.fxaa, lvk::Stage_Frag, "wyrm-post-fxaa")} {
     constexpr std::array<lvk::Format, 2> formats{lvk::Format_RGBA_F16, lvk::Format_RGBA_UN8};
     for (std::size_t index = 0; index < 4; ++index) {
       const auto pass = static_cast<PostPass>(index);

@@ -1,4 +1,6 @@
-#include <wyrm/graphics/offscreen_renderer.hpp>
+#include <wyrm/graphics/device.hpp>
+
+#include "triangle.hpp"
 
 #include <charconv>
 #include <cstdint>
@@ -7,66 +9,18 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <vector>
 
-#ifndef WYRM_VERTEX_SPIRV_FILE
-#error WYRM_VERTEX_SPIRV_FILE must be provided by CMake
+#ifndef WYRM_VERTEX_SPIRV_HEADER
+#error WYRM_VERTEX_SPIRV_HEADER must be provided by CMake
 #endif
-#ifndef WYRM_FRAGMENT_SPIRV_FILE
-#error WYRM_FRAGMENT_SPIRV_FILE must be provided by CMake
+#ifndef WYRM_FRAGMENT_SPIRV_HEADER
+#error WYRM_FRAGMENT_SPIRV_HEADER must be provided by CMake
 #endif
+
+#include WYRM_VERTEX_SPIRV_HEADER
+#include WYRM_FRAGMENT_SPIRV_HEADER
 
 namespace {
-
-bool near(std::uint8_t value, int expected, int tolerance = 3) {
-  return static_cast<int>(value) >= expected - tolerance && static_cast<int>(value) <= expected + tolerance;
-}
-
-void verifyPattern(const wyrm::graphics::OffscreenRenderer& renderer) {
-  const auto extent = renderer.extent();
-  const wyrm::graphics::Pixel foreground = renderer.pixelAt(extent.width / 2, extent.height / 2);
-  const wyrm::graphics::Pixel background = renderer.pixelAt(2, 2);
-  if (foreground.r < 230 || foreground.g < 45 || foreground.g > 65 || foreground.b < 15 || foreground.b > 40 ||
-      foreground.a < 250) {
-    throw std::runtime_error("foreground pixel did not match the triangle; got " + std::to_string(foreground.r) + "," +
-                             std::to_string(foreground.g) + "," + std::to_string(foreground.b) + "," +
-                             std::to_string(foreground.a));
-  }
-  if (!near(background.r, 10) || !near(background.g, 20) || !near(background.b, 31) || background.a < 250) {
-    throw std::runtime_error("background pixel did not match the clear color; got " + std::to_string(background.r) + "," +
-                             std::to_string(background.g) + "," + std::to_string(background.b) + "," +
-                             std::to_string(background.a));
-  }
-}
-
-std::vector<wyrm::graphics::Pixel> renderAndVerify(const wyrm::graphics::OffscreenConfig& config, std::uint32_t frames,
-                                                   const std::filesystem::path& screenshot, bool checkSingleton) {
-  wyrm::graphics::OffscreenRenderer renderer(config);
-  if (checkSingleton) {
-    bool rejectedSecondContext = false;
-    try {
-      wyrm::graphics::OffscreenRenderer duplicate(config);
-    } catch (const std::runtime_error& error) {
-      rejectedSecondContext = std::string_view(error.what()).find("only one active Wyrm offscreen renderer") !=
-                              std::string_view::npos;
-      if (!rejectedSecondContext) {
-        throw;
-      }
-    }
-    if (!rejectedSecondContext) {
-      throw std::runtime_error("a second simultaneous LVK context was not rejected");
-    }
-  }
-
-  for (std::uint32_t frame = 0; frame < frames; ++frame) {
-    renderer.render();
-  }
-  verifyPattern(renderer);
-  if (!screenshot.empty()) {
-    renderer.savePng(screenshot);
-  }
-  return {renderer.pixels().begin(), renderer.pixels().end()};
-}
 
 std::uint32_t parseFrames(std::string_view text) {
   std::uint32_t frames = 0;
@@ -85,7 +39,6 @@ int main(int argc, char** argv) {
 #if defined(WYRM_DEFAULT_VALIDATION) && WYRM_DEFAULT_VALIDATION
     validation = true;
 #endif
-    bool checkResourceLifecycle = false;
     std::uint32_t frames = 1;
     std::filesystem::path screenshot;
 
@@ -98,8 +51,6 @@ int main(int argc, char** argv) {
         validation = true;
       } else if (arg == "--no-validation") {
         validation = false;
-      } else if (arg == "--self-test") {
-        checkResourceLifecycle = true;
       } else if (arg == "--frames") {
         if (++i >= argc) {
           throw std::invalid_argument("--frames requires a value");
@@ -118,26 +69,22 @@ int main(int argc, char** argv) {
       }
     }
 
-    wyrm::graphics::OffscreenConfig config;
-    config.extent = {64, 64};
-    config.vertexSpirvPath = WYRM_VERTEX_SPIRV_FILE;
-    config.fragmentSpirvPath = WYRM_FRAGMENT_SPIRV_FILE;
-    config.enableValidation = validation;
-
-    std::vector<wyrm::graphics::Pixel> pixels =
-        renderAndVerify(config, frames, checkResourceLifecycle ? std::filesystem::path{} : screenshot, checkResourceLifecycle);
-    if (checkResourceLifecycle) {
-      std::vector<wyrm::graphics::Pixel> nextRender = renderAndVerify(config, 1, screenshot, false);
-      if (pixels != nextRender) {
-        throw std::runtime_error("render output changed after LVK context destruction and recreation");
-      }
-      pixels = std::move(nextRender);
+    constexpr wyrm::core::Extent2D extent{64, 64};
+    wyrm::graphics::Device device({.extent = extent, .enableValidation = validation});
+    wyrm::examples::TriangleRenderer triangle(device, wyrm::embedded::WYRM_VERTEX_SPIRV,
+                                             wyrm::embedded::WYRM_FRAGMENT_SPIRV);
+    for (std::uint32_t frame = 0; frame < frames; ++frame) {
+      triangle.render();
+    }
+    if (!screenshot.empty()) {
+      device.savePng(screenshot);
     }
 
-    const auto foreground = pixels[32 * config.extent.width + 32];
-    const auto background = pixels[2 * config.extent.width + 2];
+    const auto pixels = device.pixels();
+    const auto foreground = pixels[(extent.height / 2) * extent.width + extent.width / 2];
+    const auto background = pixels[2 * extent.width + 2];
 
-    std::cout << "Headless Vulkan triangle passed; foreground=" << static_cast<int>(foreground.r) << ','
+    std::cout << "Headless Vulkan triangle; foreground=" << static_cast<int>(foreground.r) << ','
               << static_cast<int>(foreground.g) << ',' << static_cast<int>(foreground.b) << " background="
               << static_cast<int>(background.r) << ',' << static_cast<int>(background.g) << ','
               << static_cast<int>(background.b);

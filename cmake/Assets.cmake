@@ -5,14 +5,7 @@ if(NOT TARGET wyrm::render3d)
 endif()
 include("${CMAKE_CURRENT_LIST_DIR}/WyrmFastgltf.cmake")
 
-file(GLOB _wyrm_assets_sources CONFIGURE_DEPENDS
-  "${_WYRM_SOURCE_DIR}/src/assets/*.cpp")
-list(SORT _wyrm_assets_sources)
-if(NOT _wyrm_assets_sources)
-  message(FATAL_ERROR "No asset importer implementation sources found in src/assets")
-endif()
-
-add_library(wyrm_assets STATIC ${_wyrm_assets_sources})
+add_library(wyrm_assets STATIC "${_WYRM_SOURCE_DIR}/src/assets/glb.cpp")
 add_library(wyrm::assets ALIAS wyrm_assets)
 target_compile_features(wyrm_assets PUBLIC cxx_std_20)
 target_include_directories(wyrm_assets PUBLIC

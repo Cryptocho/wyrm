@@ -9,20 +9,15 @@ wyrm_compile_slang_shader(wyrm_render2d "${_WYRM_SOURCE_DIR}/shaders/render2d/sp
   vertexMain vertex WYRM_RENDER2D_VERTEX_SPIRV)
 wyrm_compile_slang_shader(wyrm_render2d "${_WYRM_SOURCE_DIR}/shaders/render2d/sprite.slang"
   fragmentMain fragment WYRM_RENDER2D_FRAGMENT_SPIRV)
-target_compile_definitions(wyrm_render2d PRIVATE
-  "WYRM_RENDER2D_VERTEX_SPIRV_FILE=\"${WYRM_RENDER2D_VERTEX_SPIRV}\""
-  "WYRM_RENDER2D_FRAGMENT_SPIRV_FILE=\"${WYRM_RENDER2D_FRAGMENT_SPIRV}\"")
 
-if(WYRM_BUILD_2D)
+if(WYRM_BUILD_2D AND WYRM_BUILD_EXAMPLES)
   add_executable(wyrm_skyline "${_WYRM_SOURCE_DIR}/examples/skyline.cpp")
   target_link_libraries(wyrm_skyline PRIVATE wyrm::render2d)
   wyrm_enable_warnings(wyrm_skyline)
-  if(WYRM_ENABLE_VALIDATION)
-    wyrm_set_default_validation(wyrm_skyline)
-  endif()
+  wyrm_set_default_validation(wyrm_skyline)
 endif()
 
-if(WYRM_BUILD_MIXED)
+if(WYRM_BUILD_MIXED AND WYRM_BUILD_EXAMPLES)
   add_library(wyrm_example_instrument STATIC "${_WYRM_SOURCE_DIR}/examples/instrument.cpp")
   add_library(wyrm::example_instrument ALIAS wyrm_example_instrument)
   target_include_directories(wyrm_example_instrument PUBLIC "${_WYRM_SOURCE_DIR}/examples")

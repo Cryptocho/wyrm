@@ -37,4 +37,33 @@ std::vector<std::uint32_t> loadShaderSpirv(const std::filesystem::path& path) {
   return words;
 }
 
+lvk::Holder<lvk::ShaderModuleHandle> createShaderModule(
+    lvk::IContext& context, std::span<const std::uint32_t> code, lvk::ShaderStage stage,
+    const char* debugName) {
+  if (code.size() < 5 || code.front() != 0x07230203u ||
+      code.size() > std::numeric_limits<std::size_t>::max() / sizeof(std::uint32_t)) {
+    throw std::runtime_error(std::string("invalid SPIR-V module: ") +
+                             (debugName != nullptr ? debugName : "(unnamed)"));
+  }
+
+  lvk::Result result;
+  auto shader = context.createShaderModule(
+      lvk::ShaderModuleDesc(code.data(), code.size() * sizeof(std::uint32_t), stage, debugName), &result);
+  if (!result.isOk()) {
+    throw std::runtime_error(std::string("LVK create shader module: ") + result.message);
+  }
+  if (!shader.valid()) {
+    throw std::runtime_error(std::string("LVK returned an invalid shader module: ") +
+                             (debugName != nullptr ? debugName : "(unnamed)"));
+  }
+  return shader;
+}
+
+lvk::Holder<lvk::ShaderModuleHandle> createShaderModule(
+    lvk::IContext& context, const std::filesystem::path& path, lvk::ShaderStage stage,
+    const char* debugName) {
+  const std::vector<std::uint32_t> code = loadShaderSpirv(path);
+  return createShaderModule(context, code, stage, debugName);
+}
+
 }  // namespace wyrm::graphics

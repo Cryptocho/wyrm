@@ -2,6 +2,7 @@
 
 #include <glm/gtc/matrix_transform.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <initializer_list>
@@ -119,6 +120,13 @@ void sphere(MeshData& mesh, const Frame& f, float radius, int sides) {
 
 // Batch by finish, not by component: all the brasswork shares one indexed draw.
 struct Archive {
+  explicit Archive(std::span<const std::string_view> omitted = {}) : omittedComponents(omitted) {}
+
+  bool includes(std::string_view component) const {
+    return std::find(omittedComponents.begin(), omittedComponents.end(), component) == omittedComponents.end();
+  }
+
+  std::span<const std::string_view> omittedComponents;
   wyrm::Scene scene;
 
   MeshData& finish(vec3 color, float metal, float rough, vec3 glow = {}) {
@@ -144,7 +152,7 @@ struct Archive {
   MeshData& amber = finish({1, .37f, .06f}, .1f, .3f, {4, 1.05f, .1f});
   MeshData& turquoise = finish({.04f, .65f, .63f}, .25f, .16f, {.025f, .74f, .83f});
 
-  void armillary(const Frame& center) {
+  void meridian(const Frame& center) {
     // The meridian is a double-lipped enamel dial with 144 hand divisions.
     const auto dial = center.turn(-23).turn(90, X);
     band(brass, dial, 1.85f, .18f, .133f, 144);
@@ -164,7 +172,9 @@ struct Archive {
         }
       }
     }
+  }
 
+  void orbits(const Frame& center) {
     // Two different inclinations keep the orbits clear of the luminous core.
     const auto ecliptic = center.turn(32, Z).turn(34, X);
     band(brass, ecliptic, 1.55f, .08f, .186f, 128);
@@ -267,35 +277,37 @@ struct Archive {
   void arcade(const Frame& plaza) {
     const auto gate = plaza.move(0, 2.58f, -6.65f).turn(90, X);
     for (float side : {-1.f, 1.f}) {
-      pillar(plaza.move(side * 5.2f, 0, -6.65f), 2.58f);
-      const auto arc = gate.turn(side < 0 ? 180 : 0, Z).turn(90);
-      const int blocks = side < 0 ? 6 : 4;
-      for (int i = 0; i < blocks; ++i) {
-        const auto stone = arc.turn(7.f * i);
-        const float width = i % 3 == 0 ? .51f : .46f;
-        const float a = 4.77f, b = i % 3 == 0 ? 5.65f : 5.58f;
-        lathe(i % 3 == 0 ? basalt : slate, stone, {{a, -width}, {b, -width}, {b, width},
-                                                  {a, width}, {a, -width}}, 3, 6.88f);
-        const vec3 first{0, -width, a}, second{0, width, a}, third{0, width, b}, last{0, -width, b};
-        face(slate, stone, last, third, second, first);
-        face(slate, stone.turn(6.88f), first, second, third, last);
-        const auto seal = stone.turn(3.5f).move(0, side * (width + .006f), 5.2f);
-        needle(brass, seal.turn(side < 0 ? 180 : 0, Z), .49f, .146f, .024f);
-      }
-      // An exposed brass rib extends past the broken masonry.
-      const float end = blocks * 7.f;
-      lathe(brass, arc, {{4.85f, .529f}, {4.73f, .529f}, {4.73f, -.529f}, {4.85f, -.529f}}, 24, end + 2.f);
-      face(brass, arc.turn(end + 2.f), {0, -.529f, 4.73f}, {0, .529f, 4.73f},
-           {0, .529f, 4.85f}, {0, -.529f, 4.85f});
-      const float fracture = side < 0 ? 1.6f : 5.2f;
-      lathe(basalt, arc.turn(end), {{5.09f, -.38f}, {5.41f, -.38f}, {5.41f, .36f},
-                                    {5.09f, .36f}, {5.09f, -.38f}}, 2, fracture);
-      face(basalt, arc.turn(end + fracture), {0, -.38f, 5.09f}, {0, .36f, 5.09f},
-           {0, .36f, 5.41f}, {0, -.38f, 5.41f});
       const auto nearPillar = plaza.move(5.8f * side, 0, -.2f);
-      pillar(nearPillar, 7.42f);
-      banner(nearPillar.move(-1.13f * side, 5.7f, .19f));
-      pillar(plaza.move(7.24f * side, 0, -3.33f), side > 0 ? 4.81f : 3.09f);
+      if (includes("arcade")) {
+        pillar(plaza.move(side * 5.2f, 0, -6.65f), 2.58f);
+        const auto arc = gate.turn(side < 0 ? 180 : 0, Z).turn(90);
+        const int blocks = side < 0 ? 6 : 4;
+        for (int i = 0; i < blocks; ++i) {
+          const auto stone = arc.turn(7.f * i);
+          const float width = i % 3 == 0 ? .51f : .46f;
+          const float a = 4.77f, b = i % 3 == 0 ? 5.65f : 5.58f;
+          lathe(i % 3 == 0 ? basalt : slate, stone, {{a, -width}, {b, -width}, {b, width},
+                                                    {a, width}, {a, -width}}, 3, 6.88f);
+          const vec3 first{0, -width, a}, second{0, width, a}, third{0, width, b}, last{0, -width, b};
+          face(slate, stone, last, third, second, first);
+          face(slate, stone.turn(6.88f), first, second, third, last);
+          const auto seal = stone.turn(3.5f).move(0, side * (width + .006f), 5.2f);
+          needle(brass, seal.turn(side < 0 ? 180 : 0, Z), .49f, .146f, .024f);
+        }
+        // An exposed brass rib extends past the broken masonry.
+        const float end = blocks * 7.f;
+        lathe(brass, arc, {{4.85f, .529f}, {4.73f, .529f}, {4.73f, -.529f}, {4.85f, -.529f}}, 24, end + 2.f);
+        face(brass, arc.turn(end + 2.f), {0, -.529f, 4.73f}, {0, .529f, 4.73f},
+             {0, .529f, 4.85f}, {0, -.529f, 4.85f});
+        const float fracture = side < 0 ? 1.6f : 5.2f;
+        lathe(basalt, arc.turn(end), {{5.09f, -.38f}, {5.41f, -.38f}, {5.41f, .36f},
+                                      {5.09f, .36f}, {5.09f, -.38f}}, 2, fracture);
+        face(basalt, arc.turn(end + fracture), {0, -.38f, 5.09f}, {0, .36f, 5.09f},
+             {0, .36f, 5.41f}, {0, -.38f, 5.41f});
+        pillar(nearPillar, 7.42f);
+      }
+      if (includes("dressing")) banner(nearPillar.move(-1.13f * side, 5.7f, .19f));
+      if (includes("arcade")) pillar(plaza.move(7.24f * side, 0, -3.33f), side > 0 ? 4.81f : 3.09f);
     }
   }
 
@@ -323,7 +335,7 @@ struct Archive {
   }
 
   void horizon(const Frame& plaza) {
-    // Two ranges and an irregular silhouette of outlying watchtowers.
+    // Two ranges form an irregular silhouette around the observatory.
     for (float radius : {24.f, 38.f}) {
       auto peak = [radius](float angle) {
         const float a = glm::radians(angle);
@@ -336,16 +348,24 @@ struct Archive {
         face(basalt, plaza, a, b, b - 16.f * Y, a - 16.f * Y);
       }
     }
+    if (includes("arcade")) watchtowers(plaza);
+  }
+
+  void watchtower(const Frame& plaza, float side, int i) {
+    const float height = .5f + std::sin(i * 7.23f + side) * 1.24f;
+    const auto tower = plaza.move(side * (6.19f + 2.63f * i), height, -17 - i % 2 * 4);
+    lathe(basalt, tower, {{.73f, -14}, {.62f, 0}, {.82f, .18f}, {.82f, .38f}, {.51f, .38f},
+                           {.51f, 1.05f}, {.63f, 1.05f}, {.21f, 1.86f}, {0, 2.61f}}, 8);
+    for (int j = 0; j < 8; ++j) {
+      const auto window = tower.turn(j * 45.f + 22.5f).move(0, .742f, .475f);
+      face(amber, window, {-.041f, -.218f, 0}, {.041f, -.218f, 0}, {.041f, .218f, 0}, {-.041f, .218f, 0});
+    }
+  }
+
+  void watchtowers(const Frame& plaza) {
     for (float side : {-1.f, 1.f}) {
       for (int i = 0; i < 4; ++i) {
-        const float height = .5f + std::sin(i * 7.23f + side) * 1.24f;
-        const auto tower = plaza.move(side * (6.19f + 2.63f * i), height, -17 - i % 2 * 4);
-        lathe(basalt, tower, {{.73f, -14}, {.62f, 0}, {.82f, .18f}, {.82f, .38f}, {.51f, .38f},
-                               {.51f, 1.05f}, {.63f, 1.05f}, {.21f, 1.86f}, {0, 2.61f}}, 8);
-        for (int j = 0; j < 8; ++j) {
-          const auto window = tower.turn(j * 45.f + 22.5f).move(0, .742f, .475f);
-          face(amber, window, {-.041f, -.218f, 0}, {.041f, -.218f, 0}, {.041f, .218f, 0}, {-.041f, .218f, 0});
-        }
+        watchtower(plaza, side, i);
       }
     }
   }
@@ -363,20 +383,20 @@ struct Archive {
 
 }  // namespace
 
-wyrm::Scene makeScene() {
-  Archive archive;
+wyrm::Scene makeScene(std::span<const std::string_view> omittedComponents) {
+  Archive archive(omittedComponents);
   auto& scene = archive.scene;
   scene.camera.position = {3, 4.55f, 11};
   scene.camera.target = {0, 2.64f, 0};
   scene.camera.verticalFovRadians = glm::radians(34.f);
   const auto plaza = Frame{}.turn(15);
   const auto center = plaza.move(0, 3.4f, 0);
-  archive.armillary(center);
-  archive.shrine(plaza);
+  if (archive.includes("meridian")) archive.meridian(center);
+  if (archive.includes("orbits")) archive.orbits(center);
+  if (archive.includes("shrine")) archive.shrine(plaza);
   archive.arcade(plaza);
   archive.horizon(plaza);
   archive.sparks(plaza.move(0, 1.49f, 0), 87, 2.24f);
-
   scene.sky.zenithColor = {.001f, .002f, .016f};
   scene.sky.horizonColor = {.01f, .058f, .109f};
   scene.sky.fogColor = {.005f, .052f, .082f};
@@ -395,10 +415,14 @@ wyrm::Scene makeScene() {
   light.pointLightCount = 2;
   for (float side : {-1.f, 1.f}) {
     const auto stand = plaza.move(3.56f * side, 0, 1.44f);
-    archive.lantern(stand);
+    if (archive.includes("dressing")) archive.lantern(stand);
     archive.sparks(stand.move(0, 1.72f + side * .08f, 0), 29, .68f);
     light.pointLights[light.pointLightCount++] = {stand.move(0, 1.51f, 0).center, {1, .34f, .073f}, 71, 4.3f, .3f};
   }
+  scene.objects.erase(
+      std::remove_if(scene.objects.begin(), scene.objects.end(),
+                     [](const auto& object) { return !object.mesh || object.mesh->indices.empty(); }),
+      scene.objects.end());
   return std::move(scene);
 }
 

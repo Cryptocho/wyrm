@@ -7,8 +7,8 @@
 
 #include <cstdint>
 
-#include <filesystem>
 #include <memory>
+#include <span>
 
 namespace wyrm::render3d::detail {
 
@@ -29,11 +29,11 @@ static_assert(static_cast<std::uint32_t>(PostPass::FXAA) ==
 
 
 struct PostShaderFiles final {
-  std::filesystem::path vertex;
-  std::filesystem::path bloomDown;
-  std::filesystem::path bloomUp;
-  std::filesystem::path toneMap;
-  std::filesystem::path fxaa;
+  std::span<const std::uint32_t> vertex;
+  std::span<const std::uint32_t> bloomDown;
+  std::span<const std::uint32_t> bloomUp;
+  std::span<const std::uint32_t> toneMap;
+  std::span<const std::uint32_t> fxaa;
 };
 
 class PostProcessor final {
