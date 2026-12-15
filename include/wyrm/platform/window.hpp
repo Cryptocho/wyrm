@@ -22,6 +22,7 @@ enum class Key : std::uint8_t {
   Up,
   Down,
   Shift,
+  R,
 };
 
 struct WindowConfig final {

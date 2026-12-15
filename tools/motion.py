@@ -29,7 +29,7 @@ from typing import Any
 from PIL import Image
 
 from capture import scene_inputs, subset_matches, validate_camera_metadata, validate_render_settings
-from capture_support import clean_child_environment, sha256_tree
+from capture_support import clean_child_environment, sha256_tree, shader_hashes
 from motion_review import FRAME_COUNT, FPS, LANDMARKS, review_sequence, _frame_paths
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -160,17 +160,16 @@ def _validate_native_metadata(path: Path, *, stage: str, shots: dict[str, Any],
     if not isinstance(geometry_sha, str) or len(geometry_sha) != 64:
         raise ValueError("native geometry source identity is missing")
     native_shaders = build.get("shaderHashes")
-    required_shaders = {"shaders/render3d/scene.slang", "shaders/render3d/sky.slang"}
-    if (not isinstance(native_shaders, dict) or set(native_shaders) != required_shaders
+    if (not isinstance(native_shaders, dict) or not native_shaders
             or any(not isinstance(value, str) or len(value) != 64 for value in native_shaders.values())):
-        raise ValueError("native shader source identity is incomplete")
+        raise ValueError("native shader source identity is missing or malformed")
     return native
 
 
 def _compare_official_stills(preserved: list[Path], official_dir: Path, *, stage: str,
                              shots_sha256: str, program_sha256: str, native: dict[str, Any],
-                             shots: dict[str, Any], require_all: bool = False,
-                             assets_path: Path | None = None) -> dict[str, Any]:
+                             shots: dict[str, Any], compiled_shader_hashes: dict[str, str],
+                             require_all: bool = False, assets_path: Path | None = None) -> dict[str, Any]:
     manifest_path = official_dir / "manifest.json"
     if not manifest_path.is_file():
         if require_all:
@@ -187,9 +186,17 @@ def _compare_official_stills(preserved: list[Path], official_dir: Path, *, stage
             or manifest.get("geometry_source_sha256") != identity.get("geometrySourceSha256")
             or not subset_matches(manifest.get("scene_inputs"), scene_inputs(shots))):
         raise ValueError(f"official manifest identity/input mismatch: {manifest_path}")
-    shader_sources = manifest.get("shader_hashes", {}).get("source", {})
-    if any(shader_sources.get(name) != digest for name, digest in identity.get("shaderHashes", {}).items()):
-        raise ValueError("official manifest shader sources differ from the native motion build")
+    shader_identity = manifest.get("shader_hashes")
+    if not isinstance(shader_identity, dict):
+        raise ValueError("official manifest has no shader identity")
+    shader_sources, compiled_expected = shader_identity.get("source"), shader_identity.get("compiled")
+    native_sources = identity.get("shaderHashes")
+    if not isinstance(shader_sources, dict) or native_sources != shader_sources:
+        raise ValueError("native shader source hashes differ from the complete stage manifest list")
+    if not isinstance(compiled_expected, dict) or compiled_shader_hashes != compiled_expected:
+        raise ValueError("actual compiled shader hashes differ from the complete stage manifest list")
+    if identity.get("compiledShaderHashes") not in (None, compiled_shader_hashes):
+        raise ValueError("native compiled shader identity differs from the actual stage build")
     if stage == "C":
         if assets_path is None:
             raise ValueError("C 阶段官方对照必须使用 --assets")
@@ -238,6 +245,7 @@ def _compare_official_stills(preserved: list[Path], official_dir: Path, *, stage
         "official_manifest_sha256": _sha256_file(manifest_path),
         "missing_capture_ids": missing,
         "comparisons": comparisons,
+        "shader_identity": {"source": shader_sources, "compiled": compiled_shader_hashes},
     }
 
 
@@ -279,6 +287,9 @@ def _capture(stage: str, program: Path, sequence_dir: Path, preserve_dir: Path,
     shots_sha_before = _sha256_file(shots_path)
     source_info = _git_metadata()
     program_sha_before = _sha256_file(program)
+    compiled_shader_hashes_before = shader_hashes(program.parent)
+    if not compiled_shader_hashes_before:
+        raise ValueError(f"no compiled shader artifacts found in {program.parent}")
     preserve_dir.mkdir(parents=True, exist_ok=True)
     metadata_path = _metadata_path(sequence_dir)
     native_metadata_path = sequence_dir.parent / "native-sequence.json"
@@ -296,6 +307,7 @@ def _capture(stage: str, program: Path, sequence_dir: Path, preserve_dir: Path,
         "stage": stage,
         "command": command,
         "executable": {"path": str(program), "sha256": program_sha_before},
+        "compiled_shader_hashes": compiled_shader_hashes_before,
         "git": source_info,
         "shots": {"path": str(shots_path), "sha256": shots_sha_before, "sha256_before": shots_sha_before,
                   "scene": shots.get("scene"), "resolution": shots.get("resolution")},
@@ -331,15 +343,17 @@ def _capture(stage: str, program: Path, sequence_dir: Path, preserve_dir: Path,
     shots_sha_after = _sha256_file(shots_path)
     program_sha_after = _sha256_file(program)
     asset_sha_after = sha256_tree(assets_path)[0] if assets_path is not None else None
+    compiled_shader_hashes_after = shader_hashes(program.parent)
+    metadata["compiled_shader_hashes_after"] = compiled_shader_hashes_after
     metadata["shots"]["sha256_after"] = shots_sha_after
     metadata["executable"]["sha256_after"] = program_sha_after
     if assets_path is not None:
         metadata["asset_version"]["sha256_after"] = asset_sha_after
     if (shots_sha_after != shots_sha_before or program_sha_after != program_sha_before
-            or asset_sha_after != asset_sha_before):
+            or asset_sha_after != asset_sha_before or compiled_shader_hashes_after != compiled_shader_hashes_before):
         metadata["status"] = "input_changed_during_capture"
         _write_json(metadata_path, metadata)
-        raise RuntimeError("shots、可执行文件或 C 资产在捕获期间发生变化")
+        raise RuntimeError("shots、可执行文件、编译着色器或 C 资产在捕获期间发生变化")
     if result.returncode != 0:
         metadata["status"] = "failed"
         _write_json(metadata_path, metadata)
@@ -367,7 +381,7 @@ def _capture(stage: str, program: Path, sequence_dir: Path, preserve_dir: Path,
         comparison = _compare_official_stills(
             preserved, ROOT / "build" / "evidence" / stage, stage=stage, shots_sha256=shots_sha_before,
             program_sha256=program_sha_before, native=native, shots=shots,
-            require_all=True, assets_path=assets_path,
+            compiled_shader_hashes=compiled_shader_hashes_before, require_all=True, assets_path=assets_path,
         )
     except (OSError, ValueError, RuntimeError) as error:
         metadata["status"] = "official_still_compare_failed"
@@ -389,15 +403,18 @@ def _capture(stage: str, program: Path, sequence_dir: Path, preserve_dir: Path,
     shots_sha_final = _sha256_file(shots_path)
     program_sha_final = _sha256_file(program)
     asset_sha_final = sha256_tree(assets_path)[0] if assets_path is not None else None
+    compiled_shader_hashes_final = shader_hashes(program.parent)
+    metadata["compiled_shader_hashes_after_validation"] = compiled_shader_hashes_final
     metadata["shots"]["sha256_after"] = shots_sha_final
     metadata["executable"]["sha256_after"] = program_sha_final
     if assets_path is not None:
         metadata["asset_version"]["sha256_after"] = asset_sha_final
     if (shots_sha_final != shots_sha_before or program_sha_final != program_sha_before
-            or asset_sha_final != asset_sha_before):
+            or asset_sha_final != asset_sha_before
+            or compiled_shader_hashes_final != compiled_shader_hashes_before):
         metadata["status"] = "input_changed_during_validation"
         _write_json(metadata_path, metadata)
-        raise RuntimeError("shots、可执行文件或 C 资产在运动校验期间发生变化")
+        raise RuntimeError("shots、可执行文件、编译着色器或 C 资产在运动校验期间发生变化")
     metadata["status"] = "success"
     _write_json(metadata_path, metadata)
     return metadata_path
@@ -444,6 +461,9 @@ def _recover_sequence(stage: str, program: Path, sequence_dir: Path, shots_path:
     program_sha_before = _sha256_file(program)
     if program_sha_before != old.get("executable", {}).get("sha256"):
         raise ValueError("当前可执行文件不是原捕获时的同一二进制")
+    compiled_shader_hashes_before = shader_hashes(program.parent)
+    if not compiled_shader_hashes_before:
+        raise ValueError(f"no compiled shader artifacts found in {program.parent}")
     source_commit = old.get("git", {}).get("commit")
     if not isinstance(source_commit, str):
         raise ValueError("原捕获元数据未记录源提交")
@@ -477,6 +497,7 @@ def _recover_sequence(stage: str, program: Path, sequence_dir: Path, shots_path:
         "original_wrapper_status": old.get("status"),
         "command": expected_command,
         "executable": {"path": str(program), "sha256": program_sha_before},
+        "compiled_shader_hashes": compiled_shader_hashes_before,
         "git": old.get("git"),
         "shots": {"path": str(shots_path), "sha256": shots_sha_before,
                   "sha256_before": shots_sha_before, "sha256_after": None,
@@ -503,7 +524,7 @@ def _recover_sequence(stage: str, program: Path, sequence_dir: Path, shots_path:
         comparison = _compare_official_stills(
             preserved, ROOT / "build" / "evidence" / stage, stage=stage, shots_sha256=shots_sha_before,
             program_sha256=program_sha_before, native=native, shots=shots,
-            require_all=True, assets_path=assets_path,
+            compiled_shader_hashes=compiled_shader_hashes_before, require_all=True, assets_path=assets_path,
         )
         metadata["official_still_comparison"] = comparison
         if comparison["status"] != "match" or len(comparison["comparisons"]) != len(LANDMARKS):
@@ -514,13 +535,16 @@ def _recover_sequence(stage: str, program: Path, sequence_dir: Path, shots_path:
         shots_sha_after = _sha256_file(shots_path)
         program_sha_after = _sha256_file(program)
         asset_sha_after = sha256_tree(assets_path)[0] if assets_path is not None else None
+        compiled_shader_hashes_after = shader_hashes(program.parent)
+        metadata["compiled_shader_hashes_after"] = compiled_shader_hashes_after
         metadata["shots"]["sha256_after"] = shots_sha_after
         metadata["executable"]["sha256_after"] = program_sha_after
         if assets_path is not None:
             metadata["asset_version"]["sha256_after"] = asset_sha_after
         if (shots_sha_after != shots_sha_before or program_sha_after != program_sha_before
-                or asset_sha_after != asset_sha_before):
-            raise RuntimeError("shots、可执行文件或 C 资产在恢复复核期间发生变化")
+                or asset_sha_after != asset_sha_before
+                or compiled_shader_hashes_after != compiled_shader_hashes_before):
+            raise RuntimeError("shots、可执行文件、编译着色器或 C 资产在恢复复核期间发生变化")
         metadata["status"] = "success"
         metadata["artifacts"] = {"contact_sheet": str(review_dir / "contact-sheet.png"),
                                  "fine_line_closeups": str(review_dir / "fine-line-closeups.png"),

@@ -15,6 +15,11 @@ option(WYRM_BUILD_3D "Build the pure-3D First Light showcase" OFF)
 option(WYRM_BUILD_MIXED "Build the combined 2D/3D First Light showcase" OFF)
 option(WYRM_BUILD_DESKTOP "Build the GLFW desktop example and isolated test" OFF)
 option(WYRM_ENABLE_VALIDATION "Enable VK_LAYER_KHRONOS_validation for GPU examples and tests" OFF)
+option(WYRM_BUILD_ASSETS "Build the optional fastgltf-based GLB asset importer" OFF)
+set(WYRM_ASSET_TEST_NORMAL_GLB "${_WYRM_SOURCE_DIR}/build/C1/standard/meridian.glb"
+    CACHE FILEPATH "Standard meridian GLB used by asset reload and consumer tests")
+set(WYRM_ASSET_TEST_WIDE_GLB "${_WYRM_SOURCE_DIR}/build/C1/wide/meridian.glb"
+    CACHE FILEPATH "Wide meridian GLB used by asset reload tests")
 set(WYRM_SOURCE_CACHE_DIR "$ENV{WYRM_SOURCE_CACHE_DIR}" CACHE PATH
     "Optional directory containing the pinned source archives for offline builds")
 set(WYRM_RADEON_ICD "" CACHE FILEPATH "Optional Radeon Vulkan ICD manifest used by CTest")
@@ -104,11 +109,11 @@ target_include_directories(wyrm_core PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_S
 wyrm_enable_warnings(wyrm_core)
 
 set(_wyrm_needs_vulkan OFF)
-if(WYRM_BUILD_HEADLESS OR WYRM_BUILD_2D OR WYRM_BUILD_3D OR WYRM_BUILD_MIXED OR WYRM_BUILD_DESKTOP)
+if(WYRM_BUILD_HEADLESS OR WYRM_BUILD_2D OR WYRM_BUILD_3D OR WYRM_BUILD_MIXED OR WYRM_BUILD_DESKTOP OR WYRM_BUILD_ASSETS)
   set(_wyrm_needs_vulkan ON)
 endif()
 if(WYRM_ENABLE_VALIDATION AND NOT _wyrm_needs_vulkan)
-  message(FATAL_ERROR "WYRM_ENABLE_VALIDATION requires a Vulkan example (WYRM_BUILD_HEADLESS, WYRM_BUILD_2D, WYRM_BUILD_3D, WYRM_BUILD_MIXED, or WYRM_BUILD_DESKTOP)")
+  message(FATAL_ERROR "WYRM_ENABLE_VALIDATION requires a Vulkan target (WYRM_BUILD_HEADLESS, WYRM_BUILD_2D, WYRM_BUILD_3D, WYRM_BUILD_MIXED, WYRM_BUILD_DESKTOP, or WYRM_BUILD_ASSETS)")
 endif()
 
 if(_wyrm_needs_vulkan)
@@ -139,8 +144,11 @@ endif()
 if(WYRM_BUILD_2D OR WYRM_BUILD_MIXED)
   include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Render2D.cmake")
 endif()
-if(WYRM_BUILD_3D OR WYRM_BUILD_MIXED OR WYRM_BUILD_DESKTOP)
+if(WYRM_BUILD_3D OR WYRM_BUILD_MIXED OR WYRM_BUILD_DESKTOP OR WYRM_BUILD_ASSETS)
   include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Render3D.cmake")
+endif()
+if(WYRM_BUILD_ASSETS)
+  include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Assets.cmake")
 endif()
 list(REMOVE_DUPLICATES _WYRM_SHADER_ARTIFACTS)
 list(SORT _WYRM_SHADER_ARTIFACTS)
@@ -165,6 +173,10 @@ function(wyrm_add_showcase target scene)
   target_compile_definitions(${target} PRIVATE "WYRM_SHOWCASE_SCENE=\"${scene}\"")
   wyrm_set_archive_identity(${target})
   target_link_libraries(${target} PRIVATE wyrm::graphics wyrm::render3d)
+  if(WYRM_BUILD_ASSETS)
+    target_link_libraries(${target} PRIVATE wyrm::assets)
+    target_compile_definitions(${target} PRIVATE WYRM_WITH_ASSETS=1)
+  endif()
   if(scene STREQUAL "mixed")
     target_link_libraries(${target} PRIVATE wyrm::example_instrument)
     target_compile_definitions(${target} PRIVATE WYRM_SHOWCASE_WITH_2D=1)
@@ -316,6 +328,114 @@ if(BUILD_TESTING)
       wyrm_add_deterministic_scene_test(scene_${name}_${driver} "${_icd}" ${target} ${scene})
     endforeach()
   endfunction()
+
+  if(TARGET wyrm_assets)
+    function(wyrm_add_asset_vulkan_test name program expect_validation required_assets)
+      set(_asset_test_environment ${_vulkan_environment})
+      if(_lavapipe_icd AND EXISTS "${_lavapipe_icd}")
+        list(APPEND _asset_test_environment "VK_DRIVER_FILES=${_lavapipe_icd}")
+      elseif(_radeon_icd AND EXISTS "${_radeon_icd}")
+        list(APPEND _asset_test_environment "VK_DRIVER_FILES=${_radeon_icd}")
+      endif()
+      set(_asset_test_required_assets "${required_assets}")
+      set(_asset_test_arguments ${ARGN})
+      add_test(NAME "${name}"
+        COMMAND "${CMAKE_COMMAND}" -E env ${_asset_test_environment}
+          "${CMAKE_COMMAND}"
+          "-DWYRM_SOURCE_DIR=${_WYRM_SOURCE_DIR}"
+          "-DWYRM_PROGRAM=${program}"
+          "-DWYRM_ARGUMENTS=${_asset_test_arguments}"
+          "-DWYRM_EXPECT_VALIDATION=${expect_validation}"
+          "-DWYRM_REQUIRED_ASSETS=${_asset_test_required_assets}"
+          -P "${_WYRM_SOURCE_DIR}/cmake/WyrmRunAssetTest.cmake")
+      set_tests_properties("${name}" PROPERTIES
+        TIMEOUT 120
+        WORKING_DIRECTORY "${_WYRM_SOURCE_DIR}"
+        SKIP_REGULAR_EXPRESSION "WYRM_ASSET_FIXTURES_MISSING")
+    endfunction()
+
+    file(GLOB _wyrm_asset_test_sources CONFIGURE_DEPENDS
+      "${_WYRM_SOURCE_DIR}/tests/assets/*.cpp")
+    if(EXISTS "${_WYRM_SOURCE_DIR}/tests/assets/asset_test.cpp")
+      add_executable(wyrm_asset_test "${_WYRM_SOURCE_DIR}/tests/assets/asset_test.cpp")
+      target_link_libraries(wyrm_asset_test PRIVATE wyrm::assets wyrm::render3d)
+      target_compile_definitions(wyrm_asset_test PRIVATE
+        "WYRM_ASSET_TEST_SCRATCH=\"${_WYRM_SOURCE_DIR}/build/AssetTest\"")
+      wyrm_set_default_validation(wyrm_asset_test)
+      wyrm_add_render_test(wyrm_asset_test)
+      wyrm_add_asset_vulkan_test(assets "$<TARGET_FILE:wyrm_asset_test>" "${WYRM_ENABLE_VALIDATION}" "")
+    endif()
+    list(FIND _wyrm_asset_test_sources
+      "${_WYRM_SOURCE_DIR}/tests/assets/culling_test.cpp"
+      _wyrm_asset_culling_test_source_index)
+    if(_wyrm_asset_culling_test_source_index GREATER -1)
+      add_executable(wyrm_asset_culling_test
+        "${_WYRM_SOURCE_DIR}/tests/assets/culling_test.cpp")
+      target_link_libraries(wyrm_asset_culling_test PRIVATE wyrm::assets wyrm::render3d)
+      wyrm_set_default_validation(wyrm_asset_culling_test)
+      wyrm_add_render_test(wyrm_asset_culling_test)
+      wyrm_add_asset_vulkan_test(asset_culling
+        "$<TARGET_FILE:wyrm_asset_culling_test>" "${WYRM_ENABLE_VALIDATION}" "")
+    endif()
+
+
+    if(EXISTS "${_WYRM_SOURCE_DIR}/tests/assets/reload_test.cpp")
+      add_executable(wyrm_asset_reload_test "${_WYRM_SOURCE_DIR}/tests/assets/reload_test.cpp")
+      target_link_libraries(wyrm_asset_reload_test PRIVATE wyrm::assets wyrm::render3d)
+      wyrm_set_default_validation(wyrm_asset_reload_test)
+      wyrm_add_render_test(wyrm_asset_reload_test)
+      wyrm_add_asset_vulkan_test(asset_reload "$<TARGET_FILE:wyrm_asset_reload_test>"
+        "${WYRM_ENABLE_VALIDATION}"
+        "${WYRM_ASSET_TEST_NORMAL_GLB};${WYRM_ASSET_TEST_WIDE_GLB}"
+        --normal-glb "${WYRM_ASSET_TEST_NORMAL_GLB}"
+        --wide-glb "${WYRM_ASSET_TEST_WIDE_GLB}"
+        --scratch-dir "${_WYRM_SOURCE_DIR}/build/Reload")
+    endif()
+
+    if(EXISTS "${_WYRM_SOURCE_DIR}/tests/consumer/CMakeLists.txt")
+      set(_consumer_binary_dir "${_WYRM_BINARY_DIR}/consumer")
+      set(_consumer_configure_args
+        -S "${_WYRM_SOURCE_DIR}/tests/consumer"
+        -B "${_consumer_binary_dir}"
+        -G "${CMAKE_GENERATOR}"
+        "-DWYRM_SOURCE_DIR=${_WYRM_SOURCE_DIR}"
+        "-DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}"
+        "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=${_consumer_binary_dir}"
+        -DWYRM_BUILD_HEADLESS=OFF
+        -DWYRM_BUILD_2D=OFF
+        -DWYRM_BUILD_3D=OFF
+        -DWYRM_BUILD_MIXED=OFF
+        -DWYRM_BUILD_DESKTOP=OFF
+        -DWYRM_BUILD_ASSETS=ON
+        -DWYRM_ENABLE_VALIDATION=OFF
+        -DBUILD_TESTING=OFF)
+      if(WYRM_SOURCE_CACHE_DIR)
+        list(APPEND _consumer_configure_args
+          "-DWYRM_SOURCE_CACHE_DIR=${WYRM_SOURCE_CACHE_DIR}")
+      endif()
+      add_test(NAME consumer_configure
+        COMMAND "${CMAKE_COMMAND}" ${_consumer_configure_args})
+      set_tests_properties(consumer_configure PROPERTIES
+        FIXTURES_SETUP wyrm_external_consumer_configured
+        WORKING_DIRECTORY "${_WYRM_SOURCE_DIR}")
+
+      add_test(NAME consumer_build
+        COMMAND "${CMAKE_COMMAND}" --build "${_consumer_binary_dir}"
+          --target wyrm_external_consumer)
+      set_tests_properties(consumer_build PROPERTIES
+        FIXTURES_REQUIRED wyrm_external_consumer_configured
+        FIXTURES_SETUP wyrm_external_consumer_built
+        WORKING_DIRECTORY "${_WYRM_SOURCE_DIR}")
+
+      set(_consumer_program
+        "${_consumer_binary_dir}/wyrm_external_consumer${CMAKE_EXECUTABLE_SUFFIX}")
+      wyrm_add_asset_vulkan_test(consumer "${_consumer_program}" OFF
+        "${WYRM_ASSET_TEST_NORMAL_GLB}"
+        "${WYRM_ASSET_TEST_NORMAL_GLB}" "${_WYRM_BINARY_DIR}/consumer.png")
+      set_tests_properties(consumer PROPERTIES
+        FIXTURES_REQUIRED wyrm_external_consumer_built)
+    endif()
+  endif()
 
   if(TARGET wyrm_render3d)
     add_executable(wyrm_render3d_test tests/render3d/render3d_test.cpp)

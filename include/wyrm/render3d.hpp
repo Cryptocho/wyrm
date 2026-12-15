@@ -23,6 +23,23 @@ struct Vertex final {
 struct MeshData final {
   std::vector<Vertex> vertices;
   std::vector<std::uint32_t> indices;
+  // Stable imported-resource identity; empty values retain pointer-identity caching for legacy callers.
+  std::string assetId;
+  std::uint64_t generation = 0;
+  std::uint32_t meshIndex = 0;
+};
+
+enum class ImageColorSpace : std::uint8_t { Linear, SRGB };
+
+// Immutable decoded RGBA8 source pixels. Embedded GLB images never require a runtime disk lookup.
+struct ImageData final {
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  std::vector<std::uint8_t> rgba8;
+  std::string assetId;
+  std::uint64_t generation = 0;
+  std::uint32_t imageIndex = 0;
+  ImageColorSpace colorSpace = ImageColorSpace::Linear;
 };
 
 // Metallic-roughness factors follow glTF conventions; this first renderer uses opaque materials.
@@ -38,6 +55,17 @@ struct Material final {
   float normalScale = 1.0f;
   float occlusionStrength = 1.0f;
   std::filesystem::path occlusionTexture;
+  float emissiveStrength = 1.0f;
+  std::shared_ptr<const ImageData> baseColorImage;
+  std::shared_ptr<const ImageData> metallicRoughnessImage;
+  std::shared_ptr<const ImageData> normalImage;
+  std::shared_ptr<const ImageData> emissiveImage;
+  std::shared_ptr<const ImageData> occlusionImage;
+  // Stable imported-resource identity; empty values retain pointer-identity caching for legacy callers.
+  std::string assetId;
+  std::uint64_t generation = 0;
+  std::uint32_t materialIndex = 0;
+  bool doubleSided = true;
 };
 
 struct Camera final {
@@ -95,6 +123,7 @@ struct SceneObject final {
   std::shared_ptr<const MeshData> mesh;
   std::shared_ptr<const Material> material;
   glm::mat4 transform{1.0f};
+  std::string name{};
 };
 
 }  // namespace wyrm::render3d
@@ -110,6 +139,7 @@ struct Scene final {
 };
 
 }  // namespace wyrm
+
 namespace wyrm::render3d {
 
 // ACES uses the per-channel Narkowicz fit; Linear bypasses the curve.
@@ -145,6 +175,7 @@ struct RenderSettings final {
   // Positive angles yaw the environment about world +Y using the right-handed convention.
   float iblRotationRadians = 0.0f;
 };
+
 }  // namespace wyrm::render3d
 
 namespace wyrm::graphics {
@@ -153,9 +184,18 @@ class Device;
 
 namespace wyrm::render3d {
 
-// Device must outlive Renderer. Use both on the same thread. Uploaded meshes and
-// materials are retained for the renderer's lifetime; textures are cached by path
-// and color space. Replacing a file on disk does not invalidate an existing upload.
+struct CacheStats final {
+  std::uint64_t cachedMeshes = 0;
+  std::uint64_t cachedMaterials = 0;
+  std::uint64_t cachedImages = 0;
+  std::uint64_t meshUploads = 0;
+  std::uint64_t materialUploads = 0;
+  std::uint64_t imageUploads = 0;
+  std::uint64_t cacheHits = 0;
+};
+
+// Device must outlive Renderer. Use both on the same thread. Cached GPU resources
+// are keyed by stable asset/generation identity; legacy path-based textures remain supported.
 class Renderer final {
  public:
   explicit Renderer(graphics::Device& device);
@@ -165,6 +205,14 @@ class Renderer final {
   Renderer& operator=(const Renderer&) = delete;
   Renderer(Renderer&&) = delete;
   Renderer& operator=(Renderer&&) = delete;
+
+  // Validate and upload a candidate scene without drawing, submitting, or changing active settings.
+  // Applications can commit their scene only after this succeeds; on failure new cache entries roll back.
+  void prepareScene(const wyrm::Scene& scene);
+  // Explicitly wait for renderer frame slots, prune unused generations and drain deferred LVK frees.
+  // This is intended for tests, reload tooling and shutdown, never for each frame.
+  void collectGarbage();
+  [[nodiscard]] CacheStats cacheStats() const noexcept;
 
   // Draws a complete frame through HDR, graph, tone-map and optional AA.
   void renderFrame(const wyrm::Scene& scene);

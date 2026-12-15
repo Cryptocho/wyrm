@@ -39,7 +39,12 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--output", required=True, type=Path, help="Evidence directory; formal runs use build/evidence/{A,B,C}")
     ap.add_argument("--shots", type=Path, default=Path("examples/archive/shots.json"))
     ap.add_argument("--executable", type=Path, help="Override the stage's canonical Wyrm binary")
-    ap.add_argument("--assets", type=Path, help="Required only for C; omitted for A/B")
+    ap.add_argument("--assets", type=Path, help="C asset directory under build/; C1 is preview-only")
+    ap.add_argument("--component", choices=("meridian",), help="C1 preview-only explicit component")
+    ap.add_argument("--reload", action="append", type=Path, default=[],
+                    help="C1 preview-only GLB path, repeatable for same-process replacement")
+    ap.add_argument("--reload-snapshots", type=Path,
+                    help="C1 preview-only empty directory for before/after frames for each reload")
     ap.add_argument("--baseline-commit", help=f"A baseline (defaults to frozen {BASELINE_COMMIT})")
     ap.add_argument("--preview", action="store_true", help="Run a subset into build/previews, never formal evidence")
     ap.add_argument("--camera", choices=(*FINAL_CAMERAS, "path"), help="Single camera; preview-only")
@@ -191,10 +196,25 @@ def validate_args(args: argparse.Namespace) -> None:
             raise CaptureError("A does not expose debug/effect/exposure switches")
     elif args.baseline_commit:
         raise CaptureError("--baseline-commit is only valid for stage A")
-    if args.stage == "C" and args.assets is None:
-        raise CaptureError("stage C requires --assets DIR")
-    if args.stage != "C" and args.assets is not None:
-        raise CaptureError("--assets is only valid for stage C")
+    if args.stage == "C":
+        if args.assets is None:
+            raise CaptureError("stage C requires --assets DIR")
+        if args.preview and args.component is None:
+            raise CaptureError("C1 preview requires explicit --component meridian")
+        if not args.preview and args.component is not None:
+            raise CaptureError("--component is preview-only; formal stage C uses all component assets after C2")
+        if not args.preview:
+            raise CaptureError("formal stage C is gated until C2; use --preview --component meridian for C1")
+    elif args.assets is not None or args.component is not None:
+        raise CaptureError("--assets and --component are only valid for stage C")
+    if args.stage != "C" and (args.reload or args.reload_snapshots is not None):
+        raise CaptureError("--reload and --reload-snapshots are only valid for a C1 preview")
+    if args.reload and not args.preview:
+        raise CaptureError("--reload is only valid for a C1 preview")
+    if args.reload and args.reload_snapshots is None:
+        raise CaptureError("C1 preview --reload requires --reload-snapshots to preserve before/after screenshots")
+    if args.reload_snapshots is not None and (not args.preview or not args.reload):
+        raise CaptureError("--reload-snapshots requires a C1 preview with at least one --reload")
     if args.preview:
         if args.camera is None:
             raise CaptureError("--preview requires --camera; previews are deliberate subsets")
@@ -527,7 +547,8 @@ def verify_native_metadata(path: Path, *, stage: str, camera: str, frame: int, w
                            source_shader_hashes: dict[str, str], compiled_shader_hashes: dict[str, str],
                            geometry_source_sha256: str, expected_camera_spec: dict[str, Any] | None,
                            scene_data: dict[str, Any], debug: str, disabled: list[str], enabled: list[str],
-                           exposure: float | None, defaults: dict[str, Any] | None) -> tuple[dict[str, Any], dict[str, Any], str]:
+                           exposure: float | None, defaults: dict[str, Any] | None,
+                           asset_identity: list[dict[str, Any]] | None = None) -> tuple[dict[str, Any], dict[str, Any], str]:
     if not path.is_file():
         raise CaptureError(f"native application did not write metadata sidecar: {path}")
     try:
@@ -551,6 +572,34 @@ def verify_native_metadata(path: Path, *, stage: str, camera: str, frame: int, w
     if not subset_matches(metadata.get("sceneInputs"), scene_data):
         raise CaptureError("native sidecar sceneInputs differ from shots manifest inputs")
     validate_camera_metadata(metadata.get("camera"), camera, frame, expected_camera_spec)
+    actual_asset = metadata.get("assetIdentity")
+    if asset_identity is None:
+        if actual_asset is not None:
+            raise CaptureError("non-C native sidecar unexpectedly reports an asset replacement")
+    else:
+        if not isinstance(actual_asset, dict):
+            raise CaptureError("C native sidecar is missing assetIdentity")
+        try:
+            actual_path = Path(actual_asset.get("path", ""))
+            if not actual_path.is_absolute():
+                actual_path = ROOT / actual_path
+            actual_path = actual_path.resolve()
+        except (OSError, TypeError, ValueError) as exc:
+            raise CaptureError(f"native assetIdentity path is invalid: {exc}") from exc
+        matched = next((candidate for candidate in asset_identity
+                        if actual_asset.get("component") == candidate["component"] and
+                        actual_asset.get("sha256") == candidate["sha256"] and
+                        actual_path == Path(candidate["runtime_path"]).resolve()), None)
+        if matched is None:
+            raise CaptureError("native asset identity is not one of the requested same-process C1 inputs")
+        actual_stats = actual_asset.get("stats")
+        expected_stats = matched.get("stats")
+        if not isinstance(actual_stats, dict):
+            raise CaptureError("native assetIdentity statistics are missing")
+        if expected_stats is not None:
+            for key in ("nodes", "primitives", "triangles", "materials", "images"):
+                if actual_stats.get(key) != expected_stats.get(key):
+                    raise CaptureError(f"native asset statistics differ from validated asset metadata at {key}")
     build = metadata.get("buildIdentity")
     if not isinstance(build, dict):
         raise CaptureError("native sidecar is missing buildIdentity")
@@ -634,7 +683,9 @@ def variant_tasks(defaults: dict[str, Any]) -> list[dict[str, Any]]:
     return tasks
 
 
-def native_argv(binary: Path, stage: str, shots_path: Path, output: Path, task: dict[str, Any], assets: Path | None) -> list[str]:
+def native_argv(binary: Path, stage: str, shots_path: Path, output: Path, task: dict[str, Any],
+                assets: Path | None, component: str | None,
+                reloads: list[Path] | None = None, reload_snapshots: Path | None = None) -> list[str]:
     slug = task["id"].replace(":", "-")
     image = output / "captures" / f"{slug}.png"
     metadata = output / "metadata" / f"{slug}.json"
@@ -644,6 +695,12 @@ def native_argv(binary: Path, stage: str, shots_path: Path, output: Path, task: 
     if stage == "C":
         assert assets is not None
         argv.extend(("--assets", str(assets)))
+        if component is not None:
+            argv.extend(("--component", component))
+        for reload_path in reloads or []:
+            argv.extend(("--reload", str(reload_path)))
+        if reload_snapshots is not None:
+            argv.extend(("--reload-snapshots", str(reload_snapshots / slug)))
     if stage in ("B", "C"):
         argv.extend(("--debug", task.get("debug", "final")))
         for effect in task.get("disabled", []):
@@ -670,7 +727,11 @@ def verify_prior_render_config(prior: dict[str, Any] | None, current: dict[str, 
 
 
 def command_recipe(stage: str) -> dict[str, list[str]]:
-    build_dir = "build/archive-A" if stage == "A" else "build/archive-current"
+    if stage in ("B", "C"):
+        return {"configure": ["cmake", "--preset", "archive-current",
+                              "-DWYRM_SOURCE_CACHE_DIR=/var/cache/distfiles"],
+                "build": ["cmake", "--build", "--preset", "archive-current", "--target", "wyrm_showcase_3d"]}
+    build_dir = "build/archive-A"
     config = ["cmake", "-S", ".", "-B", build_dir, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
               "-DWYRM_BUILD_3D=ON", "-DWYRM_BUILD_DESKTOP=ON", "-DWYRM_ENABLE_VALIDATION=OFF",
               "-DBUILD_TESTING=OFF", "-DWYRM_SOURCE_CACHE_DIR=/var/cache/distfiles"]
@@ -686,11 +747,14 @@ def source_shader_hashes(stage: str) -> dict[str, str]:
             for path in paths if path.is_file()}
 
 
-def validate_build_cache(build_dir: Path) -> dict[str, str]:
+def validate_build_cache(build_dir: Path, stage: str) -> dict[str, str]:
     cache = parse_cmake_cache(build_dir)
     expected = {"CMAKE_BUILD_TYPE": "Release", "WYRM_BUILD_3D": "ON", "WYRM_BUILD_DESKTOP": "ON",
                 "WYRM_ENABLE_VALIDATION": "OFF", "BUILD_TESTING": "OFF",
                 "WYRM_SOURCE_CACHE_DIR": "/var/cache/distfiles"}
+    if stage in ("B", "C"):
+        expected["WYRM_BUILD_MIXED"] = "ON"
+        expected["WYRM_BUILD_ASSETS"] = "ON"
     mismatches = [f"{key}={cache.get(key)!r} (expected {value!r})"
                   for key, value in expected.items() if cache.get(key) != value]
     if mismatches:
@@ -801,7 +865,7 @@ def execute(args: argparse.Namespace) -> int:
     binary = resolve_executable(args.stage, args.executable)
     binary_sha = sha256_file(binary)
     build_dir = binary.parent
-    build_cache = validate_build_cache(build_dir)
+    build_cache = validate_build_cache(build_dir, args.stage)
     current_git = git_info()
     baseline = None
     if args.stage == "A":
@@ -814,6 +878,11 @@ def execute(args: argparse.Namespace) -> int:
         baseline = None
     assets_path: Path | None = None
     asset_version: dict[str, Any] | None = None
+    asset_identity: dict[str, Any] | None = None
+    native_asset_identity: list[dict[str, Any]] | None = None
+    reload_paths: list[Path] = []
+    reload_snapshot_path: Path | None = None
+    reload_asset_inputs: list[dict[str, Any]] = []
     if args.stage == "C":
         assets_input = (args.assets if args.assets.is_absolute() else ROOT / args.assets).absolute()
         no_symlink_components(assets_input)
@@ -822,6 +891,84 @@ def execute(args: argparse.Namespace) -> int:
             assets_path.relative_to(BUILD.resolve())
         except ValueError as exc:
             raise CaptureError("C assets must be kept under build/ so generated binary assets stay local and are not committed") from exc
+        asset_glb = assets_path / f"{args.component}.glb"
+        asset_sidecar = assets_path / f"{args.component}.json"
+        no_symlink_components(asset_glb)
+        no_symlink_components(asset_sidecar)
+        if not asset_glb.is_file() or not asset_sidecar.is_file():
+            raise CaptureError(f"C1 component requires both {asset_glb.name} and {asset_sidecar.name}")
+        try:
+            sidecar_data = json.loads(asset_sidecar.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise CaptureError(f"invalid component metadata {asset_sidecar}: {exc}") from exc
+        if not isinstance(sidecar_data, dict):
+            raise CaptureError("component metadata root must be a JSON object")
+        asset_sha256 = sha256_file(asset_glb)
+        if (sidecar_data.get("version") != 1 or sidecar_data.get("component") != args.component or
+                sidecar_data.get("file") != asset_glb.name or sidecar_data.get("sha256") != asset_sha256 or
+                sidecar_data.get("bytes") != asset_glb.stat().st_size):
+            raise CaptureError(f"component metadata does not match {asset_glb.name} bytes, component, or version")
+        textures = sidecar_data.get("textures")
+        if not isinstance(textures, list):
+            raise CaptureError("component metadata textures must be a list")
+        stats = {key: sidecar_data.get(source) for key, source in (
+            ("nodes", "nodes"), ("primitives", "primitives"), ("triangles", "triangles"),
+            ("materials", "materials"))}
+        stats["images"] = len(textures)
+        if any(isinstance(value, bool) or not isinstance(value, int) or value < 0 for value in stats.values()):
+            raise CaptureError("component metadata has incomplete or invalid asset statistics")
+        asset_identity = {
+            "component": args.component, "path": str(asset_glb.relative_to(ROOT)), "sha256": asset_sha256,
+            "metadata_path": str(asset_sidecar.relative_to(ROOT)), "metadata_sha256": sha256_file(asset_sidecar),
+            "stats": stats,
+        }
+        native_asset_identity = [{**asset_identity, "runtime_path": str(asset_glb)}]
+        for requested in args.reload:
+            reload_input = (requested if requested.is_absolute() else ROOT / requested).absolute()
+            no_symlink_components(reload_input)
+            reload_path = reload_input.resolve()
+            try:
+                relative_reload = reload_path.relative_to(BUILD.resolve())
+            except ValueError as exc:
+                raise CaptureError("C1 reload inputs must be kept under build/") from exc
+            if reload_path.stem != args.component or reload_path.suffix != ".glb":
+                raise CaptureError(f"C1 reload path must be named {args.component}.glb: {reload_path}")
+            reload_paths.append(reload_path)
+            reload_sha = sha256_file(reload_path) if reload_path.is_file() else None
+            reload_asset_inputs.append({"path": relative_reload.as_posix(), "sha256": reload_sha})
+            if reload_sha is not None and all(
+                candidate["runtime_path"] != str(reload_path) or candidate["sha256"] != reload_sha
+                for candidate in native_asset_identity
+            ):
+                native_asset_identity.append({
+                    "component": args.component, "path": relative_reload.as_posix(),
+                    "runtime_path": str(reload_path), "sha256": reload_sha, "stats": None,
+                })
+        asset_identity["reload_candidates"] = [
+            {"path": str(reload_path.relative_to(ROOT)), "sha256": item["sha256"]}
+            for reload_path, item in zip(reload_paths, reload_asset_inputs)
+        ]
+        if args.reload_snapshots is not None:
+            snapshots_input = (args.reload_snapshots if args.reload_snapshots.is_absolute()
+                               else ROOT / args.reload_snapshots).absolute()
+            no_symlink_components(snapshots_input)
+            reload_snapshot_path = snapshots_input.resolve()
+            try:
+                reload_snapshot_path.relative_to(BUILD.resolve())
+            except ValueError as exc:
+                raise CaptureError("--reload-snapshots must stay under build/") from exc
+            try:
+                reload_snapshot_path.relative_to(assets_path)
+            except ValueError:
+                pass
+            else:
+                raise CaptureError("--reload-snapshots must not be inside the asset input directory")
+            try:
+                assets_path.relative_to(reload_snapshot_path)
+            except ValueError:
+                pass
+            else:
+                raise CaptureError("--reload-snapshots must not be a parent of the asset input directory")
         assets_hash, files = sha256_tree(assets_path)
         asset_version = {"path": str(assets_path.relative_to(ROOT)), "sha256": assets_hash, "files": files}
     prior = None if args.preview else validate_previous_stage(args.stage, inputs, shots_hash, baseline)
@@ -831,10 +978,10 @@ def execute(args: argparse.Namespace) -> int:
         baseline = prior.get("baseline_commit")
     if args.stage == "B" and not args.preview and baseline != BASELINE_COMMIT:
         raise CaptureError("B requires A manifest with the frozen baseline commit")
-    if args.stage == "C" and prior is not None and prior.get("executable", {}).get("sha256") != binary_sha:
-        raise CaptureError("C executable hash differs from B; both stages must use the same binary")
     expected_binary_commit = current_git["commit"]
     if args.stage == "C" and prior is not None:
+        if prior.get("executable", {}).get("sha256") != binary_sha:
+            raise CaptureError("C must reuse the same archive-current Release binary as B")
         expected_binary_commit = prior.get("build_source_commit")
         if not isinstance(expected_binary_commit, str):
             raise CaptureError("completed B manifest lacks immutable build_source_commit")
@@ -875,13 +1022,16 @@ def execute(args: argparse.Namespace) -> int:
                             "width": 1280, "height": 720, "kind": "effect",
                             "variant": f"effect:{effect}-off", "debug": "final", "disabled": [effect], "exposure": None}
                 conditional.append({"condition": f"render_settings.{key} is true",
-                                    "argv": native_argv(binary, args.stage, shots_path, output, optional, assets_path)})
+                                    "argv": native_argv(binary, args.stage, shots_path, output, optional, assets_path, args.component,
+                                                        reload_paths, reload_snapshot_path)})
             enabled = {"id": "hero-effect:point-glow-on", "camera": "hero", "frame": 0,
                        "width": 1280, "height": 720, "kind": "effect", "variant": "effect:point-glow-on",
                        "debug": "final", "disabled": [], "enabled": ["point-glow"], "exposure": None}
             conditional.append({"condition": "render_settings.point_glow is false",
-                                "argv": native_argv(binary, args.stage, shots_path, output, enabled, assets_path)})
-        planned = [native_argv(binary, args.stage, shots_path, output, task, assets_path) for task in plan_tasks]
+                                "argv": native_argv(binary, args.stage, shots_path, output, enabled, assets_path, args.component,
+                                                    reload_paths, reload_snapshot_path)})
+        planned = [native_argv(binary, args.stage, shots_path, output, task, assets_path, args.component,
+                               reload_paths, reload_snapshot_path) for task in plan_tasks]
         print(json.dumps({"stage": args.stage, "output": str(output), "executable": str(binary),
                           "executable_sha256": binary_sha, "shots": str(shots_path), "shots_sha256": shots_hash,
                           "baseline_commit": baseline, "source_commit": current_git["commit"],
@@ -912,6 +1062,9 @@ def execute(args: argparse.Namespace) -> int:
         "compiled_shader_bytecode_hashes": actual_shaders,
         "geometry_source_sha256": geometry_source_sha256,
         "asset_version": asset_version,
+        "asset_identity": asset_identity,
+        "reload_asset_inputs": reload_asset_inputs,
+        "reload_snapshot_directory": str(reload_snapshot_path.relative_to(ROOT)) if reload_snapshot_path else None,
         "camera_manifest": str(shots_path.relative_to(ROOT)),
         "camera_manifest_sha256": shots_hash,
         "scene_inputs": inputs,
@@ -959,7 +1112,8 @@ def execute(args: argparse.Namespace) -> int:
             metadata_path.parent.mkdir(parents=True, exist_ok=True)
             run_index = len(manifest["runs"])
             log_path = write_run_log_path(output, run_index, task)
-            argv = native_argv(binary, args.stage, shots_path, output, task, assets_path)
+            argv = native_argv(binary, args.stage, shots_path, output, task, assets_path, args.component,
+                               reload_paths, reload_snapshot_path)
             started = utc_now()
             run = run_logged(argv, log_path, env=clean_child_environment(), timeout=180)
             run_entry = {"id": task["id"], "argv": argv, "exit_code": run["exit_code"],
@@ -996,7 +1150,8 @@ def execute(args: argparse.Namespace) -> int:
                 source_shader_hashes=current_shader_sources, compiled_shader_hashes=actual_shaders,
                 geometry_source_sha256=geometry_source_sha256, expected_camera_spec=expected_camera_spec,
                 scene_data=inputs, debug=task.get("debug", "final"), disabled=task.get("disabled", []),
-                enabled=task.get("enabled", []), exposure=task.get("exposure"), defaults=task_defaults)
+                enabled=task.get("enabled", []), exposure=task.get("exposure"), defaults=task_defaults,
+                asset_identity=native_asset_identity)
             native_geometry_sha = metadata_obj["buildIdentity"]["geometrySourceSha256"]
             if args.stage == "B" and prior_scene_parameters is not None:
                 live_scene_parameters = metadata_obj.get("liveSceneParameters")
@@ -1072,6 +1227,21 @@ def execute(args: argparse.Namespace) -> int:
                 graph_info = {"render_graph": str(graph_path.relative_to(output)),
                               "render_graph_sha256": sha256_bytes(graph_bytes)}
                 run_entry.update(graph_info)
+            reload_snapshot_records: list[dict[str, Any]] = []
+            if reload_snapshot_path is not None:
+                snapshot_dir = reload_snapshot_path / slug
+                for attempt in range(len(reload_paths)):
+                    for phase_name in ("before", "after"):
+                        snapshot = snapshot_dir / f"reload-{attempt:03d}-{phase_name}.png"
+                        if not snapshot.is_file():
+                            raise CaptureError(f"native process did not write reload snapshot: {snapshot}")
+                        snapshot_dims = png_dimensions(snapshot)
+                        if snapshot_dims != (task["width"], task["height"]):
+                            raise CaptureError(f"reload snapshot {snapshot} is {snapshot_dims}, expected {(task['width'], task['height'])}")
+                        reload_snapshot_records.append({
+                            "attempt": attempt, "phase": phase_name,
+                            "file": str(snapshot.relative_to(ROOT)), "sha256": sha256_file(snapshot),
+                        })
             capture = {"id": task["id"], "camera": task["camera"], "frame": task["frame"],
                        "width": task["width"], "height": task["height"], "kind": task["kind"],
                        "variant": task["variant"], "file": str(image.relative_to(output)), "sha256": sha256_file(image),
@@ -1080,7 +1250,8 @@ def execute(args: argparse.Namespace) -> int:
                        "native_raw_metadata": str(raw_metadata_path.relative_to(output)),
                        "native_raw_metadata_sha256": raw_sidecar_sha,
                        "run_log": str(log_path.relative_to(output)), "run_log_sha256": sha256_file(log_path),
-                       "config_sha256": config_hash}
+                       "config_sha256": config_hash, "asset_identity": metadata_obj.get("assetIdentity"),
+                       "reload_snapshots": reload_snapshot_records}
             capture.update(graph_info)
             manifest["captures"].append(capture)
             atomic_json(manifest_path, manifest)
@@ -1105,6 +1276,13 @@ def execute(args: argparse.Namespace) -> int:
             after_assets_hash, _ = sha256_tree(assets_path)
             if after_assets_hash != asset_version["sha256"]:
                 raise CaptureError("C asset inputs changed during the stage invocation")
+        for item in reload_asset_inputs:
+            reload_path = BUILD / item["path"]
+            if item["sha256"] is None:
+                if reload_path.exists():
+                    raise CaptureError(f"C1 reload input appeared during capture: {reload_path}")
+            elif not reload_path.is_file() or sha256_file(reload_path) != item["sha256"]:
+                raise CaptureError(f"C1 reload input changed during capture: {reload_path}")
         if args.preview:
             # Preview manifests are intentionally noncanonical and never satisfy report coverage.
             manifest["status"] = "preview"
@@ -1116,7 +1294,7 @@ def execute(args: argparse.Namespace) -> int:
                 raise CaptureError(f"formal stage is missing required capture IDs: {', '.join(missing)}")
             if args.stage == "C" and prior is not None:
                 if prior.get("executable", {}).get("sha256") != binary_sha:
-                    raise CaptureError("C executable hash differs from B; both stages must use the same binary")
+                    raise CaptureError("C must reuse the same archive-current Release binary as B")
                 if canonical_json(prior.get("shader_hashes")) != canonical_json(manifest.get("shader_hashes")):
                     raise CaptureError("C shader hashes differ from B")
             manifest["status"] = "passed"

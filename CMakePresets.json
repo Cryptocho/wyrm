@@ -15,6 +15,7 @@
         "WYRM_BUILD_3D": "OFF",
         "WYRM_BUILD_MIXED": "OFF",
         "WYRM_BUILD_DESKTOP": "OFF",
+        "WYRM_BUILD_ASSETS": "OFF",
         "WYRM_ENABLE_VALIDATION": "OFF"
       }
     },
@@ -53,6 +54,13 @@
       "cacheVariables": { "WYRM_BUILD_3D": "ON" }
     },
     {
+      "name": "c1",
+      "inherits": "3d",
+      "displayName": "Wyrm C1 asset importer round-trip",
+      "binaryDir": "${sourceDir}/build/c1",
+      "cacheVariables": { "WYRM_BUILD_ASSETS": "ON" }
+    },
+    {
       "name": "mixed",
       "inherits": "first-light",
       "displayName": "Wyrm mixed 2D/3D Sun Archive (validation)",
@@ -76,6 +84,8 @@
         "BUILD_TESTING": "OFF",
         "WYRM_BUILD_3D": "ON",
         "WYRM_BUILD_DESKTOP": "ON",
+        "WYRM_BUILD_MIXED": "ON",
+        "WYRM_BUILD_ASSETS": "ON",
         "WYRM_ENABLE_VALIDATION": "OFF",
         "WYRM_EXPECT_BUILD_STAGE": "current"
       }
@@ -87,6 +97,7 @@
     { "name": "validation", "configurePreset": "validation" },
     { "name": "2d", "configurePreset": "2d" },
     { "name": "3d", "configurePreset": "3d" },
+    { "name": "c1", "configurePreset": "c1" },
     { "name": "mixed", "configurePreset": "mixed" },
     { "name": "desktop", "configurePreset": "desktop" },
     { "name": "archive-current", "configurePreset": "archive-current" }
@@ -97,6 +108,7 @@
     { "name": "validation", "configurePreset": "validation", "output": { "outputOnFailure": true } },
     { "name": "2d", "configurePreset": "2d", "output": { "outputOnFailure": true } },
     { "name": "3d", "configurePreset": "3d", "output": { "outputOnFailure": true } },
+    { "name": "c1", "configurePreset": "c1", "output": { "outputOnFailure": true } },
     { "name": "mixed", "configurePreset": "mixed", "output": { "outputOnFailure": true } },
     { "name": "desktop", "configurePreset": "desktop", "output": { "outputOnFailure": true } }
   ]

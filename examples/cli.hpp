@@ -63,6 +63,10 @@ struct CommandLine final {
       false;
 #endif
   std::filesystem::path shots = WYRM_SHOTS_FILE;
+  std::filesystem::path assets;
+  std::string component;
+  std::vector<std::filesystem::path> reloads;
+  std::filesystem::path reloadSnapshots;
   std::filesystem::path screenshot;
   std::filesystem::path metadata;
   std::filesystem::path sequenceDir;
@@ -72,6 +76,7 @@ struct CommandLine final {
   std::vector<std::string> enableEffects;
   std::optional<float> exposure;
 };
+
 
 inline std::string shaderHashesJson() { return WYRM_SHADER_HASHES_JSON; }
 inline std::string sourceCommit() { return WYRM_SOURCE_COMMIT; }
@@ -152,6 +157,20 @@ inline CommandLine parseCommandLine(int argc, char** argv, std::string_view defa
     } else if (argument == "--camera") {
       options.camera = valueFor(index, argument);
       options.cameraExplicit = true;
+    } else if (argument == "--assets") {
+      requireRendererSettings(argument);
+      options.assets = valueFor(index, argument);
+    } else if (argument == "--component") {
+      requireRendererSettings(argument);
+      options.component = valueFor(index, argument);
+      if (options.component != "meridian")
+        throw std::invalid_argument("--component currently supports only the C1 meridian asset");
+    } else if (argument == "--reload") {
+      requireRendererSettings(argument);
+      options.reloads.emplace_back(valueFor(index, argument));
+    } else if (argument == "--reload-snapshots") {
+      requireRendererSettings(argument);
+      options.reloadSnapshots = valueFor(index, argument);
     } else if (argument == "--shots") {
       options.shots = valueFor(index, argument);
     } else if (argument == "--screenshot") {
@@ -190,7 +209,7 @@ inline CommandLine parseCommandLine(int argc, char** argv, std::string_view defa
       std::cout << argv[0] << " [--scene " << defaultScene << "] [--shots FILE] [--camera hero|detail|ground|reverse|path]"
                 << " [--frame N] [--width W --height H] [--frames N] [--screenshot PNG] [--metadata JSON]"
                 << " [--sequence-dir DIR] [--play-path] [--benchmark JSON]"
-                << " [--self-test] [--validation|--no-validation]";
+                << " [--assets DIR --component meridian] [--reload meridian.glb] [--reload-snapshots DIR]";
       if (has3DRenderer) std::cout << " [--validation-sync]";
       std::cout << '\n'
                 << "离屏序列每帧以 60 Hz 固定步长导出；桌面示例未指定帧数时运行至窗口关闭。\n";
@@ -234,6 +253,8 @@ inline CommandLine parseCommandLine(int argc, char** argv, std::string_view defa
     options.camera = "path";
     if (benchmarkExplicitFrames && options.frames != 720)
       throw std::invalid_argument("--benchmark measures 120 warmup plus 600 samples (720 frames)");
+    if (!options.reloads.empty())
+      throw std::invalid_argument("--reload is not allowed in a performance benchmark");
     options.frames = 720;
     options.limitFrames = true;
   }
@@ -249,6 +270,22 @@ inline CommandLine parseCommandLine(int argc, char** argv, std::string_view defa
     throw std::invalid_argument("--benchmark is desktop-only");
   if (!options.sequenceDir.empty() && !options.screenshot.empty())
     throw std::invalid_argument("--sequence-dir and --screenshot cannot be used together");
+  if (options.assets.empty() != options.component.empty())
+    throw std::invalid_argument("--assets DIR and --component NAME must be supplied together");
+  if (!options.reloads.empty() && options.assets.empty())
+    throw std::invalid_argument("--reload requires --assets DIR --component meridian");
+  if (!options.reloadSnapshots.empty()) {
+    if (options.assets.empty() || options.reloads.empty())
+      throw std::invalid_argument("--reload-snapshots requires --assets, --component and at least one --reload");
+    if (!options.headless)
+      throw std::invalid_argument("--reload-snapshots requires --headless");
+  }
+  if (!options.reloadSnapshots.empty() && (!options.sequenceDir.empty() || options.playPath))
+    throw std::invalid_argument("--reload-snapshots requires a fixed camera, not path playback or sequence export");
+#ifndef WYRM_WITH_ASSETS
+  if (!options.assets.empty())
+    throw std::invalid_argument("asset replacement requires a build configured with WYRM_BUILD_ASSETS=ON");
+#endif
   if (options.width == 0 || options.height == 0) throw std::invalid_argument("--width and --height must be positive");
   return options;
 }

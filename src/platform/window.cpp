@@ -14,7 +14,7 @@
 namespace wyrm::platform {
 namespace {
 
-constexpr auto keyCount = static_cast<std::size_t>(Key::Shift) + 1;
+constexpr auto keyCount = static_cast<std::size_t>(Key::R) + 1;
 std::mutex glfwMutex;
 std::size_t liveWindows = 0;
 
@@ -58,6 +58,7 @@ int glfwKey(Key key) noexcept {
     case Key::Up: return GLFW_KEY_UP;
     case Key::Down: return GLFW_KEY_DOWN;
     case Key::Shift: return GLFW_KEY_LEFT_SHIFT;
+    case Key::R: return GLFW_KEY_R;
   }
   return GLFW_KEY_UNKNOWN;
 }

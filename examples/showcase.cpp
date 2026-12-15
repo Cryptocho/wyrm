@@ -1,5 +1,8 @@
 #include "observatory.hpp"
 #include "cli.hpp"
+#ifdef WYRM_WITH_ASSETS
+#include "scene_assets.hpp"
+#endif
 #include "archive/manifest.hpp"
 #ifdef WYRM_SHOWCASE_WITH_2D
 #include "instrument.hpp"
@@ -23,6 +26,7 @@
 #include <string>
 #include <sstream>
 #include <string_view>
+#include <optional>
 #include <vector>
 
 #ifndef WYRM_SHOWCASE_SCENE
@@ -135,10 +139,66 @@ int main(int argc, char** argv) {
     wyrm::graphics::Device device({.extent = extent, .enableValidation = options.validation,
                                    .enableValidationSync = options.validationSync});
     wyrm::render3d::Renderer renderer(device);
+#ifdef WYRM_WITH_ASSETS
+    std::optional<wyrm::examples::SceneAssetRuntime> assetRuntime;
+    if (!options.assets.empty()) {
+      assetRuntime.emplace(wyrm::examples::attachSceneComponent(
+          scene, renderer, options.component, options.assets, wyrm::examples::geometrySourceSha256()));
+      wyrm::examples::emitAssetReloadEvent("committed", assetRuntime->current.path, *assetRuntime);
+      if (options.reloadSnapshots.empty()) {
+        for (const auto& path : options.reloads) {
+          std::string error;
+          if (wyrm::examples::reloadSceneComponent(*assetRuntime, scene, renderer, path, &error))
+            wyrm::examples::emitAssetReloadEvent("committed", path, *assetRuntime);
+          else
+            wyrm::examples::emitAssetReloadEvent("retained_previous", path, *assetRuntime, error);
+        }
+      }
+    }
+#endif
     if (options.version != "A") wyrm::examples::archive::applyRenderSettings(renderer, options);
 #ifdef WYRM_SHOWCASE_WITH_2D
     auto instrument = wyrm::examples::makeInstrumentTexture(device);
     wyrm::render2d::SpriteBatch sprites(device);
+#endif
+#ifdef WYRM_WITH_ASSETS
+    if (assetRuntime && !options.reloadSnapshots.empty()) {
+      std::error_code snapshotError;
+      std::filesystem::create_directories(options.reloadSnapshots, snapshotError);
+      if (snapshotError) throw std::runtime_error("cannot create reload snapshot directory: " + snapshotError.message());
+      if (!std::filesystem::is_directory(options.reloadSnapshots))
+        throw std::runtime_error("--reload-snapshots exists but is not a directory");
+      if (std::filesystem::directory_iterator(options.reloadSnapshots) != std::filesystem::directory_iterator{})
+        throw std::runtime_error("--reload-snapshots must be empty to avoid overwriting existing files");
+
+      wyrm::examples::archive::applyScene(
+          scene, wyrm::examples::archive::cameraAt(manifest, options.camera, options.frame));
+      const auto saveReloadSnapshot = [&](const std::filesystem::path& path) {
+        renderer.renderFrame(scene);
+#ifdef WYRM_SHOWCASE_WITH_2D
+        if (options.sequenceDir.empty() && !options.playPath)
+          drawInstrumentOverlay(sprites, instrument, device.extent());
+#endif
+        device.savePng(path);
+      };
+      for (std::size_t index = 0; index < options.reloads.size(); ++index) {
+        std::ostringstream label;
+        label << "reload-" << std::setw(3) << std::setfill('0') << index;
+        const auto before = options.reloadSnapshots / (label.str() + "-before.png");
+        const auto after = options.reloadSnapshots / (label.str() + "-after.png");
+        saveReloadSnapshot(before);
+        const auto& path = options.reloads[index];
+        std::string error;
+        if (wyrm::examples::reloadSceneComponent(*assetRuntime, scene, renderer, path, &error))
+          wyrm::examples::emitAssetReloadEvent("committed", path, *assetRuntime);
+        else
+          wyrm::examples::emitAssetReloadEvent("retained_previous", path, *assetRuntime, error);
+        saveReloadSnapshot(after);
+        std::cout << "RELOAD_SNAPSHOT_JSON {\"attempt\":" << index
+                  << ",\"before\":" << wyrm::examples::archive::escape(before.generic_string())
+                  << ",\"after\":" << wyrm::examples::archive::escape(after.generic_string()) << "}\n";
+      }
+    }
 #endif
 
     std::filesystem::path lastImage;
@@ -188,12 +248,17 @@ int main(int argc, char** argv) {
         if (options.version != "A") renderer.renderFrame(scene);
         lastImage = firstSequenceImage;
       }
+      std::optional<wyrm::examples::archive::AssetIdentityMetadata> assetMetadata;
+#ifdef WYRM_WITH_ASSETS
+      if (assetRuntime) assetMetadata = wyrm::examples::assetIdentityMetadata(*assetRuntime);
+#endif
       wyrm::examples::archive::writeMetadata(
           options.metadata, manifest, options.version, wyrm::examples::sourceCommit(),
           wyrm::examples::shaderHashesJson(), wyrm::examples::geometrySourceSha256(),
           options.camera, metadataFrame, options.width, options.height, scene, lastImage,
-          options.version == "A" ? nullptr : &renderer);
+          options.version == "A" ? nullptr : &renderer, assetMetadata ? &*assetMetadata : nullptr);
     }
+    wyrm::examples::emitFinalCaptureEvent(lastImage);
     std::cout << "Rendered the " << kScene << " Sun Archive scene at " << options.width << 'x' << options.height
               << " for " << options.frames << " frame(s)\n";
     return 0;

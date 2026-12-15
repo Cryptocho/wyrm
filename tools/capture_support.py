@@ -262,7 +262,7 @@ def parse_cmake_cache(build_dir: Path) -> dict[str, str]:
         key, value = line.split("=", 1)
         name, _, kind = key.partition(":")
         if name in {"CMAKE_BUILD_TYPE", "CMAKE_CXX_COMPILER", "CMAKE_CXX_COMPILER_ID", "CMAKE_CXX_COMPILER_VERSION",
-                    "CMAKE_MAKE_PROGRAM", "WYRM_BUILD_3D", "WYRM_BUILD_DESKTOP", "WYRM_ENABLE_VALIDATION",
-                    "BUILD_TESTING", "WYRM_SOURCE_CACHE_DIR"}:
+                    "CMAKE_MAKE_PROGRAM", "WYRM_BUILD_3D", "WYRM_BUILD_MIXED", "WYRM_BUILD_DESKTOP",
+                    "WYRM_BUILD_ASSETS", "WYRM_ENABLE_VALIDATION", "BUILD_TESTING", "WYRM_SOURCE_CACHE_DIR"}:
             result[name] = value
     return result

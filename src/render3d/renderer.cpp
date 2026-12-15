@@ -114,6 +114,16 @@ std::uint32_t checkedTextureSize(std::uint32_t size) {
   return size;
 }
 
+std::string importedResourceKey(std::string_view kind, const std::string& assetId,
+                                std::uint64_t generation, std::uint32_t index,
+                                const void* fallbackAddress) {
+  if (assetId.empty()) {
+    return std::string(kind) + ":ptr:" +
+           std::to_string(reinterpret_cast<std::uintptr_t>(fallbackAddress));
+  }
+  return std::string(kind) + ":asset:" + std::to_string(assetId.size()) + ":" + assetId +
+         ":generation:" + std::to_string(generation) + ":index:" + std::to_string(index);
+}
 }  // namespace
 
 glm::mat4 Camera::view() const {
@@ -138,20 +148,33 @@ glm::mat4 Camera::projection(float aspectRatio) const {
 
 struct Renderer::Impl final {
   struct MeshGpu final {
-    std::shared_ptr<const MeshData> source;
+    std::string key;
+    std::string allocationKey;
+    std::vector<std::weak_ptr<const MeshData>> owners;
     lvk::Holder<lvk::BufferHandle> vertices;
     lvk::Holder<lvk::BufferHandle> indices;
     std::uint32_t indexCount = 0;
   };
 
   struct MaterialGpu final {
-    std::shared_ptr<const Material> source;
+    std::string key;
+    std::vector<std::string> imageKeys;
+    std::vector<std::weak_ptr<const Material>> owners;
     std::uint32_t baseColorTexture = kNoTexture;
     std::uint32_t metallicRoughnessTexture = kNoTexture;
     std::uint32_t normalTexture = kNoTexture;
     std::uint32_t emissiveTexture = kNoTexture;
     std::uint32_t occlusionTexture = kNoTexture;
   };
+
+  struct TextureGpu final {
+    lvk::Holder<lvk::TextureHandle> texture;
+    std::vector<std::weak_ptr<const ImageData>> imageOwners;
+    std::vector<std::weak_ptr<const Material>> materialOwners;
+    std::string allocationKey;
+    std::uint64_t allocationBytes = 0;
+  };
+
   struct ImageTarget final {
     lvk::Holder<lvk::TextureHandle> texture;
     core::Extent2D extent{};
@@ -182,10 +205,50 @@ struct Renderer::Impl final {
     lvk::SubmitHandle pending{};
     std::unordered_map<std::string, ImageTarget> targets;
     std::shared_ptr<EnvironmentGpu> environment;
+    std::vector<SceneObject> retainedObjects;
+    std::unordered_set<std::string> retainedMeshKeys;
+    std::unordered_set<std::string> retainedMaterialKeys;
+    std::unordered_set<std::string> retainedImageKeys;
+  };
+  struct RasterPipelines final {
+    lvk::Holder<lvk::RenderPipelineHandle> doubleSided;
+    lvk::Holder<lvk::RenderPipelineHandle> singleSidedCCW;
+    lvk::Holder<lvk::RenderPipelineHandle> singleSidedMirrored;
   };
 
+  template <typename T>
+  static void rememberOwner(std::vector<std::weak_ptr<const T>>& owners,
+                            const std::shared_ptr<const T>& owner) {
+    if (!owner) return;
+    for (auto it = owners.begin(); it != owners.end();) {
+      if (const std::shared_ptr<const T> live = it->lock()) {
+        if (live == owner) return;
+        ++it;
+      } else {
+        it = owners.erase(it);
+      }
+    }
+    owners.emplace_back(owner);
+  }
+
+  template <typename T>
+  static bool hasLiveOwner(std::vector<std::weak_ptr<const T>>& owners) {
+    bool liveOwner = false;
+    for (auto it = owners.begin(); it != owners.end();) {
+      if (it->expired()) {
+        it = owners.erase(it);
+      } else {
+        liveOwner = true;
+        ++it;
+      }
+    }
+    return liveOwner;
+  }
   explicit Impl(graphics::Device& renderDevice)
       : device(renderDevice), context(graphics::context(renderDevice)) {
+    VkPhysicalDeviceProperties deviceProperties{};
+    vkGetPhysicalDeviceProperties(graphics::physicalDevice(device), &deviceProperties);
+    maxStorageBufferRange = deviceProperties.limits.maxStorageBufferRange;
     sceneVertex = createShader(context, WYRM_RENDER3D_VERTEX_SPIRV_FILE, lvk::Stage_Vert, "wyrm-render3d-vertex");
     sceneFragment = createShader(context, WYRM_RENDER3D_FRAGMENT_SPIRV_FILE, lvk::Stage_Frag, "wyrm-render3d-fragment");
     shadowVertex = createShader(context, WYRM_RENDER3D_SHADOW_VERTEX_SPIRV_FILE, lvk::Stage_Vert, "wyrm-render3d-shadow-vertex");
@@ -222,21 +285,19 @@ struct Renderer::Impl final {
     sceneDesc.cullMode = lvk::CullMode_None;
     sceneDesc.debugName = "wyrm-render3d-hdr-pbr";
     configureVertexInput(sceneDesc.vertexInput);
-    scenePipeline = createPipeline(sceneDesc, "LVK create HDR scene pipeline");
+    scenePipelines = createRasterPipelines(sceneDesc, "wyrm-render3d-hdr-pbr");
 
     lvk::RenderPipelineDesc legacySceneDesc = sceneDesc;
     legacySceneDesc.color[0].format = graphics::kDeviceColorFormat;
-    legacySceneDesc.debugName = "wyrm-render3d-legacy-pbr";
-    legacyScenePipeline = createPipeline(legacySceneDesc, "LVK create legacy scene pipeline");
+    legacyScenePipelines = createRasterPipelines(legacySceneDesc, "wyrm-render3d-legacy-pbr");
 
     lvk::RenderPipelineDesc shadowDesc;
     shadowDesc.smVert = shadowVertex;
     shadowDesc.depthFormat = lvk::Format_Z_F32;
     shadowDesc.cullMode = lvk::CullMode_None;
-    shadowDesc.debugName = "wyrm-render3d-directional-shadow";
     shadowDesc.vertexInput.inputBindings[0] = sceneDesc.vertexInput.inputBindings[0];
     shadowDesc.vertexInput.attributes[0] = sceneDesc.vertexInput.attributes[0];
-    shadowPipeline = createPipeline(shadowDesc, "LVK create shadow pipeline");
+    shadowPipelines = createRasterPipelines(shadowDesc, "wyrm-render3d-directional-shadow");
 
     lvk::RenderPipelineDesc prepassDesc;
     prepassDesc.smVert = prepassVertex;
@@ -246,7 +307,7 @@ struct Renderer::Impl final {
     prepassDesc.cullMode = lvk::CullMode_None;
     prepassDesc.debugName = "wyrm-render3d-prepass";
     configureVertexInput(prepassDesc.vertexInput);
-    prepassPipeline = createPipeline(prepassDesc, "LVK create prepass pipeline");
+    prepassPipelines = createRasterPipelines(prepassDesc, "wyrm-render3d-prepass");
 
     lvk::RenderPipelineDesc skyDesc;
     skyDesc.smVert = skyVertex;
@@ -286,9 +347,7 @@ struct Renderer::Impl final {
     }
   }
   ~Impl() {
-    for (FrameSlot& slot : frameSlots) {
-      if (!slot.pending.empty() && !context.isReady(slot.pending)) context.wait(slot.pending);
-    }
+    for (FrameSlot& slot : frameSlots) waitForSlot(slot);
     auto* recorder = graphics::detail::DeviceAccess::recorder(device);
     if (!recorder) return;
     for (FrameSlot& slot : frameSlots) {
@@ -305,15 +364,15 @@ struct Renderer::Impl final {
       }
     }
     for (const auto& [key, texture] : textureCache) {
-      (void)texture;
-      recorder->releaseAllocation("render3d-texture:" + key);
+      (void)key;
+      if (!texture.allocationKey.empty()) recorder->releaseAllocation(texture.allocationKey);
     }
-    for (const auto& [mesh, gpuMesh] : meshes) {
-      (void)gpuMesh;
-      const std::string key = "render3d-mesh:" +
-          std::to_string(reinterpret_cast<std::uintptr_t>(mesh));
-      recorder->releaseAllocation(key + ":vertices");
-      recorder->releaseAllocation(key + ":indices");
+    for (const auto& [key, mesh] : meshes) {
+      (void)key;
+      if (!mesh.allocationKey.empty()) {
+        recorder->releaseAllocation(mesh.allocationKey + ":vertices");
+        recorder->releaseAllocation(mesh.allocationKey + ":indices");
+      }
     }
     std::unordered_set<std::string> environments;
     const auto releaseEnvironment = [&](const std::shared_ptr<EnvironmentGpu>& environment) {
@@ -335,6 +394,31 @@ struct Renderer::Impl final {
       throw std::runtime_error(std::string("LVK returned an invalid pipeline: ") + desc.debugName);
     }
     return pipeline;
+  }
+
+  RasterPipelines createRasterPipelines(const lvk::RenderPipelineDesc& baseDesc,
+                                       const char* debugPrefix) {
+    RasterPipelines pipelines;
+    const std::string prefix(debugPrefix);
+    lvk::RenderPipelineDesc desc = baseDesc;
+    desc.cullMode = lvk::CullMode_None;
+    const std::string doubleSidedName = prefix + "-double-sided";
+    desc.debugName = doubleSidedName.c_str();
+    pipelines.doubleSided = createPipeline(desc, "LVK create double-sided pipeline");
+
+    desc.cullMode = lvk::CullMode_Back;
+    desc.frontFace = lvk::WindingMode_CCW;
+    const std::string ccwName = prefix + "-single-sided-ccw";
+    desc.debugName = ccwName.c_str();
+    pipelines.singleSidedCCW = createPipeline(desc, "LVK create CCW single-sided pipeline");
+
+    // Preserve CCW front-face classification for the scene shader's determinant-aware TBN correction.
+    // A reflection reverses winding, so CullMode_Front removes the reflected original backfaces.
+    desc.cullMode = lvk::CullMode_Front;
+    const std::string mirroredName = prefix + "-single-sided-mirrored";
+    desc.debugName = mirroredName.c_str();
+    pipelines.singleSidedMirrored = createPipeline(desc, "LVK create mirrored single-sided pipeline");
+    return pipelines;
   }
 
   lvk::Holder<lvk::RenderPipelineHandle> createAirPipeline(lvk::Holder<lvk::ShaderModuleHandle>& fragment,
@@ -385,15 +469,34 @@ struct Renderer::Impl final {
       slot.frameAllocationKey = "render3d-storage-buffer:" + name;
     }
   }
+  std::size_t objectBufferCapacityForCount(std::size_t objectCount) const {
+    constexpr std::size_t maxSize = std::numeric_limits<std::size_t>::max();
+    const std::size_t count = std::max<std::size_t>(1, objectCount);
+    if (count > maxSize / sizeof(ObjectGpu)) {
+      throw std::invalid_argument("scene has too many objects for a storage buffer");
+    }
+    const std::size_t required = count * sizeof(ObjectGpu);
+    std::size_t capacity = sizeof(ObjectGpu);
+    while (capacity < required) {
+      if (capacity > maxSize / 2U) {
+        throw std::invalid_argument("scene object storage capacity overflows size_t");
+      }
+      capacity *= 2U;
+    }
+    const std::size_t limit = maxStorageBufferRange;
+    if (capacity > limit) {
+      throw std::invalid_argument("scene object data requires " + std::to_string(capacity) +
+                                  " bytes, exceeding maxStorageBufferRange " +
+                                  std::to_string(limit));
+    }
+    return capacity;
+  }
+
 
   void ensureObjectBuffer(std::size_t objectCount, FrameSlot& slot) {
-    const std::size_t required = std::max<std::size_t>(1, objectCount) * sizeof(ObjectGpu);
-    if (required <= slot.objectBufferCapacity) {
+    const std::size_t newCapacity = objectBufferCapacityForCount(objectCount);
+    if (newCapacity <= slot.objectBufferCapacity) {
       return;
-    }
-    std::size_t newCapacity = sizeof(ObjectGpu);
-    while (newCapacity < required) {
-      newCapacity *= 2;
     }
     if (!slot.objectAllocationKey.empty()) {
       if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
@@ -559,16 +662,23 @@ struct Renderer::Impl final {
                       1.0f / static_cast<float>(output.width), 1.0f / static_cast<float>(output.height))};
   }
   void waitForSlot(FrameSlot& slot) {
-    if (slot.pending.empty() || context.isReady(slot.pending)) return;
-    auto* recorder = graphics::detail::DeviceAccess::recorder(device);
-    const bool measure = recorder != nullptr && recorder->collectingFrame();
-    const auto waitStart = measure ? std::chrono::steady_clock::now()
-                                   : std::chrono::steady_clock::time_point{};
-    context.wait(slot.pending);
-    if (measure) {
-      recorder->recordWait(std::chrono::duration<double, std::milli>(
-          std::chrono::steady_clock::now() - waitStart).count(), metrics::WaitKind::Render);
+    if (!slot.pending.empty() && !context.isReady(slot.pending)) {
+      auto* recorder = graphics::detail::DeviceAccess::recorder(device);
+      const bool measure = recorder != nullptr && recorder->collectingFrame();
+      const auto waitStart = measure ? std::chrono::steady_clock::now()
+                                     : std::chrono::steady_clock::time_point{};
+      context.wait(slot.pending);
+      if (measure) {
+        recorder->recordWait(std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - waitStart).count(), metrics::WaitKind::Render);
+      }
     }
+    slot.pending = {};
+    slot.retainedObjects.clear();
+    slot.retainedMeshKeys.clear();
+    slot.retainedMaterialKeys.clear();
+    slot.retainedImageKeys.clear();
+    pruneCompletedResources();
   }
 
   static std::uint64_t environmentHash(const SkySettings& sky, const DirectionalLight& light) {
@@ -651,84 +761,166 @@ struct Renderer::Impl final {
     if (enabled) slot.environment = currentEnvironment;
   }
 
-  std::uint32_t textureIndex(const std::filesystem::path& path, bool srgb) {
-    if (path.empty()) {
-      return kNoTexture;
+  static std::string imageResourceKey(const std::shared_ptr<const ImageData>& image) {
+    if (!image) throw std::invalid_argument("image resource identity requires decoded image data");
+    if (image->colorSpace != ImageColorSpace::Linear && image->colorSpace != ImageColorSpace::SRGB) {
+      throw std::invalid_argument("decoded material image has an unknown color space");
     }
+    const bool srgb = image->colorSpace == ImageColorSpace::SRGB;
+    return importedResourceKey("image", image->assetId, image->generation,
+                               image->imageIndex, image.get()) +
+           (srgb ? ":srgb" : ":linear");
+  }
+  std::uint32_t textureIndex(const std::shared_ptr<const ImageData>& image,
+                             const std::filesystem::path& path, bool srgb,
+                             const std::shared_ptr<const Material>& owner,
+                             std::string& imageKey) {
+    imageKey.clear();
+    if (!image && path.empty()) return kNoTexture;
+
+    const auto upload = [&](const std::string& key, const std::string& debugName,
+                            std::uint32_t width, std::uint32_t height, const stbi_uc* pixels,
+                            bool useSrgb) {
+      graphics::checkTransferExtent({width, height});
+      const std::uint32_t mipLevels = lvk::calcNumMipLevels(width, height);
+      lvk::Result result;
+      auto texture = context.createTexture({
+          .type = lvk::TextureType_2D,
+          .format = useSrgb ? lvk::Format_RGBA_SRGB8 : lvk::Format_RGBA_UN8,
+          .dimensions = {width, height, 1},
+          .usage = lvk::TextureUsageBits_Sampled,
+          .numMipLevels = mipLevels,
+          .data = pixels,
+          .dataNumMipLevels = 1,
+          .generateMipmaps = mipLevels > 1,
+          .debugName = debugName.c_str()}, debugName.c_str(), &result);
+      requireResult(result, "LVK create material texture");
+      if (!texture.valid()) {
+        throw std::runtime_error("LVK returned an invalid texture for: " + debugName);
+      }
+
+      TextureGpu gpu;
+      gpu.texture = std::move(texture);
+      if (image) rememberOwner(gpu.imageOwners, image);
+      else rememberOwner(gpu.materialOwners, owner);
+      gpu.allocationKey = "render3d-texture:" + key;
+      std::uint32_t mipWidth = width;
+      std::uint32_t mipHeight = height;
+      for (std::uint32_t level = 0; level < mipLevels; ++level) {
+        gpu.allocationBytes += static_cast<std::uint64_t>(mipWidth) * mipHeight * 4U;
+        mipWidth = std::max(1U, mipWidth / 2U);
+        mipHeight = std::max(1U, mipHeight / 2U);
+      }
+      const auto [entry, inserted] = textureCache.emplace(key, std::move(gpu));
+      if (inserted) {
+        if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
+          recorder->trackAllocation(entry->second.allocationKey, entry->second.allocationBytes);
+        }
+        ++imageUploads;
+      } else {
+        if (image) rememberOwner(entry->second.imageOwners, image);
+        else rememberOwner(entry->second.materialOwners, owner);
+        ++cacheHits;
+      }
+      return entry->second.texture.index();
+    };
+
+    const auto cachedTexture = [&](const std::string& key) -> std::optional<std::uint32_t> {
+      const auto found = textureCache.find(key);
+      if (found == textureCache.end()) return std::nullopt;
+      if (image) rememberOwner(found->second.imageOwners, image);
+      else rememberOwner(found->second.materialOwners, owner);
+      ++cacheHits;
+      return found->second.texture.index();
+    };
+
+    if (image) {
+      if (image->width == 0 || image->height == 0) {
+        throw std::invalid_argument("decoded material image has zero dimensions");
+      }
+      graphics::checkTransferExtent({image->width, image->height});
+      const std::uint64_t pixelCount = static_cast<std::uint64_t>(image->width) * image->height;
+      if (pixelCount > std::numeric_limits<std::uint64_t>::max() / 4U) {
+        throw std::invalid_argument("decoded material image dimensions overflow RGBA8 storage");
+      }
+      const std::uint64_t pixelBytes = pixelCount * 4U;
+      if (pixelBytes > std::numeric_limits<std::size_t>::max() ||
+          image->rgba8.size() != static_cast<std::size_t>(pixelBytes)) {
+        throw std::invalid_argument("decoded material image must contain exactly width*height RGBA8 bytes");
+      }
+      if (image->colorSpace != ImageColorSpace::Linear && image->colorSpace != ImageColorSpace::SRGB) {
+        throw std::invalid_argument("decoded material image has an unknown color space");
+      }
+      const bool imageSrgb = image->colorSpace == ImageColorSpace::SRGB;
+      imageKey = imageResourceKey(image);
+      if (const auto found = cachedTexture(imageKey)) return *found;
+      const std::string debugName = "wyrm-image:" + imageKey;
+      return upload(imageKey, debugName, image->width, image->height,
+                    image->rgba8.data(), imageSrgb);
+    }
+
     std::error_code pathError;
     const std::filesystem::path resolvedPath = std::filesystem::canonical(path, pathError);
     if (pathError) {
-      throw std::runtime_error("cannot resolve render3d texture '" + path.string() + "': " + pathError.message());
+      throw std::runtime_error("cannot resolve render3d texture '" + path.string() + "': " +
+                               pathError.message());
     }
-    const std::string filename = resolvedPath.string();
-    const std::string key = filename + (srgb ? "#srgb" : "#linear");
-    if (const auto found = textureCache.find(key); found != textureCache.end()) {
-      return found->second.index();
+    const std::string filename = resolvedPath.generic_string();
+    imageKey = "path:" + filename + (srgb ? ":srgb" : ":linear");
+    if (!owner->assetId.empty()) {
+      imageKey += ":owner:" + std::to_string(owner->assetId.size()) + ":" + owner->assetId +
+                  ":generation:" + std::to_string(owner->generation);
     }
+    if (const auto found = cachedTexture(imageKey)) return *found;
 
     int width = 0;
     int height = 0;
     int sourceChannels = 0;
     if (!stbi_info(filename.c_str(), &width, &height, &sourceChannels)) {
-      throw std::runtime_error("cannot inspect render3d texture '" + filename + "': " + stbi_failure_reason());
+      throw std::runtime_error("cannot inspect render3d texture '" + filename + "': " +
+                               stbi_failure_reason());
     }
     if (width <= 0 || height <= 0) {
       throw std::runtime_error("render3d texture has invalid dimensions: " + filename);
     }
-    graphics::checkTransferExtent({static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height)});
-
+    graphics::checkTransferExtent({static_cast<std::uint32_t>(width),
+                                    static_cast<std::uint32_t>(height)});
     int decodedWidth = 0;
     int decodedHeight = 0;
-    stbi_uc* pixels = stbi_load(filename.c_str(), &decodedWidth, &decodedHeight, &sourceChannels, STBI_rgb_alpha);
+    stbi_uc* pixels = stbi_load(filename.c_str(), &decodedWidth, &decodedHeight,
+                                &sourceChannels, STBI_rgb_alpha);
     if (!pixels) {
-      throw std::runtime_error("cannot load render3d texture '" + filename + "': " + stbi_failure_reason());
+      throw std::runtime_error("cannot load render3d texture '" + filename + "': " +
+                               stbi_failure_reason());
     }
     const auto releasePixels = std::unique_ptr<stbi_uc, decltype(&stbi_image_free)>(pixels, stbi_image_free);
     if (decodedWidth != width || decodedHeight != height) {
       throw std::runtime_error("render3d texture dimensions changed while loading: " + filename);
     }
+    return upload(imageKey, filename, static_cast<std::uint32_t>(width),
+                  static_cast<std::uint32_t>(height), pixels, srgb);
+  }
 
-    const auto texWidth = static_cast<std::uint32_t>(width);
-    const auto texHeight = static_cast<std::uint32_t>(height);
-    const std::uint32_t mipLevels = lvk::calcNumMipLevels(texWidth, texHeight);
-    lvk::Result result;
-    auto texture = context.createTexture({
-        .type = lvk::TextureType_2D,
-        .format = srgb ? lvk::Format_RGBA_SRGB8 : lvk::Format_RGBA_UN8,
-        .dimensions = {texWidth, texHeight, 1},
-        .usage = lvk::TextureUsageBits_Sampled,
-        .numMipLevels = mipLevels,
-        .data = pixels,
-        .dataNumMipLevels = 1,
-        .generateMipmaps = mipLevels > 1,
-        .debugName = filename.c_str()}, filename.c_str(), &result);
-    requireResult(result, "LVK create material texture");
-    if (!texture.valid()) {
-      throw std::runtime_error("LVK returned an invalid texture for: " + filename);
-    }
-    if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
-      std::uint64_t estimatedBytes = 0;
-      std::uint32_t mipWidth = texWidth;
-      std::uint32_t mipHeight = texHeight;
-      for (std::uint32_t level = 0; level < mipLevels; ++level) {
-        estimatedBytes += static_cast<std::uint64_t>(mipWidth) * mipHeight * 4;
-        mipWidth = std::max(1u, mipWidth / 2);
-        mipHeight = std::max(1u, mipHeight / 2);
-      }
-      recorder->trackAllocation(std::string("render3d-texture:") + key, estimatedBytes);
-    }
-    const std::uint32_t index = texture.index();
-    textureCache.emplace(key, std::move(texture));
-    return index;
+  static std::string meshResourceKey(const std::shared_ptr<const MeshData>& mesh) {
+    if (!mesh) throw std::invalid_argument("renderable scene object has no mesh");
+    return importedResourceKey("mesh", mesh->assetId, mesh->generation, mesh->meshIndex, mesh.get());
+  }
+
+  static std::string materialResourceKey(const std::shared_ptr<const Material>& material) {
+    if (!material) throw std::invalid_argument("renderable mesh has no material");
+    return importedResourceKey("material", material->assetId, material->generation,
+                               material->materialIndex, material.get());
   }
 
   MeshGpu& meshFor(const std::shared_ptr<const MeshData>& mesh) {
-    const auto found = meshes.find(mesh.get());
-    if (found != meshes.end()) {
-      return found->second;
-    }
     if (!mesh || mesh->vertices.empty() || mesh->indices.empty() || mesh->indices.size() % 3 != 0) {
       throw std::invalid_argument("renderable mesh must have vertices and a non-empty triangle index list");
+    }
+    const std::string key = meshResourceKey(mesh);
+    if (const auto found = meshes.find(key); found != meshes.end()) {
+      rememberOwner(found->second.owners, mesh);
+      ++cacheHits;
+      return found->second;
     }
     if (mesh->indices.size() > std::numeric_limits<std::uint32_t>::max()) {
       throw std::invalid_argument("renderable mesh has too many indices");
@@ -760,39 +952,233 @@ struct Renderer::Impl final {
     if (!indices.valid()) {
       throw std::runtime_error("LVK returned an invalid mesh index buffer");
     }
-    if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
-      const std::string key = "render3d-mesh:" +
-          std::to_string(reinterpret_cast<std::uintptr_t>(mesh.get()));
-      recorder->trackAllocation(key + ":vertices", mesh->vertices.size() * sizeof(Vertex));
-      recorder->trackAllocation(key + ":indices", mesh->indices.size() * sizeof(std::uint32_t));
+    MeshGpu gpu;
+    gpu.key = key;
+    gpu.allocationKey = "render3d-mesh:" + key;
+    gpu.vertices = std::move(vertices);
+    gpu.indices = std::move(indices);
+    gpu.indexCount = static_cast<std::uint32_t>(mesh->indices.size());
+    gpu.owners.emplace_back(mesh);
+    const auto [entry, inserted] = meshes.emplace(key, std::move(gpu));
+    if (inserted) {
+      if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
+        recorder->trackAllocation(entry->second.allocationKey + ":vertices",
+                                  mesh->vertices.size() * sizeof(Vertex));
+        recorder->trackAllocation(entry->second.allocationKey + ":indices",
+                                  mesh->indices.size() * sizeof(std::uint32_t));
+      }
+      ++meshUploads;
+    } else {
+      rememberOwner(entry->second.owners, mesh);
+      ++cacheHits;
     }
-    MeshGpu gpu{mesh, std::move(vertices), std::move(indices), static_cast<std::uint32_t>(mesh->indices.size())};
-    return meshes.emplace(mesh.get(), std::move(gpu)).first->second;
+    return entry->second;
   }
 
   MaterialGpu& materialFor(const std::shared_ptr<const Material>& material) {
-    if (!material) {
-      throw std::invalid_argument("renderable mesh has no material");
-    }
-    const auto found = materials.find(material.get());
-    if (found != materials.end()) {
+    if (!material) throw std::invalid_argument("renderable mesh has no material");
+    const std::string key = materialResourceKey(material);
+    if (const auto found = materials.find(key); found != materials.end()) {
+      rememberOwner(found->second.owners, material);
+      const auto rememberDecodedImage = [&](const std::shared_ptr<const ImageData>& image) {
+        if (!image) return;
+        const auto texture = textureCache.find(imageResourceKey(image));
+        if (texture != textureCache.end()) rememberOwner(texture->second.imageOwners, image);
+      };
+      rememberDecodedImage(material->baseColorImage);
+      rememberDecodedImage(material->metallicRoughnessImage);
+      rememberDecodedImage(material->normalImage);
+      rememberDecodedImage(material->emissiveImage);
+      rememberDecodedImage(material->occlusionImage);
+      for (const std::string& imageKey : found->second.imageKeys) {
+        if (const auto image = textureCache.find(imageKey); image != textureCache.end()) {
+          rememberOwner(image->second.materialOwners, material);
+        }
+      }
+      ++cacheHits;
       return found->second;
     }
     if (!std::isfinite(material->metallic) || !std::isfinite(material->roughness) ||
         !std::isfinite(material->normalScale) || !std::isfinite(material->occlusionStrength) ||
+        !std::isfinite(material->emissiveStrength) || material->emissiveStrength < 0.0f ||
         !finiteVec3(material->emissive) || !std::isfinite(material->baseColor.r) ||
         !std::isfinite(material->baseColor.g) || !std::isfinite(material->baseColor.b) ||
         !std::isfinite(material->baseColor.a)) {
-      throw std::invalid_argument("material factors must be finite");
+      throw std::invalid_argument("material factors must be finite and emissive strength non-negative");
     }
     MaterialGpu gpu;
-    gpu.source = material;
-    gpu.baseColorTexture = textureIndex(material->baseColorTexture, true);
-    gpu.metallicRoughnessTexture = textureIndex(material->metallicRoughnessTexture, false);
-    gpu.normalTexture = textureIndex(material->normalTexture, false);
-    gpu.emissiveTexture = textureIndex(material->emissiveTexture, true);
-    gpu.occlusionTexture = textureIndex(material->occlusionTexture, false);
-    return materials.emplace(material.get(), std::move(gpu)).first->second;
+    gpu.key = key;
+    gpu.owners.emplace_back(material);
+    const auto bindTexture = [&](const std::shared_ptr<const ImageData>& image,
+                                 const std::filesystem::path& path, bool srgb) {
+      std::string imageKey;
+      const std::uint32_t index = textureIndex(image, path, srgb, material, imageKey);
+      if (!imageKey.empty()) gpu.imageKeys.push_back(std::move(imageKey));
+      return index;
+    };
+    gpu.baseColorTexture = bindTexture(material->baseColorImage, material->baseColorTexture, true);
+    gpu.metallicRoughnessTexture =
+        bindTexture(material->metallicRoughnessImage, material->metallicRoughnessTexture, false);
+    gpu.normalTexture = bindTexture(material->normalImage, material->normalTexture, false);
+    gpu.emissiveTexture = bindTexture(material->emissiveImage, material->emissiveTexture, true);
+    gpu.occlusionTexture = bindTexture(material->occlusionImage, material->occlusionTexture, false);
+    std::sort(gpu.imageKeys.begin(), gpu.imageKeys.end());
+    gpu.imageKeys.erase(std::unique(gpu.imageKeys.begin(), gpu.imageKeys.end()), gpu.imageKeys.end());
+    for (const std::string& imageKey : gpu.imageKeys) {
+      if (const auto image = textureCache.find(imageKey); image != textureCache.end()) {
+        rememberOwner(image->second.materialOwners, material);
+      }
+    }
+    const auto [entry, inserted] = materials.emplace(key, std::move(gpu));
+    if (inserted) {
+      ++materialUploads;
+    } else {
+      rememberOwner(entry->second.owners, material);
+      for (const std::string& imageKey : entry->second.imageKeys) {
+        if (const auto image = textureCache.find(imageKey); image != textureCache.end()) {
+          rememberOwner(image->second.materialOwners, material);
+        }
+      }
+      ++cacheHits;
+    }
+    return entry->second;
+  }
+  void prepareScene(const Scene& scene) {
+    (void)objectBufferCapacityForCount(scene.objects.size());
+    pruneCompletedResources();
+
+    std::unordered_set<std::string> oldMeshes;
+    std::unordered_set<std::string> oldMaterials;
+    std::unordered_set<std::string> oldTextures;
+    oldMeshes.reserve(meshes.size());
+    oldMaterials.reserve(materials.size());
+    oldTextures.reserve(textureCache.size());
+    for (const auto& [key, value] : meshes) {
+      (void)value;
+      oldMeshes.insert(key);
+    }
+    for (const auto& [key, value] : materials) {
+      (void)value;
+      oldMaterials.insert(key);
+    }
+    for (const auto& [key, value] : textureCache) {
+      (void)value;
+      oldTextures.insert(key);
+    }
+
+    try {
+      for (const SceneObject& object : scene.objects) {
+        meshFor(object.mesh);
+        materialFor(object.material);
+        const float determinant = glm::determinant(object.transform);
+        if (!std::isfinite(determinant) || std::abs(determinant) < 1e-8f) {
+          throw std::invalid_argument("scene object transform must be finite and invertible");
+        }
+      }
+    } catch (...) {
+      auto* recorder = graphics::detail::DeviceAccess::recorder(device);
+      for (auto it = textureCache.begin(); it != textureCache.end();) {
+        if (oldTextures.contains(it->first)) {
+          ++it;
+          continue;
+        }
+        if (recorder && !it->second.allocationKey.empty()) {
+          recorder->releaseAllocation(it->second.allocationKey);
+        }
+        it = textureCache.erase(it);
+      }
+      for (auto it = materials.begin(); it != materials.end();) {
+        if (oldMaterials.contains(it->first)) {
+          ++it;
+          continue;
+        }
+        it = materials.erase(it);
+      }
+      for (auto it = meshes.begin(); it != meshes.end();) {
+        if (oldMeshes.contains(it->first)) {
+          ++it;
+          continue;
+        }
+        if (recorder && !it->second.allocationKey.empty()) {
+          recorder->releaseAllocation(it->second.allocationKey + ":vertices");
+          recorder->releaseAllocation(it->second.allocationKey + ":indices");
+        }
+        it = meshes.erase(it);
+      }
+      pruneCompletedResources();
+      throw;
+    }
+    pruneCompletedResources();
+  }
+
+  void pruneCompletedResources() {
+    const auto meshInFlight = [&](const std::string& key) {
+      for (const FrameSlot& slot : frameSlots) {
+        if (!slot.pending.empty() && slot.retainedMeshKeys.contains(key)) return true;
+      }
+      return false;
+    };
+    const auto materialInFlight = [&](const std::string& key) {
+      for (const FrameSlot& slot : frameSlots) {
+        if (!slot.pending.empty() && slot.retainedMaterialKeys.contains(key)) return true;
+      }
+      return false;
+    };
+    const auto imageInFlight = [&](const std::string& key) {
+      for (const FrameSlot& slot : frameSlots) {
+        if (!slot.pending.empty() && slot.retainedImageKeys.contains(key)) return true;
+      }
+      return false;
+    };
+
+    auto* recorder = graphics::detail::DeviceAccess::recorder(device);
+    for (auto it = materials.begin(); it != materials.end();) {
+      if (hasLiveOwner(it->second.owners) || materialInFlight(it->first)) {
+        ++it;
+      } else {
+        it = materials.erase(it);
+      }
+    }
+    for (auto it = textureCache.begin(); it != textureCache.end();) {
+      const bool externallyOwned = hasLiveOwner(it->second.imageOwners) ||
+                                   hasLiveOwner(it->second.materialOwners);
+      if (externallyOwned || imageInFlight(it->first)) {
+        ++it;
+      } else {
+        if (recorder && !it->second.allocationKey.empty()) {
+          recorder->releaseAllocation(it->second.allocationKey);
+        }
+        it = textureCache.erase(it);
+      }
+    }
+    for (auto it = meshes.begin(); it != meshes.end();) {
+      if (hasLiveOwner(it->second.owners) || meshInFlight(it->first)) {
+        ++it;
+      } else {
+        if (recorder && !it->second.allocationKey.empty()) {
+          recorder->releaseAllocation(it->second.allocationKey + ":vertices");
+          recorder->releaseAllocation(it->second.allocationKey + ":indices");
+        }
+        it = meshes.erase(it);
+      }
+    }
+  }
+
+  void collectGarbage() {
+    for (FrameSlot& slot : frameSlots) waitForSlot(slot);
+    pruneCompletedResources();
+    device.collectGarbage();
+  }
+
+  CacheStats cacheStats() const noexcept {
+    return {
+        .cachedMeshes = meshes.size(),
+        .cachedMaterials = materials.size(),
+        .cachedImages = textureCache.size(),
+        .meshUploads = meshUploads,
+        .materialUploads = materialUploads,
+        .imageUploads = imageUploads,
+        .cacheHits = cacheHits};
   }
 
   glm::mat4 lightViewProjection(const Scene& scene) const {
@@ -965,8 +1351,14 @@ struct Renderer::Impl final {
     std::vector<ObjectGpu> objects;
     objects.reserve(scene.objects.size());
     for (const SceneObject& object : scene.objects) {
-      meshFor(object.mesh);
-      const MaterialGpu& material = materialFor(object.material);
+      const MeshGpu& cachedMesh = meshFor(object.mesh);
+      const MaterialGpu& cachedMaterial = materialFor(object.material);
+      slot.retainedMeshKeys.insert(cachedMesh.key);
+      slot.retainedMaterialKeys.insert(cachedMaterial.key);
+      for (const std::string& imageKey : cachedMaterial.imageKeys) {
+        slot.retainedImageKeys.insert(imageKey);
+      }
+      const Material& material = *object.material;
       const float determinant = glm::determinant(object.transform);
       if (!std::isfinite(determinant) || std::abs(determinant) < 1e-8f) {
         throw std::invalid_argument("scene object transform must be finite and invertible");
@@ -974,15 +1366,16 @@ struct Renderer::Impl final {
       ObjectGpu gpu;
       gpu.model = object.transform;
       gpu.normalMatrix = glm::transpose(glm::inverse(object.transform));
-      gpu.baseColor = material.source->baseColor;
-      gpu.materialFactors = glm::vec4(material.source->metallic, material.source->roughness,
-                                     material.source->normalScale, material.source->occlusionStrength);
-      gpu.emissive = glm::vec4(material.source->emissive, 1.0f);
-      gpu.textureIds = glm::uvec4(material.baseColorTexture,
-                                  material.metallicRoughnessTexture,
-                                  material.normalTexture,
-                                  material.emissiveTexture);
-      gpu.extraTextureIds = glm::uvec4(material.occlusionTexture, kNoTexture, kNoTexture, kNoTexture);
+      gpu.baseColor = material.baseColor;
+      gpu.materialFactors = glm::vec4(material.metallic, material.roughness,
+                                     material.normalScale, material.occlusionStrength);
+      gpu.emissive = glm::vec4(material.emissive * material.emissiveStrength, 1.0f);
+      gpu.textureIds = glm::uvec4(cachedMaterial.baseColorTexture,
+                                  cachedMaterial.metallicRoughnessTexture,
+                                  cachedMaterial.normalTexture,
+                                  cachedMaterial.emissiveTexture);
+      gpu.extraTextureIds = glm::uvec4(cachedMaterial.occlusionTexture,
+                                      kNoTexture, kNoTexture, kNoTexture);
       objects.push_back(gpu);
     }
     if (!objects.empty()) {
@@ -991,11 +1384,18 @@ struct Renderer::Impl final {
     }
   }
 
-  void drawMeshes(lvk::ICommandBuffer& commands, const Scene& scene, FrameSlot& slot) {
+  void drawMeshes(lvk::ICommandBuffer& commands, const Scene& scene, FrameSlot& slot,
+                  const RasterPipelines& pipelines) {
     const std::uint64_t frameAddress = context.gpuAddress(slot.frameBuffer);
     for (std::size_t i = 0; i < scene.objects.size(); ++i) {
-      const MeshGpu& mesh = meshes.at(scene.objects[i].mesh.get());
+      const SceneObject& object = scene.objects[i];
+      const MeshGpu& mesh = meshes.at(meshResourceKey(object.mesh));
       const std::uint64_t objectAddress = context.gpuAddress(slot.objectBuffer, i * sizeof(ObjectGpu));
+      const bool mirrored = glm::determinant(object.transform) < 0.0f;
+      const auto& pipeline = object.material->doubleSided
+                                 ? pipelines.doubleSided
+                                 : (mirrored ? pipelines.singleSidedMirrored : pipelines.singleSidedCCW);
+      commands.cmdBindRenderPipeline(pipeline);
       commands.cmdBindVertexBuffer(0, mesh.vertices);
       commands.cmdBindIndexBuffer(mesh.indices, lvk::IndexFormat_UI32);
       commands.cmdPushConstants(ScenePushConstants{frameAddress, objectAddress});
@@ -1033,12 +1433,12 @@ struct Renderer::Impl final {
     commands.cmdBeginRendering(pass, framebuffer);
     commands.cmdBindViewport(viewport({size, size}));
     commands.cmdBindScissorRect({0, 0, size, size});
-    commands.cmdBindRenderPipeline(shadowPipeline);
+    commands.cmdBindRenderPipeline(shadowPipelines.doubleSided);
     commands.cmdBindDepthState({.compareOp = lvk::CompareOp_Less, .isDepthWriteEnabled = true});
     commands.cmdSetDepthBiasEnable(true);
     commands.cmdSetDepthBias(1.25f, 1.75f, 0.0f);
 
-    drawMeshes(commands, scene, *slot);
+    drawMeshes(commands, scene, *slot, shadowPipelines);
     commands.cmdSetDepthBiasEnable(false);
     commands.cmdEndRendering();
     commands.cmdTransitionToShaderReadOnly({shadowTarget}, lvk::Stage_Frag);
@@ -1066,9 +1466,9 @@ struct Renderer::Impl final {
     commands.cmdBeginRendering(pass, framebuffer);
     commands.cmdBindViewport(viewport(extent));
     commands.cmdBindScissorRect({0, 0, extent.width, extent.height});
-    commands.cmdBindRenderPipeline(legacyScenePipeline);
+    commands.cmdBindRenderPipeline(legacyScenePipelines.doubleSided);
     commands.cmdBindDepthState({.compareOp = lvk::CompareOp_Less, .isDepthWriteEnabled = true});
-    drawMeshes(commands, scene, slot);
+    drawMeshes(commands, scene, slot, legacyScenePipelines);
     commands.cmdEndRendering();
     if (auto* recorder = graphics::detail::DeviceAccess::recorder(device)) {
       recorder->gpuEnd(commands, metrics::GpuStage::Scene);
@@ -1090,9 +1490,9 @@ struct Renderer::Impl final {
     commands.cmdBeginRendering(pass, framebuffer);
     commands.cmdBindViewport(viewport(extent));
     commands.cmdBindScissorRect({0, 0, extent.width, extent.height});
-    commands.cmdBindRenderPipeline(prepassPipeline);
+    commands.cmdBindRenderPipeline(prepassPipelines.doubleSided);
     commands.cmdBindDepthState({.compareOp = lvk::CompareOp_Less, .isDepthWriteEnabled = true});
-    drawMeshes(commands, scene, slot);
+    drawMeshes(commands, scene, slot, prepassPipelines);
     commands.cmdEndRendering();
   }
 
@@ -1152,10 +1552,10 @@ struct Renderer::Impl final {
       }
     }
     if (!scene.objects.empty()) {
-      commands.cmdBindRenderPipeline(scenePipeline);
+      commands.cmdBindRenderPipeline(scenePipelines.doubleSided);
       commands.cmdBindDepthState({.compareOp = depthPrepass ? lvk::CompareOp_LessEqual : lvk::CompareOp_Less,
                                   .isDepthWriteEnabled = !depthPrepass});
-      drawMeshes(commands, scene, slot);
+      drawMeshes(commands, scene, slot, scenePipelines);
     }
     commands.cmdEndRendering();
   }
@@ -1380,7 +1780,9 @@ struct Renderer::Impl final {
     const bool measureSubmit = recorder != nullptr && recorder->collectingFrame();
     const auto submitStart = measureSubmit ? std::chrono::steady_clock::now()
                                            : std::chrono::steady_clock::time_point{};
+    slot.retainedObjects = scene.objects;
     slot.pending = context.submit(commands, {});
+    pruneCompletedResources();
     if (measureSubmit) {
       recorder->recordSubmit(std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - submitStart).count());
@@ -1514,7 +1916,9 @@ struct Renderer::Impl final {
     const bool measure = recorder != nullptr && recorder->collectingFrame();
     const auto submitStart = measure ? std::chrono::steady_clock::now()
                                      : std::chrono::steady_clock::time_point{};
+    slot.retainedObjects = scene.objects;
     slot.pending = context.submit(commands, {});
+    pruneCompletedResources();
     if (measure) {
       recorder->recordSubmit(std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - submitStart).count());
@@ -1523,6 +1927,7 @@ struct Renderer::Impl final {
 
   graphics::Device& device;
   lvk::IContext& context;
+  std::size_t maxStorageBufferRange = 0;
   lvk::Holder<lvk::ShaderModuleHandle> sceneVertex;
   lvk::Holder<lvk::ShaderModuleHandle> sceneFragment;
   lvk::Holder<lvk::ShaderModuleHandle> shadowVertex;
@@ -1535,10 +1940,10 @@ struct Renderer::Impl final {
   lvk::Holder<lvk::ShaderModuleHandle> aoDenoiseFragment;
   lvk::Holder<lvk::ShaderModuleHandle> scatterFragment;
   lvk::Holder<lvk::ShaderModuleHandle> scatterCompositeFragment;
-  lvk::Holder<lvk::RenderPipelineHandle> scenePipeline;
-  lvk::Holder<lvk::RenderPipelineHandle> legacyScenePipeline;
-  lvk::Holder<lvk::RenderPipelineHandle> shadowPipeline;
-  lvk::Holder<lvk::RenderPipelineHandle> prepassPipeline;
+  RasterPipelines scenePipelines;
+  RasterPipelines legacyScenePipelines;
+  RasterPipelines shadowPipelines;
+  RasterPipelines prepassPipelines;
   lvk::Holder<lvk::RenderPipelineHandle> skyPipeline;
   lvk::Holder<lvk::RenderPipelineHandle> legacySkyPipeline;
   lvk::Holder<lvk::RenderPipelineHandle> aoPipeline;
@@ -1552,18 +1957,34 @@ struct Renderer::Impl final {
   std::optional<std::uint64_t> environmentFingerprint;
   std::uint64_t iblAllocationSerial = 0;
   std::uint64_t renderSerial = 0;
+  std::uint64_t meshUploads = 0;
+  std::uint64_t materialUploads = 0;
+  std::uint64_t imageUploads = 0;
+  std::uint64_t cacheHits = 0;
   std::optional<std::uint32_t> lastRenderedSlot;
   std::string lastLinearName;
   core::Extent2D lastLinearExtent{};
-  std::unordered_map<const MeshData*, MeshGpu> meshes;
-  std::unordered_map<const Material*, MaterialGpu> materials;
-  std::unordered_map<std::string, lvk::Holder<lvk::TextureHandle>> textureCache;
+  std::unordered_map<std::string, MeshGpu> meshes;
+  std::unordered_map<std::string, MaterialGpu> materials;
+  std::unordered_map<std::string, TextureGpu> textureCache;
   RenderSettings renderSettings{};
   std::string graphDump;
 };
 
 Renderer::Renderer(graphics::Device& device) : impl_(std::make_unique<Impl>(device)) {}
 Renderer::~Renderer() = default;
+
+void Renderer::prepareScene(const wyrm::Scene& scene) {
+  impl_->prepareScene(scene);
+}
+
+void Renderer::collectGarbage() {
+  impl_->collectGarbage();
+}
+
+CacheStats Renderer::cacheStats() const noexcept {
+  return impl_->cacheStats();
+}
 void Renderer::renderFrame(const wyrm::Scene& scene) {
   impl_->renderFrame(scene);
 }
