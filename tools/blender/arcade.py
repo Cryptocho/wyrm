@@ -1,7 +1,7 @@
 """Sun Archive · the broken haunches, six piers and eight outlying watchtowers.
 
-Blender 4.5, metres, +Y up. The origin is the plaza centre; the springing
-line is 2.58 m above its paving. Replaces observatory.cpp:251–299 except
+Metres, +Y up. The origin is the plaza centre; the springing line is 2.58 m
+above its paving. Replaces observatory.cpp:251–299 except
 for the standards, and the watchtowers at 339–350 (not the mountains or
 sparks). Dressing's crossbars meet the two collars at 5.70 m.
 """

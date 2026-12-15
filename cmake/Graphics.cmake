@@ -44,12 +44,6 @@ function(wyrm_add_render_module target)
   wyrm_enable_warnings(${target})
 endfunction()
 
-function(wyrm_add_render_test target)
-  target_compile_features(${target} PRIVATE cxx_std_20)
-  wyrm_add_lvk_access(${target})
-  wyrm_enable_warnings(${target})
-endfunction()
-
 function(wyrm_compile_slang_shader target source entry stage output_variable)
   if(NOT TARGET "${target}")
     message(FATAL_ERROR "wyrm_compile_slang_shader requires an existing target: ${target}")
@@ -103,7 +97,6 @@ function(wyrm_compile_slang_shader target source entry stage output_variable)
   target_sources("${target}" ${_target_scope} "${_header}")
   target_compile_definitions("${target}" ${_target_scope}
     "${output_variable}_HEADER=\"${output_variable}.hpp\"")
-  set(${output_variable} "${_output}" PARENT_SCOPE)
 endfunction()
 
 add_library(wyrm_graphics STATIC

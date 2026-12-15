@@ -64,7 +64,8 @@ int main(int argc, char** argv) try {
   if (options.cameraExplicit || options.playPath)
     wyrm::examples::applyCamera(scene, wyrm::examples::cameraAt(options.camera, options.frame));
 
-  auto window = wyrm::platform::Window({.extent = {options.width, options.height}});
+  auto window = wyrm::platform::Window(
+      {.extent = {options.width, options.height}, .title = "Wyrm — The Sun Archive"});
   const auto extensions = window.requiredVulkanInstanceExtensions();
   wyrm::graphics::Device device({.extent = window.framebufferExtent(), .enableValidation = options.validation,
                                  .instanceExtensions = extensions, .framesInFlight = 2,

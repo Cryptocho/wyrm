@@ -548,8 +548,9 @@ void run(const char* texturePath, bool validation) {
   nearMaterial->baseColorTexture = texturePath;
   auto farMaterial = std::make_shared<Material>();
   farMaterial->baseColor = {1, 0, 0, 1};
-  scene.objects = {{mesh, nearMaterial, glm::translate(glm::mat4(1), {0.5f, 0.5f, -2.0f})},
-                   {mesh, farMaterial, glm::scale(glm::translate(glm::mat4(1), {0, 0, -4}), glm::vec3(3))}};
+  scene.objects = {{mesh, nearMaterial, glm::translate(glm::mat4(1), {0.5f, 0.5f, -2.0f}), "near-textured"},
+                   {mesh, farMaterial,
+                    glm::scale(glm::translate(glm::mat4(1), {0, 0, -4}), glm::vec3(3)), "far-red"}};
   for (int order = 0; order < 2; ++order) {
     renderer.renderFrame(scene);
     const auto pixels = renderer.readLinear();
@@ -562,6 +563,32 @@ void run(const char* texturePath, bool validation) {
     require(glm::length(glm::vec3(pixels[0])) < 0.01f, "scene background must remain clear outside its geometry");
     std::reverse(scene.objects.begin(), scene.objects.end());
   }
+
+  // Keep the old GPU texture/material holders around, but release every CPU
+  // reference before constructing a new material that uses this unchanged path.
+  renderer.renderFrame(scene);
+  renderer.renderFrame(scene);
+  const std::weak_ptr<Material> oldMaterialOwner = nearMaterial;
+  const Material* oldMaterial = nearMaterial.get();
+  auto nearObject = std::find_if(scene.objects.begin(), scene.objects.end(),
+                                 [oldMaterial](const SceneObject& object) {
+                                   return object.material.get() == oldMaterial;
+                                 });
+  require(nearObject != scene.objects.end(), "texture refresh fixture must retain its near object");
+  nearObject->material.reset();
+  nearMaterial.reset();
+  require(oldMaterialOwner.expired(), "old CPU material must be fully released before reusing its texture path");
+  device.clear({0, 0, 255, 255});
+  device.savePng(texturePath);
+  device.clear({0, 0, 0, 255});
+  nearMaterial = std::make_shared<Material>();
+  nearMaterial->baseColorTexture = texturePath;
+  nearObject->material = nearMaterial;
+  renderer.renderFrame(scene);
+  const auto refreshedTexture = renderer.readLinear();
+  const glm::vec4 refreshedNear = refreshedTexture[24U * 96U + 60U];
+  require(refreshedNear.b > 0.8f && refreshedNear.r < 0.05f && refreshedNear.g < 0.05f,
+          "a fresh CPU material must reload changed PNG contents at the same path");
 
   // The near quad casts onto the far quad at (-1.5, 0.5, -4), outside
   // its silhouette from the camera. Compare the same receiver with no caster.
@@ -612,6 +639,41 @@ void run(const char* texturePath, bool validation) {
   const glm::vec3 noHaloOccluded = glm::vec3(renderer.readLinear()[48U * 96U + 48U]);
   require(glm::length(haloOccluded - noHaloOccluded) < 0.01f,
           "foreground opaque geometry must block the point halo");
+
+  // Exercise cache retirement on a cheap, stable scene without explicit cache
+  // collection or scene preparation.
+  haloScene.objects.clear();
+  blackMaterial.reset();
+  scene.objects.clear();
+  farMaterial.reset();
+  scene.objects.push_back(
+      {mesh, nearMaterial, glm::translate(glm::mat4(1.0f), {0, 0, -2}), "cache-stable"});
+  scene.lighting.ambientColor = glm::vec3(0.0f);
+  scene.lighting.directional.intensity = 0.0f;
+  frameSettings.pointGlow = false;
+  renderer.setSettings(frameSettings);
+  device.resize({16, 16});
+  renderer.renderFrame(scene);
+
+  auto retiredMesh = std::make_shared<MeshData>(*mesh);
+  auto retiredMaterial = std::make_shared<Material>();
+  retiredMaterial->baseColor = {0, 0, 0, 1};
+  retiredMaterial->emissive = {0.2f, 0.1f, 0.05f};
+  wyrm::Scene prewarmedScene = scene;
+  prewarmedScene.objects.push_back(
+      {retiredMesh, retiredMaterial, glm::translate(glm::mat4(1.0f), {0, 0, -1.5f}), "retired"});
+  renderer.renderFrame(prewarmedScene);
+  prewarmedScene.objects.pop_back();
+  renderer.renderFrame(scene);
+  retiredMaterial.reset();
+  retiredMesh.reset();
+
+  for (int frame = 0; frame < 64; ++frame) {
+    renderer.renderFrame(scene);
+  }
+  const auto settled = renderer.cacheStats();
+  require(settled.cachedMeshes == 1 && settled.cachedMaterials == 1,
+          "unreferenced warmed resources must retire during steady frames without explicit collection");
 }
 
 }  // namespace

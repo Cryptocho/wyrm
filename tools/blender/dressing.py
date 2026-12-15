@@ -2,7 +2,7 @@
 
 In plaza metres, +Y up. The fixtures pivot at the bar centre / foot respectively.
 The lamps have no light nodes: the two amber vessels enclose the original point
-lights. Embers also remain in the C++ scene. Built by export.py in Blender 4.5.
+lights. Embers also remain in the C++ scene. Built by export.py with Blender.
 """
 from math import ceil, cos, exp, hypot, pi, sin, tau
 from random import Random

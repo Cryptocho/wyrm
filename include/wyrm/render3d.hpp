@@ -4,10 +4,12 @@
 #include <glm/gtc/constants.hpp>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace wyrm::render3d {
@@ -20,25 +22,32 @@ struct Vertex final {
   glm::vec4 tangent{};
 };
 
+struct ImportedId final {
+  // Clear this identity before mutating an editable copy of an imported resource.
+  std::size_t content = 0;
+  std::size_t byteSize = 0;
+  std::uint32_t index = 0;
+  bool operator==(const ImportedId&) const = default;
+};
+
 struct MeshData final {
   std::vector<Vertex> vertices;
   std::vector<std::uint32_t> indices;
-  // Stable imported-resource identity; empty values use pointer-identity caching.
-  std::string assetId;
-  std::uint64_t generation = 0;
-  std::uint32_t meshIndex = 0;
+  ImportedId imported{};
 };
 
 enum class ImageColorSpace : std::uint8_t { Linear, SRGB };
+
+struct ImageData;
+using TextureSource = std::variant<std::monostate, std::filesystem::path,
+                                   std::shared_ptr<const ImageData>>;
 
 // Immutable decoded RGBA8 source pixels. Embedded GLB images never require a runtime disk lookup.
 struct ImageData final {
   std::uint32_t width = 0;
   std::uint32_t height = 0;
   std::vector<std::uint8_t> rgba8;
-  std::string assetId;
-  std::uint64_t generation = 0;
-  std::uint32_t imageIndex = 0;
+  ImportedId imported{};
   ImageColorSpace colorSpace = ImageColorSpace::Linear;
 };
 
@@ -48,23 +57,15 @@ struct Material final {
   float metallic = 0.0f;
   float roughness = 0.7f;
   glm::vec3 emissive{0.0f};
-  std::filesystem::path baseColorTexture;
-  std::filesystem::path metallicRoughnessTexture;  // glTF channels: G=roughness, B=metallic.
-  std::filesystem::path normalTexture;
-  std::filesystem::path emissiveTexture;
+  TextureSource baseColorTexture;
+  TextureSource metallicRoughnessTexture;  // glTF channels: G=roughness, B=metallic.
+  TextureSource normalTexture;
+  TextureSource emissiveTexture;
   float normalScale = 1.0f;
   float occlusionStrength = 1.0f;
-  std::filesystem::path occlusionTexture;
+  TextureSource occlusionTexture;
   float emissiveStrength = 1.0f;
-  std::shared_ptr<const ImageData> baseColorImage;
-  std::shared_ptr<const ImageData> metallicRoughnessImage;
-  std::shared_ptr<const ImageData> normalImage;
-  std::shared_ptr<const ImageData> emissiveImage;
-  std::shared_ptr<const ImageData> occlusionImage;
-  // Stable imported-resource identity; empty values use pointer-identity caching.
-  std::string assetId;
-  std::uint64_t generation = 0;
-  std::uint32_t materialIndex = 0;
+  ImportedId imported{};
   bool doubleSided = true;
 };
 
@@ -202,7 +203,7 @@ struct CacheStats final {
 };
 
 // Device must outlive Renderer. Use both on the same thread. Cached GPU resources
-// use stable asset/generation identity or pointer identity for unlabelled assets.
+// use imported content identity or pointer identity for procedural assets.
 class Renderer final {
  public:
   explicit Renderer(graphics::Device& device);
@@ -216,7 +217,7 @@ class Renderer final {
   // Validate and upload a candidate scene without drawing, submitting, or changing active settings.
   // Applications can commit their scene only after this succeeds; on failure new cache entries roll back.
   void prepareScene(const wyrm::Scene& scene);
-  // Explicitly wait for renderer frame slots, prune unused generations and drain deferred LVK frees.
+  // Explicitly wait for renderer frame slots, prune unused resources and drain deferred LVK frees.
   // This is intended for tests, reload tooling and shutdown, never for each frame.
   void collectGarbage();
   [[nodiscard]] CacheStats cacheStats() const noexcept;
@@ -229,7 +230,7 @@ class Renderer final {
   [[nodiscard]] std::string lastGraph() const;
   // Explicitly waits for and reads the latest submitted frame's GPU pass timings.
   [[nodiscard]] std::vector<PassTiming> lastGpuTimings();
-  // Test-only synchronous pre-exposure/pre-tone-map linear RGBA16F readback.
+  // Optional synchronous pre-exposure/pre-tone-map linear RGBA16F readback.
   // Returns width*height row-major RGBA32F values from resolved HDR (no bloom).
   [[nodiscard]] std::vector<glm::vec4> readLinear();
 

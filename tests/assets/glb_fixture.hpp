@@ -221,7 +221,7 @@ class GlbBuilder final {
     }
 
     std::ostringstream json;
-    json << R"({"asset":{"version":"2.0","generator":"wyrm-asset-regression"},)";
+    json << R"({"asset":{"version":"2.0","generator":"wyrm-asset-test"},)";
     if (kind == FixtureKind::UnsupportedRequired) {
       json << R"("extensionsRequired":["EXT_wyrm_test_required"],)";
     }
@@ -255,7 +255,7 @@ class GlbBuilder final {
            << R"({"bufferView":)" << imageViews_[2] << R"(,"mimeType":"image/png"},)"
            << R"({"bufferView":)" << imageViews_[3] << R"(,"mimeType":"image/jpeg"}],"textures":[)"
            << R"({"source":0},{"source":1},{"source":2},{"source":3}],"materials":[)"
-           << R"({"name":"png-tbn","pbrMetallicRoughness":{"baseColorFactor":[0.9,0.8,0.7,1],"metallicFactor":0.8,"roughnessFactor":0.6,"baseColorTexture":{"index":0},"metallicRoughnessTexture":{"index":1}},"normalTexture":{"index":2,"scale":0.5},"emissiveFactor":[1,1,1],"emissiveTexture":{"index":0}},)"
+           << R"({"name":"png-tbn","pbrMetallicRoughness":{"baseColorFactor":[0.9,0.8,0.7,1],"metallicFactor":0.8,"roughnessFactor":0.6,"baseColorTexture":{"index":0},"metallicRoughnessTexture":{"index":1}},"normalTexture":{"index":2,"scale":0.5},"occlusionTexture":{"index":0},"emissiveFactor":[1,1,1],"emissiveTexture":{"index":0}},)"
            << R"({"name":"jpeg-derived-tbn","pbrMetallicRoughness":{"baseColorFactor":[0.8,0.9,0.7,1],"metallicFactor":0.4,"roughnessFactor":0.75,"baseColorTexture":{"index":3},"metallicRoughnessTexture":{"index":1}},"normalTexture":{"index":2,"scale":1},"emissiveFactor":[1,1,1],"emissiveTexture":{"index":3}}],)"
            << R"("meshes":[{"name":"two-finish-mesh","primitives":[)"
            << R"({"attributes":{"POSITION":)" << positionAccessor << R"(,"NORMAL":)" << extraAccessors_[0]
@@ -268,9 +268,6 @@ class GlbBuilder final {
            << R"(,-0.1,-3],"scale":[-1.25,0.75,1]}],"scenes":[{"nodes":[0]}],"scene":0)";
     } else {
       json << R"("scenes":[{"nodes":[]}],"scene":0)";
-    }
-    if (kind == FixtureKind::MissingTexture) {
-      // Its texture remains a valid texture object pointing at a missing external image URI.
     }
     std::string jsonText = json.str();
     if (kind == FixtureKind::MissingUvBaseColor) {
@@ -351,7 +348,7 @@ class GlbBuilder final {
     const auto position = addAccessor(positions, 5126, "VEC3", 4, "[0,0,0]", "[1,1,1]");
     const auto index = addAccessor(indices, 5123, "SCALAR", 6, {}, {}, 34963);
     std::ostringstream json;
-    json << R"({"asset":{"version":"2.0","generator":"wyrm-asset-regression-hard-edge"},)";
+    json << R"({"asset":{"version":"2.0","generator":"wyrm-asset-test-hard-edge"},)";
     emitBufferData(json, binary_.size(), views_, accessors_);
     json << R"("meshes":[{"name":"hard-edge","primitives":[{"attributes":{"POSITION":)"
          << position << R"(},"indices":)" << index
@@ -373,7 +370,7 @@ class GlbBuilder final {
     }};
     const auto normalImage = addImage(tinyPng(normalPixels));
     std::ostringstream json;
-    json << R"({"asset":{"version":"2.0","generator":"wyrm-asset-regression-mirrored-uv"},)";
+    json << R"({"asset":{"version":"2.0","generator":"wyrm-asset-test-mirrored-uv"},)";
     emitBufferData(json, binary_.size(), views_, accessors_);
     json << R"("images":[{"bufferView":)" << normalImage << R"(,"mimeType":"image/png"}],)"
          << R"("textures":[{"source":0}],"materials":[{"pbrMetallicRoughness":{"baseColorFactor":[1,1,1,1],"metallicFactor":0,"roughnessFactor":1},"normalTexture":{"index":0,"scale":1}}],)"

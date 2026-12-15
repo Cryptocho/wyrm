@@ -5,7 +5,6 @@
 #include <wyrm/graphics/device.hpp>
 #include <wyrm/render3d.hpp>
 
-#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -123,13 +122,12 @@ void requireFixedState(const wyrm::Scene& scene, const wyrm::render3d::Camera& c
                        const wyrm::render3d::Lighting& lighting,
                        const wyrm::render3d::SkySettings& sky,
                        const wyrm::render3d::Renderer& renderer,
-                       const wyrm::render3d::RenderSettings& settings,
-                       std::string_view stage) {
-  require(sameCamera(scene.camera, camera), std::string(stage) + " changed the camera");
+                       const wyrm::render3d::RenderSettings& settings) {
+  require(sameCamera(scene.camera, camera), "component reload changed the camera");
   require(sameLighting(scene.lighting, lighting) && sameSky(scene.sky, sky),
-          std::string(stage) + " changed lighting or sky settings");
+          "component reload changed lighting or sky settings");
   require(sameRenderSettings(renderer.settings(), settings),
-          std::string(stage) + " changed typed renderer settings");
+          "component reload changed typed renderer settings");
 }
 
 std::vector<Pixel> readPixels(const wyrm::graphics::Device& device) {
@@ -153,22 +151,6 @@ struct Counts final {
 Counts counts(const wyrm::render3d::Renderer& renderer, const wyrm::graphics::Device& device) {
   return {renderer.cacheStats(), device.resourceStats()};
 }
-
-struct PeakCounts final {
-  std::uint64_t meshes = 0;
-  std::uint64_t materials = 0;
-  std::uint64_t images = 0;
-  std::uint64_t textures = 0;
-  std::uint64_t buffers = 0;
-
-  void observe(const Counts& value) {
-    meshes = std::max(meshes, value.cache.cachedMeshes);
-    materials = std::max(materials, value.cache.cachedMaterials);
-    images = std::max(images, value.cache.cachedImages);
-    textures = std::max(textures, value.device.textures);
-    buffers = std::max(buffers, value.device.buffers);
-  }
-};
 
 void requireSameSettledCounts(const Counts& baseline, const Counts& settled) {
   require(baseline.cache.cachedMeshes == settled.cache.cachedMeshes &&
@@ -221,9 +203,7 @@ void run(const Options& options) {
   const auto wideFixture = fixtureDirectory / "wide" / "meridian.glb";
   const auto runtimeDirectory = options.scratch / "runtime";
   const auto logicalAssetPath = runtimeDirectory / "meridian.glb";
-  const auto evidenceDirectory = options.scratch / "evidence";
   std::filesystem::create_directories(runtimeDirectory);
-  std::filesystem::create_directories(evidenceDirectory);
   prepareFixtures(options, normalFixture, wideFixture);
   copyFixture(normalFixture, logicalAssetPath);
 
@@ -259,24 +239,19 @@ void run(const Options& options) {
   bool reloaded = wyrm::examples::reloadSceneComponent(setup, renderer, logicalAssetPath, &error);
   require(reloaded,
           error.empty() ? "initial component reload failed" : error);
-  requireFixedState(scene, camera, lighting, sky, renderer, configuredSettings,
-                    "initial component setup");
+  requireFixedState(scene, camera, lighting, sky, renderer, configuredSettings);
   renderer.renderFrame(scene);
   require(!readPixels(device).empty(), "first imported-GLB frame returned no pixels");
-  device.savePng(evidenceDirectory / "initial-meridian.png");
 
   const auto normalPixels = readPixels(device);
-  device.savePng(evidenceDirectory / "normal.png");
 
   copyFixture(wideFixture, logicalAssetPath);
   reloaded = wyrm::examples::reloadSceneComponent(setup, renderer, logicalAssetPath, &error);
   require(reloaded,
           error.empty() ? "wide meridian reload failed" : error);
-  requireFixedState(scene, camera, lighting, sky, renderer, configuredSettings,
-                    "wide component reload");
+  requireFixedState(scene, camera, lighting, sky, renderer, configuredSettings);
   renderer.renderFrame(scene);
   const auto widePixels = readPixels(device);
-  device.savePng(evidenceDirectory / "wide.png");
   const auto visualDelta = changedPixelCount(normalPixels, widePixels);
   require(visualDelta > 0, "normal and wide GLB variants rendered identical pixels");
 
@@ -290,8 +265,6 @@ void run(const Options& options) {
   device.collectGarbage();
   const Counts baseline = counts(renderer, device);
 
-  PeakCounts peak;
-  peak.observe(baseline);
   constexpr std::size_t reloadCount = 24;
   for (std::size_t i = 0; i < reloadCount; ++i) {
     copyFixture(i % 2 == 0 ? wideFixture : normalFixture, logicalAssetPath);
@@ -299,24 +272,14 @@ void run(const Options& options) {
     reloaded = wyrm::examples::reloadSceneComponent(setup, renderer, logicalAssetPath, &error);
     require(reloaded,
             error.empty() ? "alternating GLB hot replacement failed" : error);
-    requireFixedState(scene, camera, lighting, sky, renderer, configuredSettings,
-                      "alternating component reload");
-    peak.observe(counts(renderer, device));
+    requireFixedState(scene, camera, lighting, sky, renderer, configuredSettings);
     renderer.renderFrame(scene);
-    peak.observe(counts(renderer, device));
     renderer.renderFrame(scene);
-    peak.observe(counts(renderer, device));
   }
   renderer.collectGarbage();
   device.collectGarbage();
   const Counts settled = counts(renderer, device);
   requireSameSettledCounts(baseline, settled);
-  std::cout << "reload_peak cached(mesh/material/image)=" << peak.meshes << '/'
-            << peak.materials << '/' << peak.images << " device(texture/buffer)="
-            << peak.textures << '/' << peak.buffers << '\n';
-
-  // A corrupt candidate must not alter either the displayed frame or the live scene;
-  // the same component path must remain retryable once valid bytes return.
   copyFixture(normalFixture, logicalAssetPath);
   error.clear();
   reloaded = wyrm::examples::reloadSceneComponent(setup, renderer, logicalAssetPath, &error);
@@ -342,13 +305,11 @@ void run(const Options& options) {
           "failed replacement changed the active scene object handles");
   require(sameCamera(scene.camera, cameraBeforeFailure),
           "failed replacement changed the active scene camera");
-  requireFixedState(scene, camera, lighting, sky, renderer, configuredSettings,
-                    "failed component reload");
+  requireFixedState(scene, camera, lighting, sky, renderer, configuredSettings);
   require(readPixels(device) == lastGoodPixels,
           "failed reload changed the already rendered frame");
   renderer.renderFrame(scene);
   const auto retainedPixels = readPixels(device);
-  device.savePng(evidenceDirectory / "retained-after-corrupt.png");
   require(retainedPixels == lastGoodPixels, "failed reload did not preserve the last rendered frame");
   objectsBeforeFailure.clear();
 
@@ -357,19 +318,15 @@ void run(const Options& options) {
   reloaded = wyrm::examples::reloadSceneComponent(setup, renderer, logicalAssetPath, &error);
   require(reloaded,
           error.empty() ? "valid replacement did not recover after corruption" : error);
-  requireFixedState(scene, camera, lighting, sky, renderer, configuredSettings,
-                    "post-failure retry");
+  requireFixedState(scene, camera, lighting, sky, renderer, configuredSettings);
   renderer.renderFrame(scene);
   const auto recoveredPixels = readPixels(device);
-  device.savePng(evidenceDirectory / "recovered-wide.png");
   require(changedPixelCount(lastGoodPixels, recoveredPixels) > 0,
           "valid replacement after corruption did not change rendered pixels");
   renderer.collectGarbage();
   device.collectGarbage();
   requireSameSettledCounts(baseline, counts(renderer, device));
 
-  std::cout << "visual_delta_pixels=" << visualDelta << " reload_round_trips=" << reloadCount
-            << " frames_in_flight=2 corrupt_retained_frame=true retry=true\n";
 }
 
 }  // namespace

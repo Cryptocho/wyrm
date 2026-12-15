@@ -10,7 +10,7 @@ namespace wyrm::platform::detail {
 
 enum class TestSurfaceFormat : std::uint8_t { UNorm, SRgb };
 
-struct VulkanPresenterTestAccess final {
+struct PresenterAccess final {
   [[nodiscard]] static std::optional<graphics::Pixel> presentCenterColor(
       VulkanPresenter& presenter, TestSurfaceFormat format, graphics::Pixel color);
 };

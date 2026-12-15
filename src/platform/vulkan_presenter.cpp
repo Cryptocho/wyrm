@@ -14,7 +14,6 @@
 #include <algorithm>
 #include <array>
 #include <limits>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -46,13 +45,38 @@ bool supportsOptimalFormatFeature(VkPhysicalDevice gpu, VkFormat format, VkForma
   return (props.optimalTilingFeatures & feature) == feature;
 }
 
+#ifdef WYRM_WSI_TESTS
 class UnsupportedSurfaceFormat final : public std::runtime_error {
  public:
   using std::runtime_error::runtime_error;
 };
 
-VkSurfaceFormatKHR chooseFormat(VkPhysicalDevice gpu, VkSurfaceKHR surface,
-                                SurfaceFormatPreference preference) {
+bool skipSurfaceFormat(SurfaceFormatPreference preference, bool srgb) noexcept {
+  return (preference == SurfaceFormatPreference::UNorm && srgb) ||
+         (preference == SurfaceFormatPreference::SRgb && !srgb);
+}
+
+[[noreturn]] void failSurfaceFormat(SurfaceFormatPreference preference) {
+  if (preference != SurfaceFormatPreference::Automatic) {
+    throw UnsupportedSurfaceFormat(preference == SurfaceFormatPreference::UNorm
+                                       ? "No compatible UNORM presentation format"
+                                       : "No compatible sRGB presentation format");
+  }
+  throw UnsupportedSurfaceFormat("No compatible 8-bit RGBA/BGRA presentation format");
+}
+#else
+bool skipSurfaceFormat(SurfaceFormatPreference, bool) noexcept {
+  return false;
+}
+
+[[noreturn]] void failSurfaceFormat(SurfaceFormatPreference) {
+  throw std::runtime_error("No compatible 8-bit RGBA/BGRA presentation format");
+}
+#endif
+
+VkSurfaceFormatKHR chooseFormat(
+    VkPhysicalDevice gpu, VkSurfaceKHR surface,
+    [[maybe_unused]] SurfaceFormatPreference preference = SurfaceFormatPreference::Automatic) {
   std::uint32_t count = 0;
   check(vkGetPhysicalDeviceSurfaceFormatsKHR(gpu, surface, &count, nullptr), "Count surface formats");
   std::vector<VkSurfaceFormatKHR> formats(count);
@@ -63,8 +87,7 @@ VkSurfaceFormatKHR chooseFormat(VkPhysicalDevice gpu, VkSurfaceKHR surface,
                                   VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB};
   for (const VkFormat format : candidates) {
     const bool srgb = format == VK_FORMAT_B8G8R8A8_SRGB || format == VK_FORMAT_R8G8B8A8_SRGB;
-    if ((preference == SurfaceFormatPreference::UNorm && srgb) ||
-        (preference == SurfaceFormatPreference::SRgb && !srgb)) continue;
+    if (skipSurfaceFormat(preference, srgb)) continue;
     const auto required = srgb ? VK_FORMAT_FEATURE_TRANSFER_DST_BIT : VK_FORMAT_FEATURE_BLIT_DST_BIT;
     if (!supportsOptimalFormatFeature(gpu, format, required)) continue;
     // A BGRA sRGB surface uses a BGRA UNORM temporary for the channel-order
@@ -78,26 +101,14 @@ VkSurfaceFormatKHR chooseFormat(VkPhysicalDevice gpu, VkSurfaceKHR surface,
       }
     }
   }
-  if (preference != SurfaceFormatPreference::Automatic) {
-    throw UnsupportedSurfaceFormat(preference == SurfaceFormatPreference::UNorm
-                                       ? "No compatible UNORM presentation format"
-                                       : "No compatible sRGB presentation format");
-  }
-  throw UnsupportedSurfaceFormat("No compatible 8-bit RGBA/BGRA presentation format");
+  failSurfaceFormat(preference);
 }
 
-VkPresentModeKHR choosePresentMode(VkPhysicalDevice gpu, VkSurfaceKHR surface,
-                                   std::optional<VkPresentModeKHR> fixedMode = std::nullopt) {
+VkPresentModeKHR choosePresentMode(VkPhysicalDevice gpu, VkSurfaceKHR surface) {
   std::uint32_t count = 0;
   check(vkGetPhysicalDeviceSurfacePresentModesKHR(gpu, surface, &count, nullptr), "Count surface present modes");
   std::vector<VkPresentModeKHR> modes(count);
   check(vkGetPhysicalDeviceSurfacePresentModesKHR(gpu, surface, &count, modes.data()), "Query surface present modes");
-  if (fixedMode) {
-    if (std::find(modes.begin(), modes.end(), *fixedMode) == modes.end()) {
-      throw std::runtime_error("The selected Vulkan present mode is no longer supported after resize");
-    }
-    return *fixedMode;
-  }
   if (glfwGetPlatform() == GLFW_PLATFORM_WAYLAND &&
       std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_MAILBOX_KHR) != modes.end()) {
     return VK_PRESENT_MODE_MAILBOX_KHR;
@@ -156,12 +167,26 @@ struct VulkanPresenter::Impl final {
     VkSemaphore available = VK_NULL_HANDLE;
     VkFence blitFence = VK_NULL_HANDLE;
     bool blitPending = false;
-    bool pixelReadbackPending = false;
     bool bgraReady = false;
     std::uint64_t retirementProofThrough = 0;
-    lvk::Holder<lvk::BufferHandle> staging;
     lvk::Holder<lvk::TextureHandle> bgra;
   };
+
+#ifdef WYRM_WSI_TESTS
+  struct TestState final {
+    SurfaceFormatPreference formatPreference = SurfaceFormatPreference::Automatic;
+    lvk::Holder<lvk::BufferHandle>* captureBuffer = nullptr;
+  };
+  TestState test;
+
+  SurfaceFormatPreference surfaceFormatPreference() const noexcept {
+    return test.formatPreference;
+  }
+#else
+  SurfaceFormatPreference surfaceFormatPreference() const noexcept {
+    return SurfaceFormatPreference::Automatic;
+  }
+#endif
 
   Window& window;
   graphics::Device& device;
@@ -174,15 +199,11 @@ struct VulkanPresenter::Impl final {
   Swapchain current;
   std::vector<Swapchain> retired;
   VkExtent2D extent{};
-  SurfaceFormatPreference formatPreference = SurfaceFormatPreference::Automatic;
-  std::optional<VkPresentModeKHR> fixedPresentMode;
   bool presentFencesEnabled = false;
-  bool pixelReadbackEnabled = false;
   bool finalDrainComplete = false;
   bool recreatePending = false;
   std::uint64_t nextGeneration = 1;
   std::uint64_t frames = 0;
-  std::optional<graphics::Pixel> centerPixel;
 
   Impl(Window& w, graphics::Device& d) : window(w), device(d) {}
 
@@ -205,10 +226,9 @@ struct VulkanPresenter::Impl final {
         try {
           finishFrame(frame);
         } catch (...) {
-          // Teardown must still release WSI handles if optional pixel readback failed.
+          // Teardown must still release WSI handles if pending-slot cleanup fails.
         }
       }
-      if (frame.staging.valid()) frame.staging.reset();
       if (frame.bgra.valid()) frame.bgra.reset();
       if (frame.blitFence != VK_NULL_HANDLE) vkDestroyFence(vk, frame.blitFence, nullptr);
       if (frame.available != VK_NULL_HANDLE) vkDestroySemaphore(vk, frame.available, nullptr);
@@ -272,18 +292,6 @@ struct VulkanPresenter::Impl final {
   }
 
   void finishFrame(Frame& frame) {
-    if (frame.pixelReadbackPending) {
-      auto& ctx = graphics::context(device);
-      ctx.invalidateMappedMemory(frame.staging, 0, sizeof(graphics::Pixel));
-      const auto* bytes = ctx.getMappedPtr(frame.staging);
-      if (!bytes) throw std::runtime_error("Cannot map presentation readback buffer");
-      if (current.format == VK_FORMAT_B8G8R8A8_UNORM || current.format == VK_FORMAT_B8G8R8A8_SRGB) {
-        centerPixel = graphics::Pixel{bytes[2], bytes[1], bytes[0], bytes[3]};
-      } else {
-        centerPixel = graphics::Pixel{bytes[0], bytes[1], bytes[2], bytes[3]};
-      }
-      frame.pixelReadbackPending = false;
-    }
     if (frame.retirementProofThrough != 0) {
       releaseRetiredThrough(frame.retirementProofThrough);
       frame.retirementProofThrough = 0;
@@ -343,11 +351,11 @@ struct VulkanPresenter::Impl final {
       state.extent.height = std::clamp(requested.height, caps.minImageExtent.height, caps.maxImageExtent.height);
     }
     if (!state.extent.width || !state.extent.height) return state;
-    const auto surfaceFormat = chooseFormat(gpu, surface, formatPreference);
+    const auto surfaceFormat = chooseFormat(gpu, surface, surfaceFormatPreference());
     state.format = surfaceFormat.format;
     state.srgb = state.format == VK_FORMAT_B8G8R8A8_SRGB || state.format == VK_FORMAT_R8G8B8A8_SRGB;
     state.colorSpace = surfaceFormat.colorSpace;
-    state.presentMode = choosePresentMode(gpu, surface, fixedPresentMode);
+    state.presentMode = choosePresentMode(gpu, surface);
     VkSwapchainCreateInfoKHR info{};
     info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
     info.surface = surface;
@@ -359,7 +367,9 @@ struct VulkanPresenter::Impl final {
     state.preTransform = caps.currentTransform;
     info.imageArrayLayers = 1;
     info.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    if (pixelReadbackEnabled) info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+#ifdef WYRM_WSI_TESTS
+    if (test.captureBuffer != nullptr) info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+#endif
     if ((caps.supportedUsageFlags & info.imageUsage) != info.imageUsage) {
       throw std::runtime_error("Surface lacks transfer support required for presentation");
     }
@@ -407,8 +417,8 @@ struct VulkanPresenter::Impl final {
     }
     if (!expected.width || !expected.height || expected.width != current.extent.width ||
         expected.height != current.extent.height || caps.currentTransform != current.preTransform) return true;
-    (void)choosePresentMode(gpu, surface, fixedPresentMode);
-    const auto format = chooseFormat(gpu, surface, formatPreference);
+    if (choosePresentMode(gpu, surface) != current.presentMode) return true;
+    const auto format = chooseFormat(gpu, surface, surfaceFormatPreference());
     return format.format != current.format || format.colorSpace != current.colorSpace;
   }
 
@@ -423,7 +433,6 @@ struct VulkanPresenter::Impl final {
     Swapchain old = std::move(current);
     current = std::move(next);
     extent = current.extent;
-    fixedPresentMode = current.presentMode;
     recreatePending = false;
     if (old.handle != VK_NULL_HANDLE) {
       if (!old.queuedPresent) {
@@ -437,7 +446,6 @@ struct VulkanPresenter::Impl final {
     for (auto& frame : framesInFlight) {
       if (frame.bgra.valid()) frame.bgra.reset();
       frame.bgraReady = false;
-      if (frame.staging.valid()) frame.staging.reset();
     }
     if (current.format == VK_FORMAT_B8G8R8A8_SRGB) {
       for (auto& frame : framesInFlight) {
@@ -449,17 +457,6 @@ struct VulkanPresenter::Impl final {
         if (!frame.bgra.valid()) throw std::runtime_error("Cannot allocate BGRA presentation texture");
       }
     }
-    if (pixelReadbackEnabled) {
-      for (auto& frame : framesInFlight) {
-        lvk::BufferDesc desc;
-        desc.usage = lvk::BufferUsageBits_Storage;
-        desc.storage = lvk::StorageType_HostVisible;
-        desc.size = sizeof(graphics::Pixel);
-        frame.staging = ctx.createBuffer(desc, "presentation-readback");
-        if (!frame.staging.valid()) throw std::runtime_error("Cannot allocate presentation readback buffer");
-      }
-    }
-    centerPixel.reset();
     return true;
   }
 
@@ -547,27 +544,32 @@ struct VulkanPresenter::Impl final {
     }
     transition(frame.command, input, src, layout, transfer, read, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-    if (pixelReadbackEnabled) {
+#ifdef WYRM_WSI_TESTS
+    if (test.captureBuffer != nullptr) {
       transition(frame.command, output, dst, src, transfer, write, transfer, read);
       VkBufferImageCopy copy{};
       copy.imageSubresource = color;
       copy.imageOffset = {int(extent.width / 2), int(extent.height / 2), 0};
       copy.imageExtent = {1, 1, 1};
-      vkCmdCopyImageToBuffer(frame.command, output, src, lvk::getVkBuffer(&ctx, frame.staging), 1, &copy);
+      vkCmdCopyImageToBuffer(frame.command, output, src,
+                             lvk::getVkBuffer(&ctx, *test.captureBuffer), 1, &copy);
       VkBufferMemoryBarrier hostRead{};
       hostRead.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
       hostRead.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
       hostRead.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
       hostRead.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
       hostRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-      hostRead.buffer = lvk::getVkBuffer(&ctx, frame.staging);
+      hostRead.buffer = lvk::getVkBuffer(&ctx, *test.captureBuffer);
       hostRead.offset = 0;
       hostRead.size = sizeof(graphics::Pixel);
       vkCmdPipelineBarrier(frame.command, transfer, VK_PIPELINE_STAGE_HOST_BIT, 0,
                            0, nullptr, 1, &hostRead, 0, nullptr);
-    }
-    transition(frame.command, output, pixelReadbackEnabled ? src : dst, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, transfer,
-               pixelReadbackEnabled ? read : write, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0);
+      transition(frame.command, output, src, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, transfer, read,
+                 VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0);
+    } else
+#endif
+    transition(frame.command, output, dst, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, transfer, write,
+               VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0);
     check(vkEndCommandBuffer(frame.command), "Finish presentation commands");
   }
 
@@ -628,7 +630,6 @@ struct VulkanPresenter::Impl final {
     check(vkResetFences(vk, 1, &frame.blitFence), "Reset presentation slot fence");
     check(vkQueueSubmit(queue, 1, &submit, frame.blitFence), "Submit presentation blit");
     frame.blitPending = true;
-    frame.pixelReadbackPending = pixelReadbackEnabled;
     frame.retirementProofThrough = proofThrough;
     VkSwapchainPresentFenceInfoKHR fenceInfo{};
     if (presentFencesEnabled) {
@@ -653,8 +654,7 @@ struct VulkanPresenter::Impl final {
       if (presentFencesEnabled) current.presentPending[index] = true;
     }
     if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) current.presented[index] = true;
-    if (pixelReadbackEnabled) waitFrame(frame);
-    else pollFrames();
+    pollFrames();
     collectRetired();
     if (result == VK_ERROR_OUT_OF_DATE_KHR) {
       recreatePending = true;
@@ -676,23 +676,31 @@ struct VulkanPresenter::Impl final {
 
 };
 
-std::optional<graphics::Pixel> detail::VulkanPresenterTestAccess::presentCenterColor(
+#ifdef WYRM_WSI_TESTS
+std::optional<graphics::Pixel> detail::PresenterAccess::presentCenterColor(
     VulkanPresenter& presenter, detail::TestSurfaceFormat format, graphics::Pixel color) {
   auto& impl = *presenter.impl_;
   const auto framebuffer = impl.window.framebufferExtent();
   if (framebuffer.empty()) return std::nullopt;
 
-  const auto previousPreference = impl.formatPreference;
-  const bool previousReadback = impl.pixelReadbackEnabled;
-  impl.formatPreference = format == detail::TestSurfaceFormat::UNorm
-                              ? SurfaceFormatPreference::UNorm
-                              : SurfaceFormatPreference::SRgb;
-  impl.pixelReadbackEnabled = true;
+  auto& context = graphics::context(impl.device);
+  lvk::BufferDesc desc;
+  desc.usage = lvk::BufferUsageBits_Storage;
+  desc.storage = lvk::StorageType_HostVisible;
+  desc.size = sizeof(graphics::Pixel);
+  lvk::Holder<lvk::BufferHandle> staging = context.createBuffer(desc, "presentation-readback");
+  if (!staging.valid()) throw std::runtime_error("Cannot allocate presentation readback buffer");
+
+  const auto previousPreference = impl.test.formatPreference;
+  impl.test.formatPreference = format == detail::TestSurfaceFormat::UNorm
+                                  ? SurfaceFormatPreference::UNorm
+                                  : SurfaceFormatPreference::SRgb;
+  impl.test.captureBuffer = &staging;
   bool restored = false;
   const auto restore = [&] {
     if (restored) return;
-    impl.formatPreference = previousPreference;
-    impl.pixelReadbackEnabled = previousReadback;
+    impl.test.captureBuffer = nullptr;
+    impl.test.formatPreference = previousPreference;
     if (!impl.recreate(framebuffer)) {
       throw std::runtime_error("Could not restore the automatic surface format after the pixel check");
     }
@@ -717,12 +725,23 @@ std::optional<graphics::Pixel> detail::VulkanPresenterTestAccess::presentCenterC
 
   try {
     impl.device.clear(color);
-    impl.centerPixel.reset();
-    for (int attempt = 0; attempt < 8 && !impl.centerPixel; ++attempt) (void)impl.present();
-    if (!impl.centerPixel) {
+    std::optional<graphics::Pixel> result;
+    for (int attempt = 0; attempt < 8 && !result; ++attempt) {
+      if (!impl.present()) continue;
+      impl.waitAllFrames();
+      context.invalidateMappedMemory(staging, 0, sizeof(graphics::Pixel));
+      const auto* bytes = context.getMappedPtr(staging);
+      if (!bytes) throw std::runtime_error("Cannot map presentation readback buffer");
+      if (impl.current.format == VK_FORMAT_B8G8R8A8_UNORM ||
+          impl.current.format == VK_FORMAT_B8G8R8A8_SRGB) {
+        result = graphics::Pixel{bytes[2], bytes[1], bytes[0], bytes[3]};
+      } else {
+        result = graphics::Pixel{bytes[0], bytes[1], bytes[2], bytes[3]};
+      }
+    }
+    if (!result) {
       throw std::runtime_error("Could not read back a presented swapchain center pixel");
     }
-    const auto result = impl.centerPixel;
     restore();
     return result;
   } catch (...) {
@@ -733,6 +752,7 @@ std::optional<graphics::Pixel> detail::VulkanPresenterTestAccess::presentCenterC
     throw;
   }
 }
+#endif
 
 void* VulkanPresenter::nativeWindowHandle(Window& window) noexcept {
   return window.nativeHandle();

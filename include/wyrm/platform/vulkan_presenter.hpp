@@ -12,7 +12,7 @@ class Device;
 namespace wyrm::platform {
 class Window;
 namespace detail {
-struct VulkanPresenterTestAccess;
+struct PresenterAccess;
 }
 
 // Desktop-only Vulkan WSI bridge. The Window and Device must outlive this presenter;
@@ -39,7 +39,7 @@ class VulkanPresenter final {
   [[nodiscard]] std::uint64_t presentedFrames() const noexcept;
 
  private:
-  friend struct detail::VulkanPresenterTestAccess;
+  friend struct detail::PresenterAccess;
   static void* nativeWindowHandle(Window& window) noexcept;
   struct Impl;
   std::unique_ptr<Impl> impl_;

@@ -1,6 +1,6 @@
 """Paved court, four courses and azimuth socket (observatory.cpp:194–233).
 
-Blender 4.5, metres, +Y up. Bearings run from +Z towards +X in the plaza
+Metres, +Y up. Bearings run from +Z towards +X in the plaza
 frame. All stone cutting is seeded; the launcher owns the empty scene and GLB.
 """
 from math import atan2, ceil, cos, degrees, radians, sin, tau

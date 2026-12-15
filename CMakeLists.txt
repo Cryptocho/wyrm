@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.27)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-  project(Wyrm VERSION 0.1.0 LANGUAGES C CXX)
+  project(Wyrm VERSION 0.1.0 LANGUAGES CXX)
   include(CTest)
   set(_WYRM_STANDALONE ON)
 else()
@@ -81,10 +81,6 @@ if(WYRM_BUILD_HEADLESS AND (WYRM_BUILD_EXAMPLES OR (_WYRM_STANDALONE AND BUILD_T
     vertexMain vertex WYRM_VERTEX_SPIRV)
   wyrm_compile_slang_shader(wyrm_headless_shaders "${_WYRM_SOURCE_DIR}/shaders/triangle.slang"
     fragmentMain fragment WYRM_FRAGMENT_SPIRV)
-  add_custom_target(wyrm_shaders
-    DEPENDS
-      "${_WYRM_BINARY_DIR}/generated/WYRM_VERTEX_SPIRV.hpp"
-      "${_WYRM_BINARY_DIR}/generated/WYRM_FRAGMENT_SPIRV.hpp")
 
   if(WYRM_BUILD_EXAMPLES)
     add_executable(wyrm_headless "${_WYRM_SOURCE_DIR}/examples/headless_triangle.cpp")

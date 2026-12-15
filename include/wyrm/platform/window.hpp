@@ -27,7 +27,7 @@ enum class Key : std::uint8_t {
 
 struct WindowConfig final {
   core::Extent2D extent{1600, 900};
-  std::string title{"Wyrm — The Sun Archive"};
+  std::string title{"Wyrm"};
   bool resizable = true;
   bool visible = true;
 };
@@ -62,8 +62,6 @@ class Window final {
   // to Device during construction while this Window is alive.
   [[nodiscard]] std::vector<const char*> requiredVulkanInstanceExtensions() const;
   [[nodiscard]] bool keyDown(Key key) const noexcept;
-  // Programmatic input is useful for deterministic controls and automated interaction tests.
-  void setInjectedKeyDown(Key key, bool down) noexcept;
 
  private:
   friend class VulkanPresenter;

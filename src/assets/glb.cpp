@@ -7,23 +7,24 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
 
-#include <algorithm>
-#include <bit>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <span>
 #include <sstream>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace wyrm::assets {
@@ -80,93 +81,6 @@ std::vector<std::byte> readFile(const std::filesystem::path& path) {
     fail(path, "container", "first GLB chunk must be a complete JSON chunk");
   }
   return bytes;
-}
-
-// Small SHA-256 implementation keeps content identity deterministic without adding a
-// runtime dependency to the public asset module.
-std::array<std::uint8_t, 32> sha256(ByteSpan input) {
-  static constexpr std::array<std::uint32_t, 64> kRound = {
-      0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
-      0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
-      0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
-      0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
-      0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
-      0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
-      0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
-      0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u};
-  std::array<std::uint32_t, 8> state = {0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
-                                        0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u};
-  const std::uint64_t bitLength = static_cast<std::uint64_t>(input.size()) * 8u;
-  const std::size_t blockCount = (input.size() + 9u + 63u) / 64u;
-  std::array<std::uint8_t, 64> block{};
-  for (std::size_t blockIndex = 0; blockIndex < blockCount; ++blockIndex) {
-    block.fill(0);
-    const std::size_t base = blockIndex * 64u;
-    const std::size_t copied = base < input.size() ? std::min<std::size_t>(64, input.size() - base) : 0;
-    for (std::size_t i = 0; i < copied; ++i) block[i] = std::to_integer<std::uint8_t>(input[base + i]);
-    if (base <= input.size() && input.size() - base < 64u) block[input.size() - base] = 0x80u;
-    if (blockIndex + 1 == blockCount) {
-      for (std::size_t i = 0; i < 8; ++i) block[56u + i] = static_cast<std::uint8_t>(bitLength >> (56u - 8u * i));
-    }
-    std::array<std::uint32_t, 64> words{};
-    for (std::size_t i = 0; i < 16; ++i) {
-      const std::size_t j = i * 4;
-      words[i] = (std::uint32_t(block[j]) << 24u) | (std::uint32_t(block[j + 1]) << 16u) |
-                 (std::uint32_t(block[j + 2]) << 8u) | std::uint32_t(block[j + 3]);
-    }
-    for (std::size_t i = 16; i < 64; ++i) {
-      const auto x = words[i - 15];
-      const auto y = words[i - 2];
-      const std::uint32_t s0 = std::rotr(x, 7) ^ std::rotr(x, 18) ^ (x >> 3u);
-      const std::uint32_t s1 = std::rotr(y, 17) ^ std::rotr(y, 19) ^ (y >> 10u);
-      words[i] = words[i - 16] + s0 + words[i - 7] + s1;
-    }
-    auto [a, b, c, d, e, f, g, h] = state;
-    for (std::size_t i = 0; i < 64; ++i) {
-      const std::uint32_t s1 = std::rotr(e, 6) ^ std::rotr(e, 11) ^ std::rotr(e, 25);
-      const std::uint32_t choice = (e & f) ^ (~e & g);
-      const std::uint32_t temp1 = h + s1 + choice + kRound[i] + words[i];
-      const std::uint32_t s0 = std::rotr(a, 2) ^ std::rotr(a, 13) ^ std::rotr(a, 22);
-      const std::uint32_t majority = (a & b) ^ (a & c) ^ (b & c);
-      const std::uint32_t temp2 = s0 + majority;
-      h = g; g = f; f = e; e = d + temp1; d = c; c = b; b = a; a = temp1 + temp2;
-    }
-    state[0] += a; state[1] += b; state[2] += c; state[3] += d;
-    state[4] += e; state[5] += f; state[6] += g; state[7] += h;
-  }
-  std::array<std::uint8_t, 32> digest{};
-  for (std::size_t i = 0; i < state.size(); ++i) {
-    for (std::size_t j = 0; j < 4; ++j) digest[i * 4 + j] = static_cast<std::uint8_t>(state[i] >> (24u - 8u * j));
-  }
-  return digest;
-}
-
-std::string hexDigest(const std::array<std::uint8_t, 32>& digest) {
-  static constexpr char kHex[] = "0123456789abcdef";
-  std::string text;
-  text.reserve(64);
-  for (const auto byte : digest) {
-    text.push_back(kHex[byte >> 4u]);
-    text.push_back(kHex[byte & 0x0fu]);
-  }
-  return text;
-}
-
-std::uint64_t generationFromDigest(const std::array<std::uint8_t, 32>& digest) {
-  std::uint64_t result = 0;
-  for (std::size_t i = 0; i < 8; ++i) result = (result << 8u) | digest[i];
-  return result;
-}
-
-std::string canonicalAssetId(const std::filesystem::path& path) {
-  std::error_code error;
-  auto resolved = std::filesystem::canonical(path, error);
-  if (error) {
-    error.clear();
-    resolved = std::filesystem::absolute(path, error);
-  }
-  if (error) resolved = path;
-  return resolved.lexically_normal().generic_string();
 }
 
 std::string parseJsonString(std::string_view json, std::size_t& cursor) {
@@ -604,7 +518,7 @@ ByteSpan imageBytes(const fastgltf::Asset& asset, const fastgltf::Image& image,
     } else if constexpr (std::is_same_v<T, fastgltf::sources::BufferView>) {
       return checkedBufferView(asset, source.bufferViewIndex, path, "image decode", node);
     } else if constexpr (std::is_same_v<T, fastgltf::sources::URI>) {
-      fail(path, "image decode", "external image URI is unsupported; embed PNG/JPEG data in the GLB for stable asset identity", node);
+      fail(path, "image decode", "external image URI is unsupported; embed PNG/JPEG data in the GLB", node);
     } else {
       fail(path, "image decode", where + " has no decodable embedded/local image data", node);
     }
@@ -621,8 +535,8 @@ struct ImageKey final {
 
 struct Importer final {
   const std::filesystem::path sourcePath;
-  const std::string assetId;
-  const std::uint64_t generation;
+  const std::size_t contentHash;
+  const std::size_t sourceByteSize;
   const fastgltf::Asset& gltf;
   Asset output;
   std::map<ImageKey, std::shared_ptr<const render3d::ImageData>> imageCache;
@@ -631,11 +545,9 @@ struct Importer final {
   std::vector<std::size_t> flattenedMeshIndices;
 
   Importer(const std::filesystem::path& originalPath, const std::filesystem::path& resolvedPath,
-           std::string identity, std::uint64_t version, const fastgltf::Asset& parsed,
-           std::string sha)
-      : sourcePath(originalPath), assetId(std::move(identity)), generation(version), gltf(parsed) {
+           std::size_t content, std::size_t byteSize, const fastgltf::Asset& parsed)
+      : sourcePath(originalPath), contentHash(content), sourceByteSize(byteSize), gltf(parsed) {
     output.source = resolvedPath;
-    output.sourceSha256 = std::move(sha);
     flattenedMeshIndices.resize(gltf.meshes.size() + 1, 0);
     for (std::size_t i = 0; i < gltf.meshes.size(); ++i) {
       if (flattenedMeshIndices[i] > kMaxResourceIndex) fail(sourcePath, "mesh", "mesh primitive identity exceeds 32-bit resource range");
@@ -652,6 +564,9 @@ struct Importer final {
                                                         render3d::ImageColorSpace colorSpace,
                                                         std::string_view node) {
     if (imageIndex >= gltf.images.size()) fail(sourcePath, "image", "texture references an image index out of range", node);
+    if (imageIndex > kMaxResourceIndex) {
+      fail(sourcePath, "image", "image index exceeds the renderer's 32-bit resource range", node);
+    }
     const ImageKey key{imageIndex, colorSpace};
     if (const auto found = imageCache.find(key); found != imageCache.end()) return found->second;
     const auto bytes = imageBytes(gltf, gltf.images[imageIndex], sourcePath, node, imageIndex);
@@ -690,9 +605,7 @@ struct Importer final {
     const auto pixelBytes = static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4u;
     image->rgba8.resize(pixelBytes);
     std::memcpy(image->rgba8.data(), pixels.get(), pixelBytes);
-    image->assetId = assetId;
-    image->generation = generation;
-    image->imageIndex = static_cast<std::uint32_t>(imageIndex);
+    image->imported = render3d::ImportedId{contentHash, sourceByteSize, static_cast<std::uint32_t>(imageIndex)};
     image->colorSpace = colorSpace;
     auto immutable = std::shared_ptr<const render3d::ImageData>(std::move(image));
     imageCache.emplace(key, immutable);
@@ -729,12 +642,11 @@ struct Importer final {
     const std::size_t key = materialIndex.value_or(std::numeric_limits<std::size_t>::max());
     if (const auto found = materialCache.find(key); found != materialCache.end()) return found->second;
     auto result = std::make_shared<render3d::Material>();
-    result->assetId = assetId;
-    result->generation = generation;
-    if (materialIndex && *materialIndex > kMaxResourceIndex) {
-      fail(sourcePath, "material", "material index exceeds the renderer's 32-bit resource range", node);
+    if (materialIndex && *materialIndex >= kMaxResourceIndex) {
+      fail(sourcePath, "material", "material index exceeds the renderer's 32-bit resource range or uses the default-material identity", node);
     }
-    result->materialIndex = materialIndex ? static_cast<std::uint32_t>(*materialIndex) : kMaxResourceIndex;
+    result->imported = render3d::ImportedId{
+        contentHash, sourceByteSize, materialIndex ? static_cast<std::uint32_t>(*materialIndex) : kMaxResourceIndex};
     if (!materialIndex) {
       result->metallic = 1.0f;
       result->roughness = 1.0f;
@@ -773,30 +685,30 @@ struct Importer final {
       fail(sourcePath, "material", prefix + " contains non-finite or out-of-range PBR factors", node);
     }
     if (pbr.baseColorTexture) {
-      result->baseColorImage = textureImage(*pbr.baseColorTexture, render3d::ImageColorSpace::SRGB,
-                                            node, *materialIndex, "baseColor");
+      result->baseColorTexture = textureImage(*pbr.baseColorTexture, render3d::ImageColorSpace::SRGB,
+                                              node, *materialIndex, "baseColor");
     }
     if (pbr.metallicRoughnessTexture) {
-      result->metallicRoughnessImage = textureImage(*pbr.metallicRoughnessTexture, render3d::ImageColorSpace::Linear,
-                                                    node, *materialIndex, "metallicRoughness");
+      result->metallicRoughnessTexture = textureImage(*pbr.metallicRoughnessTexture, render3d::ImageColorSpace::Linear,
+                                                      node, *materialIndex, "metallicRoughness");
     }
     if (input.normalTexture) {
       result->normalScale = static_cast<float>(input.normalTexture->scale);
       if (!finite(result->normalScale)) fail(sourcePath, "material", prefix + " normal scale is not finite", node);
-      result->normalImage = textureImage(*input.normalTexture, render3d::ImageColorSpace::Linear,
-                                         node, *materialIndex, "normal");
+      result->normalTexture = textureImage(*input.normalTexture, render3d::ImageColorSpace::Linear,
+                                           node, *materialIndex, "normal");
     }
     if (input.occlusionTexture) {
       result->occlusionStrength = static_cast<float>(input.occlusionTexture->strength);
       if (!finite(result->occlusionStrength) || result->occlusionStrength < 0.0f || result->occlusionStrength > 1.0f) {
         fail(sourcePath, "material", prefix + " occlusion strength is outside [0,1]", node);
       }
-      result->occlusionImage = textureImage(*input.occlusionTexture, render3d::ImageColorSpace::Linear,
-                                            node, *materialIndex, "occlusion");
+      result->occlusionTexture = textureImage(*input.occlusionTexture, render3d::ImageColorSpace::Linear,
+                                              node, *materialIndex, "occlusion");
     }
     if (input.emissiveTexture) {
-      result->emissiveImage = textureImage(*input.emissiveTexture, render3d::ImageColorSpace::SRGB,
-                                           node, *materialIndex, "emissive");
+      result->emissiveTexture = textureImage(*input.emissiveTexture, render3d::ImageColorSpace::SRGB,
+                                             node, *materialIndex, "emissive");
     }
     auto immutable = std::shared_ptr<const render3d::Material>(std::move(result));
     materialCache.emplace(key, immutable);
@@ -915,9 +827,8 @@ struct Importer final {
       result->vertices.push_back(vertex);
     }
     result->indices = std::move(indices);
-    result->assetId = assetId;
-    result->generation = generation;
-    result->meshIndex = static_cast<std::uint32_t>(flattenedMeshIndices[meshIndex] + primitiveIndex);
+    result->imported = render3d::ImportedId{
+        contentHash, sourceByteSize, static_cast<std::uint32_t>(flattenedMeshIndices[meshIndex] + primitiveIndex)};
     auto immutable = std::shared_ptr<const render3d::MeshData>(std::move(result));
     meshCache.emplace(key, immutable);
     return immutable;
@@ -949,15 +860,15 @@ struct Importer final {
         auto meshHandle = mesh(*node.meshIndex, primitiveIndex, label);
         auto materialHandle = material(primitive.materialIndex, label);
         if (primitive.findAttribute("TEXCOORD_0") == primitive.attributes.end()) {
-          if (materialHandle->baseColorImage)
+          if (!std::holds_alternative<std::monostate>(materialHandle->baseColorTexture))
             fail(sourcePath, "material", "baseColor texture requires TEXCOORD_0, but this primitive has no UV0", label);
-          if (materialHandle->metallicRoughnessImage)
+          if (!std::holds_alternative<std::monostate>(materialHandle->metallicRoughnessTexture))
             fail(sourcePath, "material", "metallicRoughness texture requires TEXCOORD_0, but this primitive has no UV0", label);
-          if (materialHandle->normalImage)
+          if (!std::holds_alternative<std::monostate>(materialHandle->normalTexture))
             fail(sourcePath, "material", "normal texture requires TEXCOORD_0, but this primitive has no UV0", label);
-          if (materialHandle->emissiveImage)
+          if (!std::holds_alternative<std::monostate>(materialHandle->emissiveTexture))
             fail(sourcePath, "material", "emissive texture requires TEXCOORD_0, but this primitive has no UV0", label);
-          if (materialHandle->occlusionImage)
+          if (!std::holds_alternative<std::monostate>(materialHandle->occlusionTexture))
             fail(sourcePath, "material", "occlusion texture requires TEXCOORD_0, but this primitive has no UV0", label);
         }
         render3d::SceneObject object;
@@ -1011,6 +922,9 @@ Asset loadGlb(const std::filesystem::path& path) {
   if (path.empty()) fail(path, "input", "GLB path is empty");
   auto bytes = readFile(path);
   const ByteSpan sourceBytes(bytes.data(), bytes.size());
+  const std::size_t contentHash = std::hash<std::string_view>{}(
+      std::string_view(reinterpret_cast<const char*>(sourceBytes.data()), sourceBytes.size()));
+  const std::size_t sourceByteSize = sourceBytes.size();
   const auto jsonLength = static_cast<std::size_t>(readU32LE(sourceBytes, 12));
   std::string_view json(reinterpret_cast<const char*>(bytes.data() + 20), jsonLength);
   while (!json.empty() && (json.back() == '\0' || json.back() == ' ' || json.back() == '\n' || json.back() == '\r' || json.back() == '\t')) {
@@ -1049,9 +963,7 @@ Asset loadGlb(const std::filesystem::path& path) {
            "' is unsupported; supported required extension: KHR_materials_emissive_strength");
     }
   }
-  const auto digest = sha256(sourceBytes);
-  const auto digestHex = hexDigest(digest);
-  Importer importer(path, resolvedPath, canonicalAssetId(resolvedPath), generationFromDigest(digest), parsed, digestHex);
+  Importer importer(path, resolvedPath, contentHash, sourceByteSize, parsed);
   return importer.finish();
 }
 

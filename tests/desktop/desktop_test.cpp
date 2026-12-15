@@ -23,7 +23,7 @@ namespace {
 using wyrm::core::Extent2D;
 using wyrm::graphics::Pixel;
 using wyrm::platform::detail::TestSurfaceFormat;
-using wyrm::platform::detail::VulkanPresenterTestAccess;
+using wyrm::platform::detail::PresenterAccess;
 using namespace std::chrono_literals;
 
 wyrm::Scene makeScene() {
@@ -66,7 +66,7 @@ void checkSurfaceColors(wyrm::platform::VulkanPresenter& presenter, Pixel expect
   for (const auto [format, name] :
        std::array<std::pair<TestSurfaceFormat, const char*>, 2>{{
            {TestSurfaceFormat::UNorm, "UNORM"}, {TestSurfaceFormat::SRgb, "sRGB"}}}) {
-    const auto actual = VulkanPresenterTestAccess::presentCenterColor(presenter, format, expected);
+    const auto actual = PresenterAccess::presentCenterColor(presenter, format, expected);
     if (!actual) {
       std::cout << "desktop: " << phase << ' ' << name << " surface format unsupported\n";
       continue;

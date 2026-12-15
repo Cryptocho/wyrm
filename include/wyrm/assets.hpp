@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <filesystem>
 #include <stdexcept>
-#include <string>
 #include <vector>
 
 namespace wyrm::assets {
@@ -24,7 +23,6 @@ struct AssetStats final {
 // the accumulated node-to-world transforms for the selected glTF scene.
 struct Asset final {
   std::filesystem::path source;
-  std::string sourceSha256;
   std::vector<render3d::SceneObject> objects;
   AssetStats stats;
 };

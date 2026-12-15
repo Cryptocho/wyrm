@@ -3,10 +3,8 @@
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 
-#include <limits>
-#include <bitset>
 #include <cstdio>
-#include <cstdlib>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -14,7 +12,6 @@
 namespace wyrm::platform {
 namespace {
 
-constexpr auto keyCount = static_cast<std::size_t>(Key::R) + 1;
 std::mutex glfwMutex;
 std::size_t liveWindows = 0;
 
@@ -25,10 +22,6 @@ void glfwErrorCallback(int code, const char* description) {
 void acquireGlfw() {
   std::lock_guard lock(glfwMutex);
   if (liveWindows == 0) {
-    const char* forceX11 = std::getenv("WYRM_TEST_GLFW_X11");
-    if (forceX11 && forceX11[0] == '1' && forceX11[1] == '\0') {
-      glfwInitHint(GLFW_PLATFORM, GLFW_PLATFORM_X11);
-    }
     glfwSetErrorCallback(glfwErrorCallback);
     if (glfwInit() != GLFW_TRUE) {
       throw std::runtime_error("GLFW initialization failed");
@@ -63,10 +56,6 @@ int glfwKey(Key key) noexcept {
   return GLFW_KEY_UNKNOWN;
 }
 
-std::size_t keyIndex(Key key) noexcept {
-  return static_cast<std::size_t>(key);
-}
-
 void requireExtent(core::Extent2D extent) {
   if (extent.empty() || extent.width > std::numeric_limits<int>::max() || extent.height > std::numeric_limits<int>::max()) {
     throw std::invalid_argument("window dimensions must be positive and fit in int");
@@ -77,7 +66,6 @@ void requireExtent(core::Extent2D extent) {
 
 struct Window::Impl final {
   GLFWwindow* window = nullptr;
-  std::bitset<keyCount> injectedKeys;
   bool ownsGlfwLease = false;
 };
 
@@ -175,18 +163,8 @@ std::vector<const char*> Window::requiredVulkanInstanceExtensions() const {
 }
 
 bool Window::keyDown(Key key) const noexcept {
-  const auto index = keyIndex(key);
-  if (index >= keyCount) {
-    return false;
-  }
-  return impl_->injectedKeys.test(index) || glfwGetKey(impl_->window, glfwKey(key)) == GLFW_PRESS;
-}
-
-void Window::setInjectedKeyDown(Key key, bool down) noexcept {
-  const auto index = keyIndex(key);
-  if (index < keyCount) {
-    impl_->injectedKeys.set(index, down);
-  }
+  const int code = glfwKey(key);
+  return code != GLFW_KEY_UNKNOWN && glfwGetKey(impl_->window, code) == GLFW_PRESS;
 }
 
 void* Window::nativeHandle() const noexcept {
