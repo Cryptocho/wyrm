@@ -23,6 +23,59 @@
 
 namespace wyrm::graphics {
 namespace {
+std::string_view targetAllocationKey(std::size_t slot, std::string_view resource) noexcept {
+  constexpr std::array<std::array<std::string_view, 2>, 2> keys{{
+      {{"device.slot.0.color", "device.slot.0.depth"}},
+      {{"device.slot.1.color", "device.slot.1.depth"}},
+  }};
+  return keys[slot][resource == "color" ? 0 : 1];
+}
+
+std::string formatName(VkFormat format) {
+  switch (format) {
+    case VK_FORMAT_R8G8B8A8_UNORM: return "VK_FORMAT_R8G8B8A8_UNORM";
+    case VK_FORMAT_D32_SFLOAT: return "VK_FORMAT_D32_SFLOAT";
+    case VK_FORMAT_R16G16B16A16_SFLOAT: return "VK_FORMAT_R16G16B16A16_SFLOAT";
+    default: return "VkFormat(" + std::to_string(static_cast<int>(format)) + ")";
+  }
+}
+
+void checkImageFormat(VkPhysicalDevice gpu, VkFormat format, VkFormatFeatureFlags requiredFeatures,
+                      VkImageUsageFlags usage, core::Extent2D extent, std::string_view stage) {
+  const std::string label = std::string(stage) + " (" + formatName(format) + ")";
+  if (extent.empty()) {
+    throw std::invalid_argument("graphics stage " + label + " requires a non-zero extent");
+  }
+
+  VkFormatProperties formatProperties{};
+  vkGetPhysicalDeviceFormatProperties(gpu, format, &formatProperties);
+  if ((formatProperties.optimalTilingFeatures & requiredFeatures) != requiredFeatures) {
+    throw std::runtime_error("graphics stage " + label +
+                             " lacks required optimal-tiling format features (required mask " +
+                             std::to_string(requiredFeatures) + ")");
+  }
+
+  VkImageFormatProperties imageProperties{};
+  const VkResult result = vkGetPhysicalDeviceImageFormatProperties(
+      gpu, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &imageProperties);
+  if (result != VK_SUCCESS) {
+    throw std::runtime_error("graphics stage " + label +
+                             " does not support the requested image usage (VkResult " +
+                             std::to_string(result) + ")");
+  }
+  if (extent.width > imageProperties.maxExtent.width || extent.height > imageProperties.maxExtent.height ||
+      imageProperties.maxExtent.depth < 1) {
+    throw std::runtime_error("graphics stage " + label + " exceeds the image extent limit");
+  }
+}
+
+void validateCreatedFormat(lvk::IContext& context, lvk::TextureHandle texture, lvk::Format expected,
+                           VkFormat expectedVkFormat, std::string_view stage) {
+  if (context.getFormat(texture) != expected) {
+    throw std::runtime_error("graphics stage " + std::string(stage) + " created " +
+                             formatName(expectedVkFormat) + " with an unexpected LVK format");
+  }
+}
 
 constexpr char kValidationLayer[] = "VK_LAYER_KHRONOS_validation";
 constexpr char kContextLeaseError[] = "LightweightVK permits only one active Wyrm offscreen renderer or graphics Device";
@@ -155,6 +208,13 @@ void validateRequestedInstanceExtensions(const std::vector<std::string>& request
 }
 
 
+std::size_t checkedFrameSlotCount(std::uint32_t count) {
+  if (count == 0 || count > 2) {
+    throw std::invalid_argument("graphics framesInFlight must be one or two");
+  }
+  return count;
+}
+
 void requireResult(const lvk::Result& result, const char* operation) {
   if (!result.isOk()) {
     throw std::runtime_error(std::string(operation) + ": " + result.message);
@@ -162,6 +222,11 @@ void requireResult(const lvk::Result& result, const char* operation) {
 }
 
 }  // namespace
+
+void requireImageFormat(Device& device, VkFormat format, VkFormatFeatureFlags requiredFeatures,
+                        VkImageUsageFlags usage, core::Extent2D targetExtent, std::string_view stage) {
+  checkImageFormat(physicalDevice(device), format, requiredFeatures, usage, targetExtent, stage);
+}
 
 void checkTransferExtent(core::Extent2D extent) {
   constexpr std::uint64_t kMaxRgba8TransferBytes = 120ull * 1024ull * 1024ull;
@@ -176,9 +241,17 @@ void checkTransferExtent(core::Extent2D extent) {
 
 
 struct Device::Impl final {
+  struct FrameSlotTargets final {
+    lvk::Holder<lvk::TextureHandle> color;
+    lvk::Holder<lvk::TextureHandle> depth;
+  };
+
   explicit Impl(DeviceConfig config)
-      : extent(config.extent) {
+      : extent(config.extent), slots(checkedFrameSlotCount(config.framesInFlight)) {
     checkedPixelCount(extent);
+    if (config.enableValidationSync && !config.enableValidation) {
+      throw std::invalid_argument("synchronization validation requires enableValidation");
+    }
     instanceExtensionNames = collectAdditionalInstanceExtensions(config.instanceExtensions);
     if (config.enableValidation) {
       requireValidationLayer();
@@ -192,7 +265,7 @@ struct Device::Impl final {
     contextConfig.enableValidation = config.enableValidation;
     contextConfig.terminateOnValidationError = config.enableValidation;
     contextConfig.enableValidationGpuAV = false;
-    contextConfig.enableValidationSync = false;
+    contextConfig.enableValidationSync = config.enableValidationSync;
     contextConfig.enableHeadlessSurface = false;
     copyExtensionNames(instanceExtensionNames, contextConfig.extensionsInstance);
     context = std::make_unique<lvk::VulkanContext>(contextConfig, nullptr, nullptr);
@@ -207,8 +280,16 @@ struct Device::Impl final {
       failBeforeLVKDeviceCreation(std::string("LVK initContext failed before creating a VkDevice: ") + initResult.message);
     }
     requireResult(initResult, "LVK initContext");
-    createTargets(extent, color, depth);
-    clear(Pixel{});
+    for (FrameSlotTargets& slot : slots) {
+      createTargets(extent, slot.color, slot.depth);
+    }
+    for (std::uint32_t index = 0; index < slots.size(); ++index) {
+      clear(Pixel{}, index);
+    }
+  }
+
+  ~Impl() {
+    releaseTargetAllocations();
   }
 
   void createTargets(core::Extent2D targetExtent,
@@ -219,6 +300,26 @@ struct Device::Impl final {
         targetExtent.height > std::min(limits.maxImageDimension2D, limits.maxFramebufferHeight)) {
       throw std::invalid_argument("graphics extent exceeds Vulkan framebuffer limits");
     }
+
+    constexpr VkImageUsageFlags targetUsage =
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    constexpr VkFormatFeatureFlags colorFeatures =
+        VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+        VK_FORMAT_FEATURE_BLIT_SRC_BIT;
+    checkImageFormat(context->getVkPhysicalDevice(), VK_FORMAT_R8G8B8A8_UNORM,
+                     colorFeatures, targetUsage, targetExtent, "Device final color target");
+
+    constexpr VkImageUsageFlags depthUsage =
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    constexpr VkFormatFeatureFlags depthFeatures =
+        VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    checkImageFormat(context->getVkPhysicalDevice(), VK_FORMAT_D32_SFLOAT,
+                     depthFeatures, depthUsage, targetExtent, "Device D32 depth target");
+
     lvk::Result result;
     lvk::TextureDesc colorDesc;
     colorDesc.format = lvk::Format_RGBA_UN8;
@@ -229,6 +330,8 @@ struct Device::Impl final {
     if (!newColor.valid()) {
       throw std::runtime_error("LVK create color target returned an invalid texture");
     }
+    validateCreatedFormat(*context, newColor, lvk::Format_RGBA_UN8, VK_FORMAT_R8G8B8A8_UNORM,
+                          "Device final color target");
 
     lvk::TextureDesc depthDesc;
     depthDesc.format = lvk::Format_Z_F32;
@@ -239,14 +342,33 @@ struct Device::Impl final {
     if (!newDepth.valid()) {
       throw std::runtime_error("LVK create depth target returned an invalid texture");
     }
-    if (recorder != nullptr) {
-      const std::uint64_t pixels = static_cast<std::uint64_t>(targetExtent.width) * targetExtent.height;
-      recorder->trackAllocation("device-color-target", pixels * sizeof(Pixel));
-      recorder->trackAllocation("device-depth-target", pixels * sizeof(float));
+    validateCreatedFormat(*context, newDepth, lvk::Format_Z_F32, VK_FORMAT_D32_SFLOAT,
+                          "Device D32 depth target");
+  }
+
+  void trackTargetAllocations() {
+    if (recorder == nullptr) return;
+    const std::uint64_t pixelCount = static_cast<std::uint64_t>(extent.width) * extent.height;
+    for (std::size_t index = 0; index < slots.size(); ++index) {
+      recorder->trackAllocation(targetAllocationKey(index, "color"), pixelCount * sizeof(Pixel));
+      recorder->trackAllocation(targetAllocationKey(index, "depth"), pixelCount * sizeof(float));
+    }
+  }
+
+  void releaseTargetAllocations() noexcept {
+    if (recorder == nullptr) return;
+    for (std::size_t index = 0; index < slots.size(); ++index) {
+      recorder->releaseAllocation(targetAllocationKey(index, "color"));
+      recorder->releaseAllocation(targetAllocationKey(index, "depth"));
     }
   }
 
   void clear(Pixel colorValue) {
+    clear(colorValue, currentSlot);
+  }
+
+  void clear(Pixel colorValue, std::uint32_t slotIndex) {
+    FrameSlotTargets& slot = slots[slotIndex];
     lvk::RenderPass renderPass;
     auto& colorAttachment = renderPass.color[0];
     colorAttachment.loadOp = lvk::LoadOp_Clear;
@@ -261,8 +383,8 @@ struct Device::Impl final {
     renderPass.depth.clearDepth = 1.0f;
 
     lvk::Framebuffer framebuffer;
-    framebuffer.color[0].texture = color;
-    framebuffer.depthStencil.texture = depth;
+    framebuffer.color[0].texture = slot.color;
+    framebuffer.depthStencil.texture = slot.depth;
     framebuffer.debugName = "wyrm-device-clear-framebuffer";
 
     lvk::ICommandBuffer& commandBuffer = context->acquireCommandBuffer();
@@ -279,7 +401,6 @@ struct Device::Impl final {
           std::chrono::steady_clock::now() - submitStart).count();
       recorder->recordSubmit(elapsed);
     }
-
   }
 
   void resize(core::Extent2D newExtent) {
@@ -289,14 +410,19 @@ struct Device::Impl final {
     }
     context->wait({});
 
-    lvk::Holder<lvk::TextureHandle> newColor;
-    lvk::Holder<lvk::TextureHandle> newDepth;
-    createTargets(newExtent, newColor, newDepth);
-    color = std::move(newColor);
-    depth = std::move(newDepth);
+    std::vector<FrameSlotTargets> newSlots(slots.size());
+    for (FrameSlotTargets& slot : newSlots) {
+      createTargets(newExtent, slot.color, slot.depth);
+    }
+    slots.swap(newSlots);
     extent = newExtent;
     readbackPixels.clear();
-    clear(Pixel{});
+    newSlots.clear();
+    releaseTargetAllocations();
+    trackTargetAllocations();
+    for (std::uint32_t index = 0; index < slots.size(); ++index) {
+      clear(Pixel{}, index);
+    }
   }
 
   std::span<const Pixel> pixels() {
@@ -305,7 +431,7 @@ struct Device::Impl final {
     lvk::TextureRangeDesc range;
     range.dimensions = {extent.width, extent.height, 1};
     context->wait({});
-    const lvk::Result result = context->download(color, range, readbackPixels.data());
+    const lvk::Result result = context->download(slots[currentSlot].color, range, readbackPixels.data());
     requireResult(result, "LVK color target readback");
     for (Pixel& pixel : readbackPixels) {
       if (pixel.a == 0) {
@@ -322,15 +448,43 @@ struct Device::Impl final {
     return readbackPixels;
   }
 
-  // Declared first so it outlives all LVK resources and the context during teardown.
+  [[nodiscard]] std::uint64_t trackedResourceCount() const noexcept {
+    return static_cast<std::uint64_t>(slots.size()) * 2;
+  }
+
+  [[nodiscard]] std::uint64_t trackedResourceBytes() const noexcept {
+    const std::uint64_t pixelCount = static_cast<std::uint64_t>(extent.width) * extent.height;
+    return pixelCount * (sizeof(Pixel) + sizeof(float)) * slots.size();
+  }
+
+  [[nodiscard]] ResourceStats resourceStats() const noexcept {
+    const lvk::VulkanContext& lvkContext = *context;
+    return {
+        .textures = lvkContext.texturesPool_.numObjects(),
+        .buffers = lvkContext.buffersPool_.numObjects(),
+        .samplers = lvkContext.samplersPool_.numObjects(),
+        .pipelines = static_cast<std::uint64_t>(lvkContext.renderPipelinesPool_.numObjects()) +
+                     lvkContext.computePipelinesPool_.numObjects() +
+                     lvkContext.rayTracingPipelinesPool_.numObjects() +
+                     lvkContext.dataGraphPipelinesPool_.numObjects(),
+    };
+  }
+
+  void collectGarbage() {
+    // wait() does not process LVK's deferred destruction queue; a harmless submit does.
+    context->wait({});
+    lvk::ICommandBuffer& commandBuffer = context->acquireCommandBuffer();
+    (void)context->submit(commandBuffer, {});
+  }
+
+  // Declared before all LVK resources so it outlives them during teardown.
   ContextLease contextLease;
   std::vector<std::string> instanceExtensionNames;
-  // LVK handles are non-owning; destroy them before their context.
-  std::unique_ptr<lvk::VulkanContext> context;
-  lvk::Holder<lvk::TextureHandle> color;
-  lvk::Holder<lvk::TextureHandle> depth;
   core::Extent2D extent;
+  std::unique_ptr<lvk::VulkanContext> context;
+  std::vector<FrameSlotTargets> slots;
   metrics::Recorder* recorder = nullptr;
+  std::uint32_t currentSlot = 0;
   std::vector<Pixel> readbackPixels;
 };
 
@@ -343,6 +497,22 @@ Device::~Device() = default;
 core::Extent2D Device::extent() const noexcept {
   return impl_->extent;
 }
+
+std::uint64_t Device::trackedResourceCount() const noexcept {
+  return impl_->trackedResourceCount();
+}
+
+std::uint64_t Device::trackedResourceBytes() const noexcept {
+  return impl_->trackedResourceBytes();
+}
+ResourceStats Device::resourceStats() const noexcept {
+  return impl_->resourceStats();
+}
+
+void Device::collectGarbage() {
+  impl_->collectGarbage();
+}
+
 
 void Device::resize(core::Extent2D newExtent) {
   impl_->resize(newExtent);
@@ -378,17 +548,39 @@ void DeviceAccess::setRecorder(Device& device, metrics::Recorder* recorder) noex
   device.impl_->recorder = recorder;
 }
 }  // namespace detail
+void selectFrameSlot(Device& device, std::uint32_t slot) {
+  auto& implementation = detail::DeviceAccess::impl(device);
+  if (slot >= implementation.slots.size()) {
+    throw std::out_of_range("graphics frame slot index is out of range");
+  }
+  implementation.currentSlot = slot;
+}
+
+std::uint32_t frameSlot(Device& device) noexcept {
+  return detail::DeviceAccess::impl(device).currentSlot;
+}
+
+std::uint32_t frameSlotCount(const Device& device) noexcept {
+  return static_cast<std::uint32_t>(detail::DeviceAccess::impl(device).slots.size());
+}
+
+core::Extent2D frameSlotExtent(const Device& device) noexcept {
+  return detail::DeviceAccess::impl(device).extent;
+}
+
 
 lvk::IContext& context(Device& device) noexcept {
   return *detail::DeviceAccess::impl(device).context;
 }
 
 lvk::TextureHandle colorTarget(Device& device) noexcept {
-  return detail::DeviceAccess::impl(device).color;
+  auto& implementation = detail::DeviceAccess::impl(device);
+  return implementation.slots[implementation.currentSlot].color;
 }
 
 lvk::TextureHandle depthTarget(Device& device) noexcept {
-  return detail::DeviceAccess::impl(device).depth;
+  auto& implementation = detail::DeviceAccess::impl(device);
+  return implementation.slots[implementation.currentSlot].depth;
 }
 
 VkInstance vkInstance(Device& device) noexcept {
@@ -421,19 +613,22 @@ std::uint32_t presentQueueFamilyIndex(Device& device) noexcept {
 
 VkImage colorImage(Device& device) noexcept {
   auto& implementation = detail::DeviceAccess::impl(device);
-  const lvk::VulkanImage* image = implementation.context->texturesPool_.get(implementation.color);
+  const lvk::TextureHandle texture = implementation.slots[implementation.currentSlot].color;
+  const lvk::VulkanImage* image = implementation.context->texturesPool_.get(texture);
   return image ? image->vkImage_ : VK_NULL_HANDLE;
 }
 
 VkImageLayout colorImageLayout(Device& device) noexcept {
   auto& implementation = detail::DeviceAccess::impl(device);
-  const lvk::VulkanImage* image = implementation.context->texturesPool_.get(implementation.color);
+  const lvk::TextureHandle texture = implementation.slots[implementation.currentSlot].color;
+  const lvk::VulkanImage* image = implementation.context->texturesPool_.get(texture);
   return image ? image->vkImageLayout_ : VK_IMAGE_LAYOUT_UNDEFINED;
 }
 
 VkFormat colorImageFormat(Device& device) noexcept {
   auto& implementation = detail::DeviceAccess::impl(device);
-  const lvk::VulkanImage* image = implementation.context->texturesPool_.get(implementation.color);
+  const lvk::TextureHandle texture = implementation.slots[implementation.currentSlot].color;
+  const lvk::VulkanImage* image = implementation.context->texturesPool_.get(texture);
   return image ? image->vkImageFormat_ : VK_FORMAT_UNDEFINED;
 }
 

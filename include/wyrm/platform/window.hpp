@@ -51,6 +51,11 @@ class Window final {
   [[nodiscard]] core::Extent2D framebufferExtent() const noexcept;
   void setSize(core::Extent2D extent);
   void setTitle(const std::string& title);
+  // Request compositor/window-manager minimization and restoration. A compositor
+  // may ignore these requests; query isIconified() and framebufferExtent() for state.
+  void minimize() noexcept;
+  [[nodiscard]] bool isIconified() const noexcept;
+  void restore() noexcept;
 
   // The returned GLFW-owned name pointers are borrowed until glfwTerminate; pass the list
   // to Device during construction while this Window is alive.

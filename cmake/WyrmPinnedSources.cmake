@@ -1,8 +1,8 @@
 include_guard(GLOBAL)
 
 function(wyrm_unpack_pinned name filename url sha256 archive_root output_variable)
-  set(_downloads "${CMAKE_BINARY_DIR}/_downloads/${name}-${sha256}")
-  set(_extract_root "${CMAKE_BINARY_DIR}/_deps/${name}-${sha256}")
+  set(_downloads "${_WYRM_BINARY_DIR}/_downloads/${name}-${sha256}")
+  set(_extract_root "${_WYRM_BINARY_DIR}/_deps/${name}-${sha256}")
   set(_archive "${_downloads}/${filename}")
   file(MAKE_DIRECTORY "${_downloads}")
 
@@ -37,7 +37,7 @@ function(wyrm_unpack_pinned name filename url sha256 archive_root output_variabl
   endif()
 
   set(_source_dir "${_extract_root}/${archive_root}")
-  set(_stamp "${CMAKE_BINARY_DIR}/_deps/${name}-${sha256}.stamp")
+  set(_stamp "${_WYRM_BINARY_DIR}/_deps/${name}-${sha256}.stamp")
   if(NOT EXISTS "${_stamp}" OR NOT EXISTS "${_source_dir}")
     file(REMOVE_RECURSE "${_extract_root}")
     file(MAKE_DIRECTORY "${_extract_root}")

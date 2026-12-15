@@ -148,6 +148,18 @@ void Window::setSize(core::Extent2D extent) {
   glfwSetWindowSize(impl_->window, static_cast<int>(extent.width), static_cast<int>(extent.height));
 }
 
+void Window::minimize() noexcept {
+  glfwIconifyWindow(impl_->window);
+}
+
+bool Window::isIconified() const noexcept {
+  return glfwGetWindowAttrib(impl_->window, GLFW_ICONIFIED) == GLFW_TRUE;
+}
+
+void Window::restore() noexcept {
+  glfwRestoreWindow(impl_->window);
+}
+
 void Window::setTitle(const std::string& title) {
   glfwSetWindowTitle(impl_->window, title.c_str());
 }

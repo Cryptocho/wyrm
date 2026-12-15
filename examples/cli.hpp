@@ -1,15 +1,20 @@
 #pragma once
 
 
+#include <array>
+#include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <optional>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-
+#include <vector>
 #ifndef WYRM_BUILD_STAGE
 #define WYRM_BUILD_STAGE "current"
 #endif
@@ -24,6 +29,9 @@
 #endif
 #ifndef WYRM_SHADER_SKY_SHA256
 #define WYRM_SHADER_SKY_SHA256 "unknown"
+#endif
+#ifndef WYRM_SHADER_HASHES_JSON
+#define WYRM_SHADER_HASHES_JSON "{\"shaders/render3d/scene.slang\":\"" WYRM_SHADER_SCENE_SHA256 "\",\"shaders/render3d/sky.slang\":\"" WYRM_SHADER_SKY_SHA256 "\"}"
 #endif
 #ifndef WYRM_SHOTS_FILE
 #define WYRM_SHOTS_FILE "examples/archive/shots.json"
@@ -46,6 +54,7 @@ struct CommandLine final {
   bool limitFrames = false;
   bool headless = false;
   bool selfTest = false;
+  bool validationSync = false;
   bool playPath = false;
   bool validation =
 #ifdef WYRM_DEFAULT_VALIDATION
@@ -58,12 +67,13 @@ struct CommandLine final {
   std::filesystem::path metadata;
   std::filesystem::path sequenceDir;
   std::filesystem::path benchmark;
+  std::string debug = "final";
+  std::vector<std::string> disableEffects;
+  std::vector<std::string> enableEffects;
+  std::optional<float> exposure;
 };
 
-inline std::string shaderHashesJson() {
-  return "{\"shaders/render3d/scene.slang\":\"" WYRM_SHADER_SCENE_SHA256
-         "\",\"shaders/render3d/sky.slang\":\"" WYRM_SHADER_SKY_SHA256 "\"}";
-}
+inline std::string shaderHashesJson() { return WYRM_SHADER_HASHES_JSON; }
 inline std::string sourceCommit() { return WYRM_SOURCE_COMMIT; }
 inline std::string geometrySourceSha256() { return WYRM_GEOMETRY_SHA256; }
 
@@ -77,6 +87,7 @@ inline std::uint32_t parseUnsigned(std::string_view value, std::string_view opti
 
 inline CommandLine parseCommandLine(int argc, char** argv, std::string_view defaultScene) {
   CommandLine options;
+  bool validationDisabledExplicit = false;
   options.scene = defaultScene;
   bool benchmarkExplicitFrames = false;
   const auto valueFor = [&](int& index, std::string_view option) -> std::string_view {
@@ -87,6 +98,23 @@ inline CommandLine parseCommandLine(int argc, char** argv, std::string_view defa
     }
     return argv[++index];
   };
+  const bool has3DRenderer = defaultScene == "3d" || defaultScene == "mixed";
+  const auto requireRendererSettings = [&](std::string_view option) {
+    if (!has3DRenderer)
+      throw std::invalid_argument(std::string(option) + " is only available to 3D examples");
+    if (std::string_view(WYRM_BUILD_STAGE) == "A")
+      throw std::invalid_argument("the immutable A build does not expose " + std::string(option));
+  };
+  const auto validEffect = [](std::string_view effect) {
+    constexpr std::array<std::string_view, 7> effects{
+        "ibl", "ao", "volume", "bloom", "aa", "point-glow", "fog"};
+    return std::find(effects.begin(), effects.end(), effect) != effects.end();
+  };
+  const auto unique = [](const std::vector<std::string>& values) {
+    for (auto it = values.begin(); it != values.end(); ++it)
+      if (std::find(std::next(it), values.end(), *it) != values.end()) return false;
+    return true;
+  };
   for (int index = 1; index < argc; ++index) {
     const std::string_view argument(argv[index]);
     if (argument == "--headless") {
@@ -95,8 +123,14 @@ inline CommandLine parseCommandLine(int argc, char** argv, std::string_view defa
       options.selfTest = true;
     } else if (argument == "--validation") {
       options.validation = true;
+      validationDisabledExplicit = false;
     } else if (argument == "--no-validation") {
       options.validation = false;
+      validationDisabledExplicit = true;
+    } else if (argument == "--validation-sync") {
+      if (!has3DRenderer)
+        throw std::invalid_argument("--validation-sync is only available to 3D examples");
+      options.validationSync = true;
     } else if (argument == "--play-path") {
       options.playPath = true;
     } else if (argument == "--frames") {
@@ -128,17 +162,55 @@ inline CommandLine parseCommandLine(int argc, char** argv, std::string_view defa
       options.sequenceDir = valueFor(index, argument);
     } else if (argument == "--benchmark") {
       options.benchmark = valueFor(index, argument);
+    } else if (argument == "--debug") {
+      requireRendererSettings(argument);
+      const auto value = valueFor(index, argument);
+      constexpr std::array<std::string_view, 10> views{
+          "final", "linear", "normal", "roughness", "depth", "shadow", "ao", "bloom", "metallic", "albedo"};
+      if (std::find(views.begin(), views.end(), value) == views.end())
+        throw std::invalid_argument("--debug has an unsupported view: " + std::string(value));
+      options.debug = value;
+    } else if (argument == "--disable" || argument == "--enable") {
+      requireRendererSettings(argument);
+      const auto value = valueFor(index, argument);
+      if (!validEffect(value))
+        throw std::invalid_argument(std::string(argument) + " has an unsupported effect: " + std::string(value));
+      auto& values = argument == "--disable" ? options.disableEffects : options.enableEffects;
+      values.emplace_back(value.data(), value.size());
+    } else if (argument == "--exposure") {
+      requireRendererSettings(argument);
+      const auto value = valueFor(index, argument);
+      float exposure = 0.0f;
+      const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), exposure,
+                                                 std::chars_format::general);
+      if (error != std::errc{} || end != value.data() + value.size() || !std::isfinite(exposure))
+        throw std::invalid_argument("--exposure must be a finite number of EV");
+      options.exposure = exposure;
     } else if (argument == "--help" || argument == "-h") {
       std::cout << argv[0] << " [--scene " << defaultScene << "] [--shots FILE] [--camera hero|detail|ground|reverse|path]"
                 << " [--frame N] [--width W --height H] [--frames N] [--screenshot PNG] [--metadata JSON]"
                 << " [--sequence-dir DIR] [--play-path] [--benchmark JSON]"
-                << " [--self-test] [--validation|--no-validation]\n"
+                << " [--self-test] [--validation|--no-validation]";
+      if (has3DRenderer) std::cout << " [--validation-sync]";
+      std::cout << '\n'
                 << "离屏序列每帧以 60 Hz 固定步长导出；桌面示例未指定帧数时运行至窗口关闭。\n";
+      if (has3DRenderer && std::string_view(WYRM_BUILD_STAGE) != "A")
+        std::cout << "3D render settings: [--debug final|linear|normal|roughness|depth|shadow|ao|bloom|metallic|albedo]"
+                  << " [--disable EFFECT] [--enable EFFECT] [--exposure EV]"
+                  << " (EFFECT: ibl|ao|volume|bloom|aa|point-glow|fog)\n";
       std::exit(EXIT_SUCCESS);
     } else {
       throw std::invalid_argument("unknown argument: " + std::string(argument));
     }
   }
+  if (options.validationSync && validationDisabledExplicit)
+    throw std::invalid_argument("--validation-sync cannot be combined with --no-validation");
+  if (options.validationSync) options.validation = true;
+  if (!unique(options.disableEffects) || !unique(options.enableEffects))
+    throw std::invalid_argument("--disable/--enable effects may not be repeated");
+  for (const auto& effect : options.disableEffects)
+    if (std::find(options.enableEffects.begin(), options.enableEffects.end(), effect) != options.enableEffects.end())
+      throw std::invalid_argument("an effect cannot be both enabled and disabled: " + effect);
   if (options.scene.empty()) throw std::invalid_argument("scene name must not be empty");
   if (options.playPath) {
     if (options.cameraExplicit && options.camera != "path") throw std::invalid_argument("--play-path requires --camera path");

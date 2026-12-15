@@ -35,6 +35,6 @@ add_executable(wyrm::desktop ALIAS wyrm_desktop)
 # Desktop validation is opt-in (--validation). Some Wayland-only validation layers
 # do not intercept X11 surface creation, even if GLFW itself supports both platforms.
 target_compile_features(wyrm_desktop PRIVATE cxx_std_20)
-target_include_directories(wyrm_desktop PRIVATE "${PROJECT_SOURCE_DIR}/examples" "${PROJECT_SOURCE_DIR}/tests")
+target_include_directories(wyrm_desktop PRIVATE "${_WYRM_SOURCE_DIR}/examples" "${_WYRM_SOURCE_DIR}/tests")
 target_link_libraries(wyrm_desktop PRIVATE wyrm::platform wyrm::graphics wyrm::render3d)
 wyrm_enable_warnings(wyrm_desktop)

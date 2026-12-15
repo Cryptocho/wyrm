@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace wyrm::render3d {
@@ -15,6 +16,8 @@ struct Vertex final {
   glm::vec3 position{};
   glm::vec3 normal{0.0f, 1.0f, 0.0f};
   glm::vec2 texCoord{};
+  // Reserved for glTF tangent space; zero w means the renderer derives a basis.
+  glm::vec4 tangent{};
 };
 
 struct MeshData final {
@@ -32,6 +35,9 @@ struct Material final {
   std::filesystem::path metallicRoughnessTexture;  // glTF channels: G=roughness, B=metallic.
   std::filesystem::path normalTexture;
   std::filesystem::path emissiveTexture;
+  float normalScale = 1.0f;
+  float occlusionStrength = 1.0f;
+  std::filesystem::path occlusionTexture;
 };
 
 struct Camera final {
@@ -104,6 +110,42 @@ struct Scene final {
 };
 
 }  // namespace wyrm
+namespace wyrm::render3d {
+
+// ACES uses the per-channel Narkowicz fit; Linear bypasses the curve.
+// Both paths apply the sRGB display transfer after exposure.
+enum class ToneMap : std::uint32_t { ACES = 0, Linear = 1 };
+
+enum class DebugView : std::uint32_t {
+  Final = 0,
+  Linear = 1,
+  Normal = 2,
+  Roughness = 3,
+  Depth = 4,
+  Shadow = 5,
+  AO = 6,
+  Bloom = 7,
+  Metallic = 8,
+  Albedo = 9,
+};
+
+struct RenderSettings final {
+  bool ibl = true;
+  bool ao = true;
+  bool volume = true;
+  bool bloom = true;
+  bool aa = true;
+  bool pointGlow = true;
+  bool fog = true;
+  // Fixed gain of 2^EV after scene-linear bloom composition. Applications choose
+  // their own exposure; the neutral default leaves independent HDR scenes at 1x.
+  float exposureEV = 0.0f;  // setSettings accepts [-16,+16] stops
+  ToneMap toneMap = ToneMap::ACES;
+  DebugView debugView = DebugView::Final;
+  // Positive angles yaw the environment about world +Y using the right-handed convention.
+  float iblRotationRadians = 0.0f;
+};
+}  // namespace wyrm::render3d
 
 namespace wyrm::graphics {
 class Device;
@@ -124,9 +166,20 @@ class Renderer final {
   Renderer(Renderer&&) = delete;
   Renderer& operator=(Renderer&&) = delete;
 
-  // Draws a procedural teal night sky; call after Device::clear and before draw.
+  // Draws a complete frame through HDR, graph, tone-map and optional AA.
+  void renderFrame(const wyrm::Scene& scene);
+  void setSettings(const RenderSettings& settings);
+  [[nodiscard]] const RenderSettings& settings() const noexcept;
+  // Actual executed graph dump from the latest renderFrame call.
+  [[nodiscard]] const std::string& lastGraph() const noexcept;
+  // Stable JSON for effective settings and fixed tuning values.
+  [[nodiscard]] std::string settingsJson() const;
+  // Test-only synchronous pre-exposure/pre-tone-map linear RGBA16F readback.
+  // Returns width*height row-major RGBA32F values from resolved HDR (no bloom).
+  [[nodiscard]] std::vector<glm::vec4> readLinear();
+  // Draws only the sky over the existing target; legacy independent entry point.
   void drawBackground(const wyrm::Scene& scene);
-  // Draws scene meshes with metallic-roughness lighting and one directional shadow map.
+  // Draws scene meshes into the existing target; legacy independent entry point.
   void draw(const wyrm::Scene& scene);
 
  private:

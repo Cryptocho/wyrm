@@ -2,6 +2,7 @@
 
 #include "graphics/device_access.hpp"
 
+#include <vulkan/vulkan.h>
 #include <array>
 #include <cstdint>
 #include <iostream>
@@ -76,10 +77,16 @@ bool testExtensionValidation() {
   return passed;
 }
 
-bool testDeviceLifecycleAndPixels(bool enableValidation) {
+bool testDeviceLifecycleAndPixels(bool enableValidation, bool enableValidationSync) {
   bool passed = true;
   {
-    wyrm::graphics::Device device({.extent = {4, 3}, .enableValidation = enableValidation});
+    wyrm::graphics::Device device({.extent = {4, 3}, .enableValidation = enableValidation,
+                                   .enableValidationSync = enableValidationSync});
+    passed &= expect(wyrm::graphics::frameSlotCount(device) == 1 &&
+                         wyrm::graphics::frameSlot(device) == 0,
+                     "original Device configuration defaults to one selected frame slot");
+    passed &= expect(device.trackedResourceCount() == 2 && device.trackedResourceBytes() == 96,
+                     "single-slot target resource diagnostics");
     passed &= expectThrows<std::runtime_error>([] { wyrm::graphics::Device second({.extent = {1, 1}}); },
                                                 "second simultaneous LVK context");
 
@@ -114,7 +121,8 @@ bool testDeviceLifecycleAndPixels(bool enableValidation) {
   }
 
   {
-    wyrm::graphics::Device reopened({.extent = {1, 1}, .enableValidation = enableValidation});
+    wyrm::graphics::Device reopened({.extent = {1, 1}, .enableValidation = enableValidation,
+                                     .enableValidationSync = enableValidationSync});
     reopened.clear({8, 9, 10, 255});
     const auto pixels = reopened.pixels();
     passed &= expect(pixels.size() == 1 && pixels[0] == wyrm::graphics::Pixel{8, 9, 10, 255},
@@ -122,21 +130,93 @@ bool testDeviceLifecycleAndPixels(bool enableValidation) {
   }
   return passed;
 }
+bool testFrameSlotConfiguration() {
+  bool passed = true;
+  wyrm::graphics::DeviceConfig config;
+  config.framesInFlight = 0;
+  passed &= expectThrows<std::invalid_argument>([&] { wyrm::graphics::Device device(config); },
+                                                "zero frame slots");
+  config.framesInFlight = 3;
+  passed &= expectThrows<std::invalid_argument>([&] { wyrm::graphics::Device device(config); },
+                                                "more than two frame slots");
+  config = {};
+  config.enableValidationSync = true;
+  passed &= expectThrows<std::invalid_argument>([&] { wyrm::graphics::Device device(config); },
+                                                "synchronization validation without validation layers");
+  return passed;
+}
+
+bool testDeviceFrameSlots() {
+  bool passed = true;
+  wyrm::graphics::Device device({.extent = {4, 3}, .framesInFlight = 2});
+  passed &= expect(wyrm::graphics::frameSlotCount(device) == 2 &&
+                       wyrm::graphics::frameSlot(device) == 0,
+                   "two frame slots are created with slot zero selected");
+  passed &= expect(device.trackedResourceCount() == 4 && device.trackedResourceBytes() == 192,
+                   "two-slot target resource diagnostics");
+
+  const VkImage firstImage = wyrm::graphics::colorImage(device);
+  wyrm::graphics::selectFrameSlot(device, 1);
+  const VkImage secondImage = wyrm::graphics::colorImage(device);
+  passed &= expect(wyrm::graphics::frameSlot(device) == 1 && firstImage != VK_NULL_HANDLE &&
+                       secondImage != VK_NULL_HANDLE && firstImage != secondImage,
+                   "selected slot exposes its own final color image");
+
+  device.clear({31, 57, 93, 255});
+  auto pixels = device.pixels();
+  passed &= expect(pixels.size() == 12 && pixels[0] == wyrm::graphics::Pixel{31, 57, 93, 255},
+                   "clear and readback use the selected frame slot");
+  wyrm::graphics::selectFrameSlot(device, 0);
+  pixels = device.pixels();
+  passed &= expect(pixels.size() == 12 && pixels[0] == wyrm::graphics::Pixel{},
+                   "frame slots retain independent color contents");
+
+  wyrm::graphics::selectFrameSlot(device, 1);
+  device.resize({2, 3});
+  const auto resizedExtent = wyrm::graphics::frameSlotExtent(device);
+  passed &= expect(wyrm::graphics::frameSlot(device) == 1 && resizedExtent.width == 2 &&
+                       resizedExtent.height == 3,
+                   "resize preserves the selected slot while updating all slot extents");
+  passed &= expect(device.trackedResourceCount() == 4 && device.trackedResourceBytes() == 96,
+                   "resize updates two-slot resource diagnostics");
+  pixels = device.pixels();
+  passed &= expect(pixels.size() == 6 && pixels[0] == wyrm::graphics::Pixel{},
+                   "resized selected slot is initialized and readable");
+  device.collectGarbage();
+  const wyrm::graphics::ResourceStats stableResources = device.resourceStats();
+  const std::array<wyrm::core::Extent2D, 3> resizeCycles{
+      wyrm::core::Extent2D{1, 2}, wyrm::core::Extent2D{3, 4}, wyrm::core::Extent2D{4, 3}};
+  for (const wyrm::core::Extent2D cycleExtent : resizeCycles) {
+    device.resize(cycleExtent);
+    device.collectGarbage();
+    passed &= expect(device.resourceStats() == stableResources,
+                     "LVK live resource counts return to baseline after resize collection");
+  }
+  passed &= expectThrows<std::out_of_range>(
+      [&] { wyrm::graphics::selectFrameSlot(device, 2); }, "frame slot index range");
+  return passed;
+}
 
 }  // namespace
 
 int main(int argc, char** argv) {
   bool enableValidation = false;
+  bool enableValidationSync = false;
   if (argc == 2 && std::string_view(argv[1]) == "--validation") {
     enableValidation = true;
+  } else if (argc == 2 && std::string_view(argv[1]) == "--validation-sync") {
+    enableValidation = true;
+    enableValidationSync = true;
   } else if (argc != 1) {
-    std::cerr << "usage: wyrm_graphics_test [--validation]\n";
+    std::cerr << "usage: wyrm_graphics_test [--validation|--validation-sync]\n";
     return 2;
   }
 
   bool passed = true;
   passed &= testTransferLimits();
   passed &= testExtensionValidation();
-  passed &= testDeviceLifecycleAndPixels(enableValidation);
+  passed &= testFrameSlotConfiguration();
+  passed &= testDeviceLifecycleAndPixels(enableValidation, enableValidationSync);
+  passed &= testDeviceFrameSlots();
   return passed ? 0 : 1;
 }

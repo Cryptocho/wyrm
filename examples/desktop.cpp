@@ -63,7 +63,8 @@ int main(int argc, char** argv) try {
   }
   const auto extensions = window.requiredVulkanInstanceExtensions();
   wyrm::graphics::Device device({.extent = window.framebufferExtent(), .enableValidation = options.validation,
-                                 .instanceExtensions = extensions});
+                                 .instanceExtensions = extensions, .framesInFlight = 2,
+                                 .enableValidationSync = options.validationSync});
   std::unique_ptr<wyrm::metrics::Recorder> recorder;
   if (!options.benchmark.empty()) recorder = std::make_unique<wyrm::metrics::Recorder>(device);
   wyrm::platform::VulkanPresenter presenter(window, device, options.selfTest);
@@ -71,6 +72,7 @@ int main(int argc, char** argv) try {
   wyrm::examples::archive::verifySceneInputs(scene, manifest);
   wyrm::examples::archive::applyScene(scene, wyrm::examples::archive::cameraAt(manifest, options.camera, options.frame));
   wyrm::render3d::Renderer renderer(device);
+  if (options.version != "A") wyrm::examples::archive::applyRenderSettings(renderer, options);
   const auto draw = [&](bool presentFrame = true) {
     const auto size = window.framebufferExtent();
     if (size.empty()) return false;
@@ -80,9 +82,13 @@ int main(int argc, char** argv) try {
       device.resize(size);
       presenter.resize(size);
     }
-    device.clear({3, 9, 19, 255});
-    renderer.drawBackground(scene);
-    renderer.draw(scene);
+    if (options.version == "A") {
+      device.clear({3, 9, 19, 255});
+      renderer.drawBackground(scene);
+      renderer.draw(scene);
+    } else {
+      renderer.renderFrame(scene);
+    }
     return presentFrame ? presenter.present() : true;
   };
   const auto update = [&](float dt) { navigate(window, scene.camera, dt); };
@@ -101,8 +107,14 @@ int main(int argc, char** argv) try {
       recorder->endFrame(presented);
       if (!presented) throw std::runtime_error("benchmark frame was not presented (window minimized or swapchain unavailable)");
     }
+    recorder->drain();
+    presenter.drain();
     const auto extent = device.extent();
-    recorder->writeJson(options.benchmark, options.version, extent.width, extent.height, 120, 600, 0);
+    const std::string settingsJson = options.version == "A" ? std::string{} : renderer.settingsJson();
+    const std::string graphJson = options.version == "A" ? std::string{} :
+        wyrm::examples::archive::renderGraphLabelsJson(renderer.lastGraph());
+    recorder->writeJson(options.benchmark, options.version, extent.width, extent.height, 120, 600, 0,
+                        settingsJson, graphJson);
   } else if (options.playPath) {
     std::cout << "Playing the fixed 480-frame camera path at 60 Hz.\n";
     const auto step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -136,7 +148,8 @@ int main(int argc, char** argv) try {
     wyrm::examples::archive::writeMetadata(
         options.metadata, manifest, options.version, wyrm::examples::sourceCommit(),
         wyrm::examples::shaderHashesJson(), wyrm::examples::geometrySourceSha256(),
-        options.camera, finalFrame, device.extent().width, device.extent().height, scene, options.screenshot);
+        options.camera, finalFrame, device.extent().width, device.extent().height, scene, options.screenshot,
+        options.version == "A" ? nullptr : &renderer);
   }
   return 0;
 } catch (const std::exception& error) {

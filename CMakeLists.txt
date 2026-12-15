@@ -1,7 +1,13 @@
 cmake_minimum_required(VERSION 3.27)
-project(Wyrm VERSION 0.1.0 LANGUAGES C CXX)
 
-include(CTest)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  project(Wyrm VERSION 0.1.0 LANGUAGES C CXX)
+  include(CTest)
+endif()
+
+set(_WYRM_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+set(_WYRM_BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}")
+set(_WYRM_SHADER_ARTIFACTS "")
 
 option(WYRM_BUILD_HEADLESS "Build the Vulkan/LVK offscreen graphics slice" OFF)
 option(WYRM_BUILD_2D "Build the standalone pure-2D skyline example" OFF)
@@ -15,33 +21,57 @@ set(WYRM_RADEON_ICD "" CACHE FILEPATH "Optional Radeon Vulkan ICD manifest used 
 set(WYRM_LAVAPIPE_ICD "" CACHE FILEPATH "Optional Lavapipe Vulkan ICD manifest used by CTest")
 set(WYRM_EXPECT_BUILD_STAGE "" CACHE STRING "Assert the archive stage selected by examples/archive/build-stage.txt")
 set_property(CACHE WYRM_EXPECT_BUILD_STAGE PROPERTY STRINGS A current)
-set(_wyrm_stage_file "${CMAKE_CURRENT_SOURCE_DIR}/examples/archive/build-stage.txt")
+set(_wyrm_stage_file "${_WYRM_SOURCE_DIR}/examples/archive/build-stage.txt")
 file(READ "${_wyrm_stage_file}" _wyrm_build_stage)
 string(STRIP "${_wyrm_build_stage}" _wyrm_build_stage)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-  "${_wyrm_stage_file}" "${CMAKE_CURRENT_SOURCE_DIR}/examples/archive/shots.json")
-set(_wyrm_geometry_source "${CMAKE_CURRENT_SOURCE_DIR}/examples/observatory.cpp")
-set(_wyrm_scene_shader "${CMAKE_CURRENT_SOURCE_DIR}/shaders/render3d/scene.slang")
-set(_wyrm_sky_shader "${CMAKE_CURRENT_SOURCE_DIR}/shaders/render3d/sky.slang")
+  "${_wyrm_stage_file}" "${_WYRM_SOURCE_DIR}/examples/archive/shots.json")
+set(_wyrm_geometry_source "${_WYRM_SOURCE_DIR}/examples/observatory.cpp")
+file(GLOB_RECURSE _wyrm_render3d_shader_sources CONFIGURE_DEPENDS LIST_DIRECTORIES false
+  "${_WYRM_SOURCE_DIR}/shaders/render3d/*.slang")
+list(SORT _wyrm_render3d_shader_sources)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-  "${_wyrm_geometry_source}" "${_wyrm_scene_shader}" "${_wyrm_sky_shader}")
-execute_process(COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse HEAD
+  "${_wyrm_geometry_source}" ${_wyrm_render3d_shader_sources})
+execute_process(COMMAND git -C "${_WYRM_SOURCE_DIR}" rev-parse HEAD
   OUTPUT_VARIABLE _wyrm_source_commit OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
 if(NOT _wyrm_source_commit)
   set(_wyrm_source_commit "unknown")
 endif()
 file(SHA256 "${_wyrm_geometry_source}" _wyrm_geometry_sha256)
-file(SHA256 "${_wyrm_scene_shader}" _wyrm_scene_shader_sha256)
-file(SHA256 "${_wyrm_sky_shader}" _wyrm_sky_shader_sha256)
+set(_wyrm_shader_hashes_json "{")
+set(_wyrm_shader_scene_sha256 "")
+set(_wyrm_shader_sky_sha256 "")
+set(_wyrm_first_shader TRUE)
+foreach(_shader_source IN LISTS _wyrm_render3d_shader_sources)
+  file(SHA256 "${_shader_source}" _shader_sha256)
+  file(RELATIVE_PATH _shader_relative "${_WYRM_SOURCE_DIR}" "${_shader_source}")
+  if(NOT _wyrm_first_shader)
+    string(APPEND _wyrm_shader_hashes_json ",")
+  endif()
+  string(APPEND _wyrm_shader_hashes_json "\"${_shader_relative}\":\"${_shader_sha256}\"")
+  set(_wyrm_first_shader FALSE)
+  if(_shader_relative STREQUAL "shaders/render3d/scene.slang")
+    set(_wyrm_shader_scene_sha256 "${_shader_sha256}")
+  elseif(_shader_relative STREQUAL "shaders/render3d/sky.slang")
+    set(_wyrm_shader_sky_sha256 "${_shader_sha256}")
+  endif()
+endforeach()
+string(APPEND _wyrm_shader_hashes_json "}")
+if(_wyrm_build_stage STREQUAL "A")
+  set(_wyrm_shader_hashes_json
+    "{\"shaders/render3d/scene.slang\":\"${_wyrm_shader_scene_sha256}\",\"shaders/render3d/sky.slang\":\"${_wyrm_shader_sky_sha256}\"}")
+endif()
+string(REPLACE "\"" "\\\"" _wyrm_shader_hashes_macro "${_wyrm_shader_hashes_json}")
 
 function(wyrm_set_archive_identity target)
   target_compile_definitions(${target} PRIVATE
     "WYRM_BUILD_STAGE=\"${_wyrm_build_stage}\""
     "WYRM_SOURCE_COMMIT=\"${_wyrm_source_commit}\""
     "WYRM_GEOMETRY_SHA256=\"${_wyrm_geometry_sha256}\""
-    "WYRM_SHADER_SCENE_SHA256=\"${_wyrm_scene_shader_sha256}\""
-    "WYRM_SHADER_SKY_SHA256=\"${_wyrm_sky_shader_sha256}\""
-    "WYRM_SHOTS_FILE=\"${CMAKE_CURRENT_SOURCE_DIR}/examples/archive/shots.json\"")
+    "WYRM_SHADER_SCENE_SHA256=\"${_wyrm_shader_scene_sha256}\""
+    "WYRM_SHADER_SKY_SHA256=\"${_wyrm_shader_sky_sha256}\""
+    "WYRM_SHADER_HASHES_JSON=\"${_wyrm_shader_hashes_macro}\""
+    "WYRM_SHOTS_FILE=\"${_WYRM_SOURCE_DIR}/examples/archive/shots.json\"")
 endfunction()
 
 if(NOT _wyrm_build_stage STREQUAL "A" AND NOT _wyrm_build_stage STREQUAL "current")
@@ -50,6 +80,7 @@ endif()
 if(WYRM_EXPECT_BUILD_STAGE AND NOT WYRM_EXPECT_BUILD_STAGE STREQUAL _wyrm_build_stage)
   message(FATAL_ERROR "Requested archive stage '${WYRM_EXPECT_BUILD_STAGE}' does not match source stage '${_wyrm_build_stage}'")
 endif()
+# To rebuild A: `git worktree add <path> 32c5d9bbb8d2fc47de5e1b3ad0d147852c138a9b && cd <path> && cmake --preset archive-A`.
 
 
 function(wyrm_enable_warnings target)
@@ -81,6 +112,9 @@ if(WYRM_ENABLE_VALIDATION AND NOT _wyrm_needs_vulkan)
 endif()
 
 if(_wyrm_needs_vulkan)
+  if(NOT CMAKE_C_COMPILER_LOADED)
+    enable_language(C)
+  endif()
   include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/FirstLight.cmake")
 endif()
 if(TARGET wyrm_graphics AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/metrics/recorder.cpp")
@@ -108,6 +142,22 @@ endif()
 if(WYRM_BUILD_3D OR WYRM_BUILD_MIXED OR WYRM_BUILD_DESKTOP)
   include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Render3D.cmake")
 endif()
+list(REMOVE_DUPLICATES _WYRM_SHADER_ARTIFACTS)
+list(SORT _WYRM_SHADER_ARTIFACTS)
+set(_wyrm_compiled_shader_paths_json "[")
+set(_wyrm_first_compiled_shader TRUE)
+foreach(_shader_artifact IN LISTS _WYRM_SHADER_ARTIFACTS)
+  file(RELATIVE_PATH _shader_artifact_relative "${_WYRM_BINARY_DIR}" "${_shader_artifact}")
+  file(TO_CMAKE_PATH "${_shader_artifact_relative}" _shader_artifact_relative)
+  if(NOT _wyrm_first_compiled_shader)
+    string(APPEND _wyrm_compiled_shader_paths_json ",")
+  endif()
+  string(APPEND _wyrm_compiled_shader_paths_json "\"${_shader_artifact_relative}\"")
+  set(_wyrm_first_compiled_shader FALSE)
+endforeach()
+string(APPEND _wyrm_compiled_shader_paths_json "]\n")
+file(MAKE_DIRECTORY "${_WYRM_BINARY_DIR}/shaders")
+file(WRITE "${_WYRM_BINARY_DIR}/shaders/compiled-shaders.json" "${_wyrm_compiled_shader_paths_json}")
 
 function(wyrm_add_showcase target scene)
   add_executable(${target} examples/showcase.cpp examples/observatory.cpp)
@@ -276,6 +326,44 @@ if(BUILD_TESTING)
       set(_png "${CMAKE_CURRENT_BINARY_DIR}/render3d-${driver}.png")
       wyrm_add_vulkan_test(render3d ${driver} wyrm_render3d_test "${_png}")
     endforeach()
+    if(EXISTS "${_WYRM_SOURCE_DIR}/tests/render3d/legacy_sync_test.cpp")
+      add_executable(wyrm_legacy_sync_test
+        "${_WYRM_SOURCE_DIR}/tests/render3d/legacy_sync_test.cpp")
+      target_link_libraries(wyrm_legacy_sync_test PRIVATE wyrm::render3d)
+      wyrm_add_render_test(wyrm_legacy_sync_test)
+      if(_lavapipe_icd AND EXISTS "${_lavapipe_icd}")
+        add_test(NAME render3d_legacy_sync_lavapipe
+          COMMAND "${CMAKE_COMMAND}" -E env
+            ${_vulkan_environment}
+            "VK_DRIVER_FILES=${_lavapipe_icd}"
+            "${CMAKE_COMMAND}"
+            "-DWYRM_PROGRAM=$<TARGET_FILE:wyrm_legacy_sync_test>"
+            "-DWYRM_ARGUMENTS="
+            "-DWYRM_EXPECT_VALIDATION=OFF"
+            -P "${_WYRM_SOURCE_DIR}/tests/run_vulkan_example.cmake")
+        set_tests_properties(render3d_legacy_sync_lavapipe PROPERTIES TIMEOUT 60)
+      endif()
+    endif()
+
+    file(GLOB _wyrm_render3d_test_sources CONFIGURE_DEPENDS
+      "${_WYRM_SOURCE_DIR}/tests/render3d/*.cpp")
+    if(EXISTS "${_WYRM_SOURCE_DIR}/tests/render3d/graph_test.cpp")
+      add_executable(wyrm_graph_test "${_WYRM_SOURCE_DIR}/tests/render3d/graph_test.cpp")
+      target_link_libraries(wyrm_graph_test PRIVATE wyrm::render3d)
+      wyrm_add_render_test(wyrm_graph_test)
+      add_test(NAME render3d_graph COMMAND "$<TARGET_FILE:wyrm_graph_test>")
+    endif()
+
+    file(GLOB _wyrm_hdr_test_sources CONFIGURE_DEPENDS
+      "${_WYRM_SOURCE_DIR}/tests/hdr/*.cpp")
+    if(TARGET wyrm::render2d AND EXISTS "${_WYRM_SOURCE_DIR}/tests/hdr/hud_test.cpp")
+      add_executable(wyrm_hdr_hud_test "${_WYRM_SOURCE_DIR}/tests/hdr/hud_test.cpp")
+      target_link_libraries(wyrm_hdr_hud_test PRIVATE wyrm::render2d wyrm::render3d)
+      wyrm_add_render_test(wyrm_hdr_hud_test)
+      foreach(driver IN LISTS _drivers)
+        wyrm_add_vulkan_test(hdr_hud ${driver} wyrm_hdr_hud_test)
+      endforeach()
+    endif()
   endif()
 
   if(TARGET wyrm::graphics)

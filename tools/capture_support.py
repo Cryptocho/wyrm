@@ -204,8 +204,47 @@ def png_dimensions(path: Path) -> tuple[int, int]:
     return width, height
 
 
-def shader_hashes(build_dir: Path) -> dict[str, str]:
+def shader_hashes(build_dir: Path, *, require_manifest: bool = False) -> dict[str, str]:
     shader_dir = build_dir / "shaders"
+    if shader_dir.is_symlink():
+        raise ValueError(f"shader output directory must not be a symlink: {shader_dir}")
+    manifest = shader_dir / "compiled-shaders.json"
+    if manifest.is_symlink():
+        raise ValueError(f"compiled shader artifact list must not be a symlink: {manifest}")
+    if manifest.is_file():
+        try:
+            listed = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"invalid compiled shader artifact list {manifest}: {exc}") from exc
+        if not isinstance(listed, list) or not listed or any(not isinstance(item, str) or not item for item in listed):
+            raise ValueError(f"compiled shader artifact list must be a non-empty string array: {manifest}")
+        if len(set(listed)) != len(listed):
+            raise ValueError(f"compiled shader artifact list contains duplicates: {manifest}")
+        result: dict[str, str] = {}
+        root = build_dir.resolve()
+        for item in listed:
+            relative = Path(item)
+            if relative.as_posix() != item:
+                raise ValueError(f"compiled shader artifact path is not canonical: {item!r}")
+            if relative.is_absolute() or ".." in relative.parts or relative.suffix != ".spv":
+                raise ValueError(f"invalid compiled shader artifact path: {item!r}")
+            path = build_dir / relative
+            component = build_dir
+            for part in relative.parts:
+                component /= part
+                if component.is_symlink():
+                    raise ValueError(f"compiled shader artifact path contains a symlink: {item!r}")
+            if not path.is_file():
+                raise ValueError(f"compiled shader artifact listed by CMake is missing: {path}")
+            try:
+                resolved = path.resolve(strict=True)
+                resolved.relative_to(root)
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"compiled shader artifact escapes the build directory: {path}") from exc
+            result[relative.as_posix()] = sha256_file(path)
+        return dict(sorted(result.items()))
+    if require_manifest:
+        raise ValueError(f"compiled shader artifact list is missing: {manifest}")
     if not shader_dir.is_dir():
         return {}
     return {path.relative_to(build_dir).as_posix(): sha256_file(path)

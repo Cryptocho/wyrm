@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from pathlib import Path
 import statistics
 import subprocess
@@ -24,8 +25,6 @@ B_EFFECTS_OFF = (
     "--disable", "volume",
     "--disable", "bloom",
     "--disable", "aa",
-    "--disable", "point-glow",
-    "--disable", "fog",
 )
 
 
@@ -92,6 +91,14 @@ def stage_values(samples: list[dict[str, Any]], stage: str) -> list[float]:
             values.append(float(stages[stage]))
     return values
 
+def pass_values(samples: list[dict[str, Any]], stage: str) -> list[float]:
+    values: list[float] = []
+    for sample in samples:
+        passes = sample.get("gpu_passes_ms")
+        if isinstance(passes, dict) and isinstance(passes.get(stage), (int, float)):
+            values.append(float(passes[stage]))
+    return values
+
 
 def run_program(args: argparse.Namespace, output_dir: Path, run_id: str,
                 width: int, height: int, round_index: int, effects_off: bool) -> Path:
@@ -137,7 +144,7 @@ def run_program(args: argparse.Namespace, output_dir: Path, run_id: str,
         raw = json.loads(raw_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
         raise BenchmarkError(f"invalid native metrics JSON {raw_path}: {error}") from error
-    validate_raw(raw, raw_path, width, height)
+    validate_raw(raw, raw_path, width, height, args.stage, effects_off)
     if args.stage == "A" and raw.get("version") != "A":
         raise BenchmarkError(f"stage A requires the immutable A executable, got version={raw.get('version')!r}")
     if args.stage != "A" and raw.get("version") == "A":
@@ -149,7 +156,26 @@ def run_program(args: argparse.Namespace, output_dir: Path, run_id: str,
     return raw_path
 
 
-def validate_raw(raw: Any, path: Path, width: int, height: int) -> None:
+def setting_flag(settings: dict[str, Any], name: str, *aliases: str) -> bool:
+    for key in (name, *aliases):
+        if key in settings:
+            value = settings[key]
+            if not isinstance(value, bool):
+                raise BenchmarkError(f"render_settings.{key} must be a boolean")
+            return value
+    raise BenchmarkError(f"render_settings is missing {name}")
+
+def assert_legacy_effects_unchanged(full_settings: dict[str, Any],
+                                    off_settings: dict[str, Any], context: str) -> None:
+    for name, aliases in (("point_glow", ("pointGlow",)), ("fog", ())):
+        if setting_flag(full_settings, name, *aliases) != setting_flag(off_settings, name, *aliases):
+            raise BenchmarkError(
+                f"{context} changed legacy {name}; only IBL, AO, volume, Bloom and AA may be disabled"
+            )
+
+
+def validate_raw(raw: Any, path: Path, width: int, height: int,
+                 stage: str, effects_off: bool) -> None:
     if not isinstance(raw, dict) or raw.get("schema_version") != 1:
         raise BenchmarkError(f"unsupported native benchmark schema in {path}")
     if raw.get("resolution_stable") is not True:
@@ -172,18 +198,143 @@ def validate_raw(raw: Any, path: Path, width: int, height: int) -> None:
         raise BenchmarkError(f"native benchmark is missing GPU/driver identity: {path}")
     if not isinstance(device.get("timestamp_queries"), bool):
         raise BenchmarkError(f"native benchmark must declare timestamp query capability: {path}")
+    if stage in ("B", "C"):
+        drain_calls = raw.get("shutdown_drain_calls")
+        drain_ms = raw.get("shutdown_drain_ms")
+        if (not isinstance(drain_calls, int) or isinstance(drain_calls, bool) or drain_calls != 1 or
+                not isinstance(drain_ms, (int, float)) or isinstance(drain_ms, bool) or
+                not math.isfinite(float(drain_ms)) or drain_ms < 0):
+            raise BenchmarkError(f"B/C native benchmark must report one successful final drain: {path}")
+        shutdown_wait_calls = raw.get("shutdown_wait_calls")
+        shutdown_wait_ms = raw.get("shutdown_wait_ms")
+        wait_call_parts = [raw.get(f"shutdown_{kind}_wait_calls") for kind in ("render", "present", "other")]
+        wait_ms_parts = [raw.get(f"shutdown_{kind}_wait_ms") for kind in ("render", "present", "other")]
+        if (not isinstance(shutdown_wait_calls, int) or isinstance(shutdown_wait_calls, bool) or
+                shutdown_wait_calls < 0 or any(not isinstance(value, int) or isinstance(value, bool) or value < 0
+                                               for value in wait_call_parts) or
+                sum(wait_call_parts) != shutdown_wait_calls):
+            raise BenchmarkError(f"invalid typed shutdown-wait counters: {path}")
+        if (not isinstance(shutdown_wait_ms, (int, float)) or isinstance(shutdown_wait_ms, bool) or
+                not math.isfinite(float(shutdown_wait_ms)) or shutdown_wait_ms < 0 or
+                any(not isinstance(value, (int, float)) or isinstance(value, bool) or
+                    not math.isfinite(float(value)) or value < 0 for value in wait_ms_parts) or
+                not math.isclose(float(shutdown_wait_ms), sum(float(value) for value in wait_ms_parts),
+                                 rel_tol=1e-6, abs_tol=1e-6)):
+            raise BenchmarkError(f"invalid typed shutdown-wait durations: {path}")
+
+    render_graph: list[str] | None = None
+    if stage in ("B", "C"):
+        settings = raw.get("render_settings")
+        if not isinstance(settings, dict):
+            raise BenchmarkError(f"native B/C benchmark is missing effective render_settings: {path}")
+        flags = {
+            "ibl": setting_flag(settings, "ibl"),
+            "ao": setting_flag(settings, "ao"),
+            "volume": setting_flag(settings, "volume", "volumetric"),
+            "bloom": setting_flag(settings, "bloom"),
+            "aa": setting_flag(settings, "aa"),
+            "point_glow": setting_flag(settings, "point_glow", "pointGlow"),
+            "fog": setting_flag(settings, "fog"),
+        }
+        debug = settings.get("debug", settings.get("debugView"))
+        if debug not in ("final", "Final", 0):
+            raise BenchmarkError(f"performance benchmark must use the final debug view: {path}")
+        exposure = settings.get("exposure_ev", settings.get("exposureEV"))
+        if not isinstance(exposure, (int, float)) or isinstance(exposure, bool) or not math.isfinite(float(exposure)):
+            raise BenchmarkError(f"render_settings must include a finite exposure value: {path}")
+        if effects_off:
+            still_enabled = [name for name in ("ibl", "ao", "volume", "bloom", "aa") if flags[name]]
+            if still_enabled:
+                raise BenchmarkError(f"new-effects-off request did not disable {still_enabled}: {path}")
+        else:
+            disabled = [name for name in ("ibl", "ao", "volume", "bloom", "aa") if not flags[name]]
+            if disabled:
+                raise BenchmarkError(f"default benchmark unexpectedly disabled effects {disabled}: {path}")
+
+        graph = raw.get("render_graph")
+        if not isinstance(graph, list) or not graph or any(not isinstance(name, str) or not name for name in graph):
+            raise BenchmarkError(f"native B/C benchmark is missing actual render_graph labels: {path}")
+        if len(set(graph)) != len(graph):
+            raise BenchmarkError(f"native render_graph contains duplicate labels: {path}")
+        allowed_graph = {
+            "shadow", "prepass", "ao", "ao-denoise", "sky-opaque",
+            "scatter", "scatter-composite", "tone-map", "fxaa",
+        }
+        if any(name not in allowed_graph and
+               re.fullmatch(r"bloom-(?:down|up)\.\d+", name) is None for name in graph):
+            raise BenchmarkError(f"native render_graph contains an unknown stage label: {path}")
+        if not {"shadow", "sky-opaque", "tone-map"}.issubset(graph):
+            raise BenchmarkError(f"native render_graph is missing mandatory stages: {path}")
+        ao_passes = {"prepass", "ao", "ao-denoise"}
+        if flags["ao"] and not ao_passes.issubset(graph):
+            raise BenchmarkError(f"effective AO setting is missing selected graph passes: {path}")
+        if not flags["ao"] and ao_passes.intersection(graph):
+            raise BenchmarkError(f"disabled AO still selected graph passes: {path}")
+        scatter_passes = {"scatter", "scatter-composite"}
+        if flags["volume"] and not scatter_passes.issubset(graph):
+            raise BenchmarkError(f"effective volume setting is missing selected graph passes: {path}")
+        if not flags["volume"] and scatter_passes.intersection(graph):
+            raise BenchmarkError(f"disabled volume still selected graph passes: {path}")
+        bloom_passes = [name for name in graph if name.startswith("bloom-down.") or name.startswith("bloom-up.")]
+        if flags["bloom"] != bool(bloom_passes):
+            raise BenchmarkError(f"effective Bloom setting disagrees with selected graph passes: {path}")
+        if flags["aa"] != ("fxaa" in graph):
+            raise BenchmarkError(f"effective AA setting disagrees with selected graph passes: {path}")
+        render_graph = graph
+        for sample in samples:
+            submit_parts = []
+            for key in ("render_submissions", "present_submissions", "other_submissions"):
+                value = sample.get(key)
+                if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                    raise BenchmarkError(f"native B/C sample is missing valid {key}: {path}")
+                submit_parts.append(value)
+            if sum(submit_parts) != sample.get("submissions"):
+                raise BenchmarkError(f"typed submissions do not sum to submissions: {path}")
+            other_wait_calls = sample.get("other_wait_calls")
+            if not isinstance(other_wait_calls, int) or isinstance(other_wait_calls, bool) or other_wait_calls < 0:
+                raise BenchmarkError(f"native B/C sample is missing valid other_wait_calls: {path}")
+            if sample.get("waits") != sample.get("render_wait_calls", 0) + sample.get("present_wait_calls", 0) + other_wait_calls:
+                raise BenchmarkError(f"wait total does not equal all typed wait calls: {path}")
+
     if device.get("timestamp_queries"):
         misses = device.get("timestamp_query_read_misses")
         if not isinstance(misses, int) or misses != 0:
             raise BenchmarkError(f"nonblocking timestamp query reads were unavailable; complete existing GPU work before writing: {path}")
         for sample in samples:
-            if (not isinstance(sample.get("gpu_frame_ms"), (int, float)) or
-                    not isinstance(sample.get("gpu_render_span_ms"), (int, float))):
+            gpu_frame = sample.get("gpu_frame_ms")
+            span = sample.get("gpu_render_span_ms")
+            if not isinstance(gpu_frame, (int, float)) or not isinstance(span, (int, float)):
                 raise BenchmarkError(f"timestamp queries are reported available but GPU samples are incomplete: {path}")
             stages = sample.get("gpu_stages_ms")
             if not isinstance(stages, dict) or any(not isinstance(stages.get(name), (int, float))
                                                    for name in ("clear", "sky", "shadow", "scene")):
                 raise BenchmarkError(f"timestamp stage samples are incomplete: {path}")
+            if not math.isclose(float(gpu_frame), sum(float(stages[name]) for name in
+                                                     ("clear", "sky", "shadow", "scene")),
+                                rel_tol=1e-6, abs_tol=1e-6):
+                raise BenchmarkError(f"GPU frame total disagrees with legacy stage buckets: {path}")
+            if stage in ("B", "C"):
+                passes = sample.get("gpu_passes_ms")
+                if not isinstance(passes, dict) or set(passes) != set(render_graph or []):
+                    raise BenchmarkError(f"measured graph-pass labels disagree with render_graph: {path}")
+                if any(value is None for value in passes.values()):
+                    raise BenchmarkError(f"selected graph stage is missing a timestamp: {path}")
+                if any(not isinstance(value, (int, float)) or isinstance(value, bool) or
+                       not math.isfinite(float(value)) or value < 0 for value in passes.values()):
+                    raise BenchmarkError(f"invalid graph-pass timing in {path}")
+    elif stage in ("B", "C"):
+        for sample in samples:
+            if sample.get("gpu_frame_ms") is not None or sample.get("gpu_render_span_ms") is not None:
+                raise BenchmarkError(f"GPU frame timing reported without timestamp capability: {path}")
+            stages = sample.get("gpu_stages_ms")
+            if not isinstance(stages, dict) or any(value is not None for value in stages.values()):
+                raise BenchmarkError(f"legacy GPU stages reported without timestamp capability: {path}")
+            passes = sample.get("gpu_passes_ms")
+            if not isinstance(passes, dict) or set(passes) != set(render_graph or []):
+                raise BenchmarkError(f"unavailable graph-pass labels disagree with render_graph: {path}")
+            if any(value is not None for value in passes.values()):
+                raise BenchmarkError(f"GPU graph-pass timing reported without timestamp capability: {path}")
+
     if not isinstance(device.get("present_blit_timestamp_queries"), bool):
         raise BenchmarkError(f"native benchmark must declare present-blit timestamp capability: {path}")
     if device.get("present_blit_timestamp_queries"):
@@ -232,7 +383,10 @@ def summarize_run(stage: str, width: int, height: int, effects_off: bool,
                     "acquire_calls", "present_call_calls", "render_wait_calls", "present_wait_calls"):
             if not isinstance(sample.get(key), int) or sample[key] < 0:
                 raise BenchmarkError(f"invalid {key} counter for {width}x{height}")
-        if sample["waits"] != sample["render_wait_calls"] + sample["present_wait_calls"]:
+        other_wait_calls = sample.get("other_wait_calls", 0)
+        if not isinstance(other_wait_calls, int) or other_wait_calls < 0:
+            raise BenchmarkError(f"invalid other_wait_calls counter for {width}x{height}")
+        if sample["waits"] != sample["render_wait_calls"] + sample["present_wait_calls"] + other_wait_calls:
             raise BenchmarkError(f"wait counter does not match explicit wait calls for {width}x{height}")
     device = dict(raw_runs[0]["device"])
     gpu_name = assert_consistent(raw_runs, ("device", "gpu"), "GPU")
@@ -244,15 +398,27 @@ def summarize_run(stage: str, width: int, height: int, effects_off: bool,
     present_mode = assert_consistent(raw_runs, ("vsync", "present_mode"), "present mode")
     vsync_enabled = assert_consistent(raw_runs, ("vsync", "enabled"), "VSync state")
 
+    render_settings: dict[str, Any] | None = None
+    render_graph: list[str] | None = None
     if stage == "A":
         effects = {name: False for name in ("ibl", "ao", "volumetric", "bloom", "aa")}
         effects_supported = False
         other_effects = {"point_glow": True, "fog": True}
     else:
-        enabled = not effects_off
-        effects = {name: enabled for name in ("ibl", "ao", "volumetric", "bloom", "aa")}
+        render_settings = assert_consistent(raw_runs, ("render_settings",), "effective render settings")
+        render_graph = assert_consistent(raw_runs, ("render_graph",), "actual render graph")
+        effects = {
+            "ibl": setting_flag(render_settings, "ibl"),
+            "ao": setting_flag(render_settings, "ao"),
+            "volumetric": setting_flag(render_settings, "volume", "volumetric"),
+            "bloom": setting_flag(render_settings, "bloom"),
+            "aa": setting_flag(render_settings, "aa"),
+        }
         effects_supported = True
-        other_effects = {"point_glow": enabled, "fog": enabled}
+        other_effects = {
+            "point_glow": setting_flag(render_settings, "point_glow", "pointGlow"),
+            "fog": setting_flag(render_settings, "fog"),
+        }
 
     safe_id = "effects-off" if effects_off else "full"
     combined_samples = output_dir / "benchmark_raw" / f"samples-{safe_id}-{width}x{height}.json"
@@ -285,6 +451,37 @@ def summarize_run(stage: str, width: int, height: int, effects_off: bool,
     def median_count(key: str) -> int | float:
         return statistics.median(int(sample[key]) for sample in samples)
 
+    def optional_median_count(key: str) -> int | float | None:
+        values = [sample.get(key) for sample in samples]
+        if any(not isinstance(value, int) or isinstance(value, bool) or value < 0 for value in values):
+            return None
+        return statistics.median(values)
+
+    pass_names = sorted({
+        name
+        for sample in samples
+        for name in (sample.get("gpu_passes_ms") or {})
+        if isinstance(sample.get("gpu_passes_ms"), dict)
+    })
+    def shutdown_count(key: str) -> int | float | None:
+        values = [raw.get(key) for raw in raw_runs]
+        if any(not isinstance(value, int) or isinstance(value, bool) or value < 0 for value in values):
+            return None
+        return statistics.median(values)
+
+    def shutdown_count_total(key: str) -> int | None:
+        values = [raw.get(key) for raw in raw_runs]
+        if any(not isinstance(value, int) or isinstance(value, bool) or value < 0 for value in values):
+            return None
+        return sum(values)
+
+    def shutdown_ms_distribution(key: str) -> dict[str, float] | None:
+        values = [raw.get(key) for raw in raw_runs]
+        if any(not isinstance(value, (int, float)) or isinstance(value, bool) or
+               not math.isfinite(float(value)) or value < 0 for value in values):
+            return None
+        return distribution([float(value) for value in values])
+
     run: dict[str, Any] = {
         "width": width,
         "height": height,
@@ -312,6 +509,9 @@ def summarize_run(stage: str, width: int, height: int, effects_off: bool,
             name: distribution(stage_values(samples, name)) if timestamp_queries else None
             for name in ("clear", "sky", "shadow", "scene")
         },
+        "render_submissions": optional_median_count("render_submissions"),
+        "present_submissions": optional_median_count("present_submissions"),
+        "other_submissions": optional_median_count("other_submissions"),
         "draw_calls": median_count("draw_calls"),
         "triangles": median_count("triangles"),
         "submissions": median_count("submissions"),
@@ -320,6 +520,7 @@ def summarize_run(stage: str, width: int, height: int, effects_off: bool,
         "present_call_calls": median_count("present_call_calls"),
         "render_wait_calls": median_count("render_wait_calls"),
         "present_wait_calls": median_count("present_wait_calls"),
+        "other_wait_calls": optional_median_count("other_wait_calls"),
         "draw_calls_total": sum(int(sample["draw_calls"]) for sample in samples),
         "triangles_total": sum(int(sample["triangles"]) for sample in samples),
         "submissions_total": sum(int(sample["submissions"]) for sample in samples),
@@ -328,6 +529,13 @@ def summarize_run(stage: str, width: int, height: int, effects_off: bool,
         "present_call_calls_total": sum(int(sample["present_call_calls"]) for sample in samples),
         "render_wait_calls_total": sum(int(sample["render_wait_calls"]) for sample in samples),
         "present_wait_calls_total": sum(int(sample["present_wait_calls"]) for sample in samples),
+        "other_wait_calls_total": sum(int(sample.get("other_wait_calls", 0)) for sample in samples),
+        "render_submissions_total": (sum(int(sample["render_submissions"]) for sample in samples)
+                                     if all(isinstance(sample.get("render_submissions"), int) for sample in samples) else None),
+        "present_submissions_total": (sum(int(sample["present_submissions"]) for sample in samples)
+                                      if all(isinstance(sample.get("present_submissions"), int) for sample in samples) else None),
+        "other_submissions_total": (sum(int(sample["other_submissions"]) for sample in samples)
+                                    if all(isinstance(sample.get("other_submissions"), int) for sample in samples) else None),
         "peak_memory_bytes": memory_peak,
         "memory_metric": memory_metric,
         "memory_reason": memory_reason,
@@ -343,7 +551,24 @@ def summarize_run(stage: str, width: int, height: int, effects_off: bool,
             "notes": "CPU frame time includes acquire/present API calls and explicit wait calls; waits is an explicit synchronization call count, with API call durations reported separately.",
         },
     }
+    if stage in ("B", "C"):
+        for key in ("shutdown_drain_calls", "shutdown_wait_calls",
+                    "shutdown_render_wait_calls", "shutdown_present_wait_calls",
+                    "shutdown_other_wait_calls"):
+            run[key] = shutdown_count(key)
+            run[f"{key}_total"] = shutdown_count_total(key)
+        for key in ("shutdown_drain_ms", "shutdown_wait_ms",
+                    "shutdown_render_wait_ms", "shutdown_present_wait_ms",
+                    "shutdown_other_wait_ms"):
+            run[key] = shutdown_ms_distribution(key)
     run["device"].update({"gpu": gpu_name, "driver": driver, "api": api})
+    if stage in ("B", "C"):
+        run["render_settings"] = render_settings
+        run["render_graph"] = render_graph
+        run["gpu_passes_ms"] = (
+            {name: distribution(pass_values(samples, name)) for name in pass_names}
+            if timestamp_queries else None
+        )
     return run
 
 
@@ -406,6 +631,17 @@ def main() -> int:
         run_paths[(width, height, effects_off)] = raw_paths
         all_runs.append(summarize_run(args.stage, width, height, effects_off, raw_paths, args.output))
 
+    if args.stage == "B":
+        for width, height in SIZES:
+            full_runs = [json.loads(path.read_text(encoding="utf-8"))
+                         for path in run_paths[(width, height, False)]]
+            off_runs = [json.loads(path.read_text(encoding="utf-8"))
+                        for path in run_paths[(width, height, True)]]
+            for round_index, (full, off) in enumerate(zip(full_runs, off_runs), start=1):
+                assert_legacy_effects_unchanged(
+                    full["render_settings"], off["render_settings"],
+                    f"B effects-off round {round_index} at {width}x{height}",
+                )
     first_raw = json.loads(run_paths[(SIZES[0][0], SIZES[0][1], False)][0].read_text(encoding="utf-8"))
     build_root = args.executable.parent
     shader_hash = shader_digest(build_root / "shaders")
@@ -427,7 +663,10 @@ def main() -> int:
             "CPU/GPU distributions are computed from all measured frames across three independent rounds using linear-interpolated P50/P95/P99.",
             "draw_calls, triangles, submissions, and explicit waits are per-frame medians; *_total fields are sums across all 1800 measured frames.",
             "Acquire/present API durations are separate from explicit wait-call counts and present_wait_ms.",
-            "gpu_frame_ms sums isolated clear/sky/shadow/scene intervals; gpu_render_span_ms also includes inter-submit GPU queue gaps.",
+            "gpu_frame_ms sums the disjoint clear/sky/shadow/scene buckets; gpu_render_span_ms also includes inter-submit GPU queue gaps.",
+            "B/C retain effective render_settings and the actual render_graph labels; GPU pass distributions are checked against those labels.",
+            "B effects-off disables only IBL, AO, volume, Bloom and AA; point glow and fog remain at their full-run defaults and are cross-checked.",
+            "One final device drain and any presenter-slot fence waits are reported separately as shutdown_* and excluded from frame samples.",
             "Benchmark captures no screenshot and performs no per-frame image readback.",
         ],
     }

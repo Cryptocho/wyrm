@@ -132,8 +132,10 @@ int main(int argc, char** argv) {
     auto scene = observatory::makeScene();
     wyrm::examples::archive::verifySceneInputs(scene, manifest);
     const auto extent = wyrm::core::Extent2D{options.width, options.height};
-    wyrm::graphics::Device device({.extent = extent, .enableValidation = options.validation});
+    wyrm::graphics::Device device({.extent = extent, .enableValidation = options.validation,
+                                   .enableValidationSync = options.validationSync});
     wyrm::render3d::Renderer renderer(device);
+    if (options.version != "A") wyrm::examples::archive::applyRenderSettings(renderer, options);
 #ifdef WYRM_SHOWCASE_WITH_2D
     auto instrument = wyrm::examples::makeInstrumentTexture(device);
     wyrm::render2d::SpriteBatch sprites(device);
@@ -146,9 +148,13 @@ int main(int argc, char** argv) {
       metadataFrame = options.camera == "path" && sequentialPath ? localFrame : options.frame;
       const auto pose = wyrm::examples::archive::cameraAt(manifest, options.camera, metadataFrame);
       wyrm::examples::archive::applyScene(scene, pose);
-      device.clear({3, 8, 16, 255});
-      renderer.drawBackground(scene);
-      renderer.draw(scene);
+      if (options.version == "A") {
+        device.clear({3, 8, 16, 255});
+        renderer.drawBackground(scene);
+        renderer.draw(scene);
+      } else {
+        renderer.renderFrame(scene);
+      }
       const bool checkFrame = options.selfTest && localFrame == options.frames - 1;
 #ifdef WYRM_SHOWCASE_WITH_2D
       std::vector<wyrm::graphics::Pixel> beforeOverlay;
@@ -179,12 +185,14 @@ int main(int argc, char** argv) {
       if (!options.sequenceDir.empty()) {
         metadataFrame = options.frame;
         wyrm::examples::archive::applyScene(scene, wyrm::examples::archive::cameraAt(manifest, options.camera, metadataFrame));
+        if (options.version != "A") renderer.renderFrame(scene);
         lastImage = firstSequenceImage;
       }
       wyrm::examples::archive::writeMetadata(
           options.metadata, manifest, options.version, wyrm::examples::sourceCommit(),
           wyrm::examples::shaderHashesJson(), wyrm::examples::geometrySourceSha256(),
-          options.camera, metadataFrame, options.width, options.height, scene, lastImage);
+          options.camera, metadataFrame, options.width, options.height, scene, lastImage,
+          options.version == "A" ? nullptr : &renderer);
     }
     std::cout << "Rendered the " << kScene << " Sun Archive scene at " << options.width << 'x' << options.height
               << " for " << options.frames << " frame(s)\n";

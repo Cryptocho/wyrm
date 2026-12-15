@@ -1,6 +1,7 @@
 #pragma once
 
 #include <wyrm/render3d.hpp>
+#include "../cli.hpp"
 
 #include <glm/gtc/matrix_transform.hpp>
 
@@ -339,12 +340,46 @@ inline void verifySceneInputs(const wyrm::Scene& scene, const ShotManifest& mani
         near(live.glowRadius, expected.glowRadius);
   }
   if (!matches)
-    throw std::runtime_error("procedural scene inputs differ from shots manifest; refusing an unlocked A capture");
+    throw std::runtime_error("procedural scene inputs differ from the frozen shots manifest; refusing an archive capture");
 }
 inline void applyScene(wyrm::Scene& scene, const CameraPose& camera) {
   scene.camera.position = camera.position; scene.camera.target = camera.target; scene.camera.up = camera.up;
   scene.camera.verticalFovRadians = glm::radians(camera.fovDeg);
   scene.camera.nearPlane = camera.nearPlane; scene.camera.farPlane = camera.farPlane;
+}
+
+inline wyrm::render3d::DebugView debugView(std::string_view name) {
+  using wyrm::render3d::DebugView;
+  if (name == "final") return DebugView::Final;
+  if (name == "linear") return DebugView::Linear;
+  if (name == "normal") return DebugView::Normal;
+  if (name == "roughness") return DebugView::Roughness;
+  if (name == "depth") return DebugView::Depth;
+  if (name == "shadow") return DebugView::Shadow;
+  if (name == "ao") return DebugView::AO;
+  if (name == "bloom") return DebugView::Bloom;
+  if (name == "metallic") return DebugView::Metallic;
+  if (name == "albedo") return DebugView::Albedo;
+  throw std::invalid_argument("unsupported render debug view: " + std::string(name));
+}
+
+inline void applyRenderSettings(wyrm::render3d::Renderer& renderer, const wyrm::examples::CommandLine& options) {
+  auto settings = renderer.settings();
+  settings.debugView = debugView(options.debug);
+  settings.exposureEV = options.exposure.value_or(-0.75f);
+  const auto toggle = [&](const std::string& effect, bool enabled) {
+    if (effect == "ibl") settings.ibl = enabled;
+    else if (effect == "ao") settings.ao = enabled;
+    else if (effect == "volume") settings.volume = enabled;
+    else if (effect == "bloom") settings.bloom = enabled;
+    else if (effect == "aa") settings.aa = enabled;
+    else if (effect == "point-glow") settings.pointGlow = enabled;
+    else if (effect == "fog") settings.fog = enabled;
+    else throw std::invalid_argument("unsupported render effect: " + effect);
+  };
+  for (const auto& effect : options.disableEffects) toggle(effect, false);
+  for (const auto& effect : options.enableEffects) toggle(effect, true);
+  renderer.setSettings(settings);
 }
 
 inline std::string escape(std::string_view text) {
@@ -369,6 +404,16 @@ inline std::string serialize(const JsonValue& value) {
   const auto& object = std::get<JsonValue::Object>(value.data); std::string out = "{"; bool first = true;
   for (const auto& [key, entry] : object) { if (!first) out += ','; first = false; out += escape(key) + ':' + serialize(entry); }
   return out + '}';
+}
+
+inline std::string renderGraphLabelsJson(std::string_view graphJson) {
+  const auto graph = JsonParser(std::string(graphJson)).parse();
+  const auto& passes = array(member(graph, "passes"), "renderGraph.passes");
+  JsonValue::Array labels;
+  labels.reserve(passes.size());
+  for (const auto& pass : passes)
+    labels.emplace_back(string(member(pass, "label"), "renderGraph pass label"));
+  return serialize(JsonValue{std::move(labels)});
 }
 inline std::string vectorJson(glm::vec3 value) {
   std::ostringstream out; out << std::setprecision(9) << '[' << value.x << ',' << value.y << ',' << value.z << ']'; return out.str();
@@ -429,27 +474,34 @@ inline void writeMetadata(const std::filesystem::path& path, const ShotManifest&
                           std::string_view sourceCommit, std::string_view shaderHashesJson,
                           std::string_view geometrySha256, std::string_view cameraName, std::uint32_t frame,
                           std::uint32_t width, std::uint32_t height, const wyrm::Scene& scene,
-                          const std::filesystem::path& image) {
+                          const std::filesystem::path& image, const wyrm::render3d::Renderer* renderer = nullptr) {
   const auto& camera = scene.camera;
   const auto view = camera.view();
   const auto projection = camera.projection(float(width) / float(height));
-  JsonValue::Object effects;
-  effects.emplace("aa", JsonValue{false});
-  effects.emplace("ao", JsonValue{false});
-  effects.emplace("bloom", JsonValue{false});
-  effects.emplace("directionalShadows", JsonValue{true});
-  effects.emplace("fog", JsonValue{true});
-  effects.emplace("ibl", JsonValue{false});
-  effects.emplace("point-glow", JsonValue{true});
-  effects.emplace("volume", JsonValue{false});
-  JsonValue::Object renderObject;
-  renderObject.emplace("colorTarget", JsonValue{std::string("RGBA8_UNORM")});
-  renderObject.emplace("debugMode", JsonValue{std::string("final")});
-  renderObject.emplace("effectControlsAvailable", JsonValue{false});
-  renderObject.emplace("effects", JsonValue{std::move(effects)});
-  renderObject.emplace("fixedStepHz", JsonValue{double(manifest.fixedStepHz)});
-  renderObject.emplace("pipeline", JsonValue{std::string("first-light-original")});
-  const std::string renderSettings = serialize(JsonValue{std::move(renderObject)});
+  std::string renderSettings;
+  if (stage == "A") {
+    JsonValue::Object effects;
+    effects.emplace("aa", JsonValue{false});
+    effects.emplace("ao", JsonValue{false});
+    effects.emplace("bloom", JsonValue{false});
+    effects.emplace("directionalShadows", JsonValue{true});
+    effects.emplace("fog", JsonValue{true});
+    effects.emplace("ibl", JsonValue{false});
+    effects.emplace("point-glow", JsonValue{true});
+    effects.emplace("volume", JsonValue{false});
+    JsonValue::Object renderObject;
+    renderObject.emplace("colorTarget", JsonValue{std::string("RGBA8_UNORM")});
+    renderObject.emplace("debugMode", JsonValue{std::string("final")});
+    renderObject.emplace("effectControlsAvailable", JsonValue{false});
+    renderObject.emplace("effects", JsonValue{std::move(effects)});
+    renderObject.emplace("fixedStepHz", JsonValue{double(manifest.fixedStepHz)});
+    renderObject.emplace("pipeline", JsonValue{std::string("first-light-original")});
+    renderSettings = serialize(JsonValue{std::move(renderObject)});
+  } else {
+    if (!renderer) throw std::invalid_argument("B/C metadata requires the live renderer settings and graph");
+    if (renderer->lastGraph().empty()) throw std::runtime_error("B/C metadata requires an executed renderFrame graph");
+    renderSettings = renderer->settingsJson();
+  }
   std::error_code ec;
   if (!path.parent_path().empty()) std::filesystem::create_directories(path.parent_path(), ec);
   if (ec) throw std::runtime_error("cannot create metadata directory: " + ec.message());
@@ -471,8 +523,9 @@ inline void writeMetadata(const std::filesystem::path& path, const ShotManifest&
       << ", \"shaderHashes\": " << shaderHashesJson << ", \"geometrySourceSha256\": " << escape(geometrySha256) << "},\n"
       << "  \"sceneInputs\": " << serialize(manifest.sceneInputs) << ",\n"
       << "  \"liveSceneParameters\": " << sceneParametersJson(scene) << ",\n"
-      << "  \"renderSettings\": " << renderSettings << ",\n"
-      << "  \"image\": " << escape(image.generic_string()) << "\n}\n";
+      << "  \"renderSettings\": " << renderSettings << ",\n";
+  if (stage != "A" && renderer) out << "  \"renderGraph\": " << escape(renderer->lastGraph()) << ",\n";
+  out << "  \"image\": " << escape(image.generic_string()) << "\n}\n";
   if (!out) throw std::runtime_error("failed while writing metadata: " + path.string());
 }
 
