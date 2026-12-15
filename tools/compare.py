@@ -10,7 +10,9 @@ import math
 import os
 import re
 import shutil
+import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -31,6 +33,7 @@ BASELINE_A_COMMIT = "c19a934cc6a206b9f3f67ab9df1a6753e5634756"
 NATIVE_NUMBER_ABS_TOLERANCE = 5e-8
 FINAL_STILLS = {"hero": (1280, 720), "detail": (1280, 720), "ground": (1280, 720), "reverse": (1280, 720)}
 PATH_FRAMES = (0, 120, 240, 360, 479)
+MOTION_VIDEO_RGB_MAE_TOLERANCE = 3.0
 EFFECTS = ("ibl", "ao", "volume", "bloom", "aa")
 DEBUG_VIEWS = ("linear", "normal", "roughness", "depth", "shadow", "ao", "bloom", "metallic", "albedo")
 TEST_IDS = tuple(f"T{i:02d}" for i in range(1, 9))
@@ -332,6 +335,261 @@ def validate_native_asset_identity(stage: str, status: Any, metadata: dict[str, 
 def rel_url(source: Path, output: Path) -> str:
     return quote(Path(os.path.relpath(source, output)).as_posix(), safe="/._-~:@")
 
+def motion_png_signature(path: Path, label: str, errors: list[str]) -> dict[str, Any] | None:
+    try:
+        with Image.open(path) as image:
+            image_format = image.format
+            image.load()
+            rgba = image.convert("RGBA")
+            signature = {
+                "width": rgba.width,
+                "height": rgba.height,
+                "rgba_sha256": sha256_bytes(rgba.tobytes()),
+            }
+    except (OSError, ValueError) as exc:
+        errors.append(f"{label} is not a readable PNG: {exc}")
+        return None
+    if image_format != "PNG":
+        errors.append(f"{label} is {image_format}, expected PNG")
+    if (signature["width"], signature["height"]) != (1280, 720):
+        errors.append(f"{label} must be 1280x720")
+    return signature
+
+
+def validate_motion_receipt_identity(stage: str, receipt: dict[str, Any],
+                                     manifest_entry: dict[str, Any], errors: list[str]) -> None:
+    manifest = manifest_entry["manifest"]
+    if receipt.get("schema") != "wyrm.motion-capture.v1" or receipt.get("stage") != stage:
+        errors.append(f"{stage} motion capture receipt schema/stage is invalid")
+    if receipt.get("status") != "success":
+        errors.append(f"{stage} motion capture receipt status must be 'success', got {receipt.get('status')!r}")
+    git = receipt.get("git")
+    receipt_commit = git.get("commit") if isinstance(git, dict) else None
+    for field in ("source_commit", "build_source_commit"):
+        expected_commit = manifest.get(field)
+        if (not is_git_commit(receipt_commit) or not is_git_commit(expected_commit)
+                or receipt_commit.lower() != expected_commit.lower()):
+            errors.append(f"{stage} motion receipt commit disagrees with manifest {field}")
+    executable = manifest.get("executable") if isinstance(manifest.get("executable"), dict) else {}
+    receipt_executable = receipt.get("executable")
+    if (not isinstance(receipt_executable, dict)
+            or not is_sha(executable.get("sha256"))
+            or not is_sha(receipt_executable.get("sha256"))
+            or receipt_executable["sha256"].lower() != executable["sha256"].lower()):
+        errors.append(f"{stage} motion receipt executable hash disagrees with manifest")
+    shots = receipt.get("shots")
+    expected_shots = manifest.get("camera_manifest_sha256")
+    if not isinstance(shots, dict) or not is_sha(expected_shots):
+        errors.append(f"{stage} motion receipt shots identity is missing")
+    else:
+        before = shots.get("sha256_before", shots.get("sha256"))
+        after = shots.get("sha256_after", shots.get("sha256"))
+        if not is_sha(before) or before.lower() != expected_shots.lower():
+            errors.append(f"{stage} motion receipt shots hash disagrees with manifest")
+        if not is_sha(after) or after.lower() != expected_shots.lower():
+            errors.append(f"{stage} motion receipt shots after-hash disagrees with manifest")
+    if stage in ("B", "C"):
+        expected_compiled = (manifest.get("shader_hashes") or {}).get("compiled")
+        if receipt.get("compiled_shader_hashes") != expected_compiled:
+            errors.append(f"{stage} motion receipt compiled shader hashes disagree with manifest")
+
+
+def validate_motion_still_receipt(stage: str, stage_dir: Path, receipt: dict[str, Any],
+                                  manifest_entry: dict[str, Any], errors: list[str]) -> None:
+    if type(receipt.get("frame_count")) is not int or receipt.get("frame_count") != 480:
+        errors.append(f"{stage} motion receipt frame_count must be 480")
+    frame_size = receipt.get("frame_size")
+    if (not isinstance(frame_size, dict) or type(frame_size.get("width")) is not int
+            or type(frame_size.get("height")) is not int
+            or (frame_size.get("width"), frame_size.get("height")) != (1280, 720)):
+        errors.append(f"{stage} motion receipt frame_size must be 1280x720")
+    preserved_paths = receipt.get("preserved_landmark_pngs")
+    if (not isinstance(preserved_paths, list) or len(preserved_paths) != len(PATH_FRAMES)
+            or any(not isinstance(path, str) or not path for path in preserved_paths)):
+        errors.append(f"{stage} motion receipt must record all five preserved landmark PNGs")
+        preserved_paths = []
+    stills = receipt.get("official_still_comparison")
+    if not isinstance(stills, dict):
+        errors.append(f"{stage} motion receipt official still comparison is missing")
+        stills = {}
+    if stills.get("status") != "match" or stills.get("missing_capture_ids") != []:
+        errors.append(f"{stage} motion receipt official still comparison must match every landmark")
+    manifest_path = manifest_entry.get("manifest_path")
+    comparison_manifest_sha = stills.get("official_manifest_sha256")
+    if (not isinstance(manifest_path, Path) or not manifest_path.is_file()
+            or not is_sha(comparison_manifest_sha)
+            or sha256_file(manifest_path) != comparison_manifest_sha.lower()):
+        errors.append(f"{stage} motion receipt official still comparison manifest hash is invalid")
+    rows = stills.get("comparisons")
+    row_by_frame: dict[int, dict[str, Any]] = {}
+    if not isinstance(rows, list):
+        errors.append(f"{stage} motion receipt official still comparisons must be a list")
+        rows = []
+    for row in rows:
+        if not isinstance(row, dict) or type(row.get("frame")) is not int:
+            errors.append(f"{stage} motion receipt official still comparison row is invalid")
+            continue
+        if row["frame"] in row_by_frame:
+            errors.append(f"{stage} motion receipt duplicates official still frame {row['frame']}")
+        row_by_frame[row["frame"]] = row
+    if set(row_by_frame) != set(PATH_FRAMES):
+        errors.append(f"{stage} motion receipt official still comparisons must cover frames 0, 120, 240, 360, and 479")
+
+    captures = manifest_entry.get("captures", {})
+    for index, frame in enumerate(PATH_FRAMES):
+        try:
+            frame_path = secure_path(stage_dir, f"motion/frames/frame_{frame:03d}.png",
+                                     f"{stage} motion landmark frame {frame}", required=False)
+        except ReportError as exc:
+            errors.append(str(exc))
+            frame_path = None
+        if frame_path is None or not frame_path.is_file():
+            errors.append(f"{stage} motion landmark frame {frame} is missing")
+            continue
+        row = row_by_frame.get(frame)
+        if index >= len(preserved_paths) or row is None:
+            continue
+        if row.get("id") != f"path-{frame:03d}" or row.get("preserved_png") != preserved_paths[index]:
+            errors.append(f"{stage} motion receipt preserved landmark path is inconsistent at frame {frame}")
+        capture = captures.get((f"path-{frame:03d}", "final")) if isinstance(captures, dict) else None
+        if not isinstance(capture, dict):
+            errors.append(f"{stage} manifest lacks official landmark capture path-{frame:03d}")
+            continue
+        official_path = capture.get("_image_path")
+        expected_sha = capture.get("sha256")
+        if not isinstance(official_path, Path) or not official_path.is_file():
+            errors.append(f"{stage} official landmark PNG path-{frame:03d} is missing")
+            continue
+        if (not isinstance(row.get("official_png"), str)
+                or Path(row["official_png"]).name != Path(str(capture.get("file", ""))).name):
+            errors.append(f"{stage} motion receipt official PNG path disagrees at frame {frame}")
+        if (not is_sha(expected_sha)
+                or row.get("official_manifest_sha256") != expected_sha.lower()
+                or row.get("official_file_sha256") != expected_sha.lower()):
+            errors.append(f"{stage} motion receipt official PNG hash disagrees at frame {frame}")
+        if row.get("pixel_identical") is not True:
+            errors.append(f"{stage} motion receipt official landmark pixels differ at frame {frame}")
+        preserved_signature = motion_png_signature(
+            frame_path, f"{stage} motion landmark frame {frame}", errors)
+        official_signature = motion_png_signature(
+            official_path, f"{stage} official landmark PNG path-{frame:03d}", errors)
+        for name, actual_signature in (
+                ("preserved_pixels", preserved_signature),
+                ("official_pixels", official_signature)):
+            recorded_signature = row.get(name)
+            if (actual_signature is None or not isinstance(recorded_signature, dict)
+                    or recorded_signature.get("width") != actual_signature["width"]
+                    or recorded_signature.get("height") != actual_signature["height"]
+                    or recorded_signature.get("rgba_sha256") != actual_signature["rgba_sha256"]):
+                errors.append(f"{stage} motion receipt {name} disagrees with actual PNG at frame {frame}")
+        if (preserved_signature is not None and official_signature is not None
+                and preserved_signature != official_signature):
+            errors.append(f"{stage} motion landmark pixels do not match official frame {frame}")
+
+
+def validate_motion_video(stage: str, video_path: Path, manifest_entry: dict[str, Any],
+                          errors: list[str]) -> None:
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe is None:
+        errors.append(f"{stage} motion validation requires ffprobe")
+        return
+    try:
+        probe_result = subprocess.run(
+            [ffprobe, "-v", "error", "-select_streams", "v:0", "-count_frames",
+             "-show_entries", "format=format_name:stream=codec_name,width,height,r_frame_rate,nb_read_frames",
+             "-of", "json", str(video_path)],
+            capture_output=True, text=True, timeout=120, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        errors.append(f"{stage} motion ffprobe could not inspect the MP4: {exc}")
+        return
+    if probe_result.returncode != 0:
+        errors.append(f"{stage} motion ffprobe failed: {probe_result.stderr.strip()[:240]}")
+        return
+    try:
+        actual_probe = json.loads(probe_result.stdout)
+    except (json.JSONDecodeError, ValueError) as exc:
+        errors.append(f"{stage} motion ffprobe returned invalid JSON: {exc}")
+        return
+    if not isinstance(actual_probe, dict):
+        errors.append(f"{stage} motion ffprobe result must be a JSON object")
+        return
+    video_streams = actual_probe.get("streams")
+    stream = next((item for item in video_streams if isinstance(item, dict)), None) if isinstance(video_streams, list) else None
+    format_info = actual_probe.get("format") if isinstance(actual_probe.get("format"), dict) else {}
+    format_name = format_info.get("format_name")
+    if not isinstance(format_name, str) or "mp4" not in format_name.split(","):
+        errors.append(f"{stage} motion video is not an MP4 container")
+    if (stream is None or stream.get("codec_name") != "h264"
+            or stream.get("width") != 1280 or stream.get("height") != 720
+            or stream.get("r_frame_rate") != "60/1"
+            or str(stream.get("nb_read_frames")) != "480"):
+        errors.append(f"{stage} motion MP4 must probe as H.264, 480 frames at 1280x720 and 60 Hz")
+
+    sidecar_path = video_path.with_name(video_path.name + ".ffprobe.json")
+    if sidecar_path.is_file():
+        try:
+            sidecar = json_object(load_json(sidecar_path, f"{stage} motion ffprobe sidecar"),
+                                  f"{stage} motion ffprobe sidecar")
+            sidecar_streams = sidecar.get("streams")
+            sidecar_stream = next((item for item in sidecar_streams if isinstance(item, dict)), None) if isinstance(sidecar_streams, list) else None
+            if stream is not None and sidecar_stream is not None:
+                for field in ("codec_name", "width", "height", "r_frame_rate", "nb_read_frames"):
+                    if str(sidecar_stream.get(field)) != str(stream.get(field)):
+                        errors.append(f"{stage} motion ffprobe sidecar disagrees with the actual MP4 ({field})")
+                        break
+            else:
+                errors.append(f"{stage} motion ffprobe sidecar has no video stream")
+        except ReportError as exc:
+            errors.append(str(exc))
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        errors.append(f"{stage} motion validation requires ffmpeg")
+        return
+    capture_records = manifest_entry.get("captures", {})
+    with tempfile.TemporaryDirectory(prefix="wyrm-motion-") as temporary:
+        output_pattern = str(Path(temporary) / "landmark-%02d.png")
+        selection = "select='eq(n,0)+eq(n,120)+eq(n,240)+eq(n,360)+eq(n,479)'"
+        try:
+            decode_result = subprocess.run(
+                [ffmpeg, "-hide_banner", "-loglevel", "error", "-i", str(video_path),
+                 "-map", "0:v:0", "-vf", selection, "-vsync", "0", "-start_number", "0",
+                 "-frames:v", "5", output_pattern],
+                capture_output=True, text=True, timeout=120, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            errors.append(f"{stage} motion landmark frames could not be decoded: {exc}")
+            return
+        if decode_result.returncode != 0:
+            errors.append(f"{stage} motion frame extraction failed: {decode_result.stderr.strip()[:240]}")
+            return
+        for output_index, frame in enumerate(PATH_FRAMES):
+            decoded_path = Path(temporary) / f"landmark-{output_index:02d}.png"
+            capture = capture_records.get((f"path-{frame:03d}", "final")) if isinstance(capture_records, dict) else None
+            official_path = capture.get("_image_path") if isinstance(capture, dict) else None
+            if not decoded_path.is_file() or not isinstance(official_path, Path) or not official_path.is_file():
+                errors.append(f"{stage} motion video or official PNG is missing decoded frame {frame}")
+                continue
+            try:
+                with Image.open(decoded_path) as image:
+                    decoded = np.asarray(image.convert("RGB"), dtype=np.int16)
+                with Image.open(official_path) as image:
+                    official = np.asarray(image.convert("RGB"), dtype=np.int16)
+            except (OSError, ValueError) as exc:
+                errors.append(f"{stage} motion frame {frame} cannot be compared with its official PNG: {exc}")
+                continue
+            if decoded.shape != (720, 1280, 3) or official.shape != decoded.shape:
+                errors.append(f"{stage} motion decoded frame {frame} does not match 1280x720 official PNG")
+                continue
+            mean_error = float(np.abs(decoded - official).mean(dtype=np.float64))
+            if mean_error > MOTION_VIDEO_RGB_MAE_TOLERANCE:
+                errors.append(
+                    f"{stage} motion video frame {frame} differs from official PNG "
+                    f"(RGB mean absolute error {mean_error:.3f} > {MOTION_VIDEO_RGB_MAE_TOLERANCE:.1f})"
+                )
+
+
 def validate_motion_evidence(stage: str, evidence_root: Path, output: Path,
                              manifest_entry: dict[str, Any], errors: list[str]) -> dict[str, Any]:
     stage_dir = evidence_root / stage
@@ -341,8 +599,8 @@ def validate_motion_evidence(stage: str, evidence_root: Path, output: Path,
     mp4_path = mp4_candidate if mp4_candidate is not None and mp4_candidate.is_file() else None
     mkv_path = mkv_candidate if mkv_candidate is not None and mkv_candidate.is_file() else None
     video_path = mp4_path or mkv_path
-    if require_c and mp4_path is None:
-        errors.append("C motion evidence must include path-high-quality.mp4")
+    if mp4_path is None:
+        errors.append(f"{stage} motion evidence must include path-high-quality.mp4")
     probe_url = None
     video_url = rel_url(video_path, output) if video_path is not None and video_path.is_file() else None
     video_kind = "MP4 · H.264 4:4:4" if mp4_path is not None else "MKV · FFV1" if mkv_path is not None else None
@@ -353,20 +611,8 @@ def validate_motion_evidence(stage: str, evidence_root: Path, output: Path,
             errors.append("C motion video ffprobe metadata is missing")
         if probe_path is not None and probe_path.is_file():
             probe_url = rel_url(probe_path, output)
-            try:
-                probe = json_object(load_json(probe_path, f"{stage} motion ffprobe"), f"{stage} motion ffprobe")
-                streams = probe.get("streams")
-                video_stream = next((item for item in streams if isinstance(item, dict)), None) if isinstance(streams, list) else None
-                if (video_stream is None or video_stream.get("width") != 1280 or video_stream.get("height") != 720
-                        or video_stream.get("r_frame_rate") != "60/1" or video_stream.get("nb_read_frames") != "480"):
-                    errors.append(f"{stage} motion video must probe as 480 frames at 1280x720 and 60 Hz")
-                expected_codec = "h264" if mp4_path is not None else "ffv1"
-                if video_stream is not None and video_stream.get("codec_name") != expected_codec:
-                    errors.append(f"{stage} motion video codec must be {expected_codec}")
-            except ReportError as exc:
-                errors.append(str(exc))
-    elif require_c:
-        errors.append("C motion video file is missing")
+    if mp4_path is not None:
+        validate_motion_video(stage, mp4_path, manifest_entry, errors)
 
     receipt_candidate = REPOSITORY_ROOT / "build" / "motion" / stage / "capture.json"
     if any(path.is_symlink() for path in (receipt_candidate, receipt_candidate.parent, receipt_candidate.parent.parent, receipt_candidate.parent.parent.parent)):
@@ -377,6 +623,7 @@ def validate_motion_evidence(stage: str, evidence_root: Path, output: Path,
     receipt_status = None
     receipt_error = None
     receipt_commit = None
+    receipt_url = None
     receipt: dict[str, Any] | None = None
     if receipt_path.is_file() and not receipt_path.is_symlink():
         receipt_url = rel_url(receipt_path, output)
@@ -386,25 +633,10 @@ def validate_motion_evidence(stage: str, evidence_root: Path, output: Path,
             receipt_error = receipt.get("validation_error")
             receipt_git = receipt.get("git")
             receipt_commit = receipt_git.get("commit") if isinstance(receipt_git, dict) else None
-            if receipt.get("schema") != "wyrm.motion-capture.v1" or receipt.get("stage") != stage:
-                if require_c:
-                    errors.append("C motion capture receipt schema/stage is invalid")
-            if require_c and receipt_status != "success":
-                errors.append(f"C motion capture receipt status must be 'success', got {receipt_status!r}")
+            validate_motion_receipt_identity(stage, receipt, manifest_entry, errors)
+            validate_motion_still_receipt(stage, stage_dir, receipt, manifest_entry, errors)
             if require_c:
                 manifest = manifest_entry["manifest"]
-                exe = manifest.get("executable") if isinstance(manifest.get("executable"), dict) else {}
-                if not isinstance(receipt.get("git"), dict) or receipt["git"].get("commit") != manifest.get("source_commit"):
-                    errors.append("C motion receipt source commit disagrees with C manifest")
-                if not isinstance(receipt.get("executable"), dict) or receipt["executable"].get("sha256") != exe.get("sha256"):
-                    errors.append("C motion receipt executable hash disagrees with C manifest")
-                compiled = (manifest.get("shader_hashes") or {}).get("compiled")
-                if receipt.get("compiled_shader_hashes") != compiled:
-                    errors.append("C motion receipt compiled shader hashes disagree with C manifest")
-                shots = receipt.get("shots")
-                expected_camera_hash = manifest.get("camera_manifest_sha256")
-                if not isinstance(shots, dict) or shots.get("sha256_before", shots.get("sha256")) != expected_camera_hash:
-                    errors.append("C motion receipt shots hash disagrees with C camera manifest")
                 asset = receipt.get("asset_version")
                 expected_asset = manifest.get("asset_version") or {}
                 if (not isinstance(asset, dict) or asset.get("path") != expected_asset.get("path")
@@ -433,20 +665,27 @@ def validate_motion_evidence(stage: str, evidence_root: Path, output: Path,
                         manifest_entry.get("assets", []), "C motion receipt", errors,
                     )
                 if video_path is not None:
+                    if "artifacts" in receipt and not isinstance(receipt["artifacts"], dict):
+                        errors.append("C motion receipt artifacts must be an object when present")
                     artifacts = receipt.get("artifacts")
-                    artifact_video = artifacts.get("video") if isinstance(artifacts, dict) else None
-                    if not isinstance(artifact_video, str):
-                        errors.append("C motion receipt must record the encoded video artifact path")
-                    elif Path(artifact_video).resolve(strict=False) != video_path.resolve(strict=False):
-                        errors.append("C motion receipt artifacts.video does not point to the report MP4")
+                    if isinstance(artifacts, dict) and "video" in artifacts:
+                        artifact_video = artifacts.get("video")
+                        if not isinstance(artifact_video, str):
+                            errors.append("C motion receipt artifacts.video must be a path string")
+                        else:
+                            artifact_path = Path(artifact_video)
+                            if not artifact_path.is_absolute():
+                                artifact_path = REPOSITORY_ROOT / artifact_path
+                            if (not artifact_path.is_file()
+                                    or sha256_file(artifact_path) != sha256_file(video_path)):
+                                errors.append("C motion receipt artifacts.video does not match the report MP4")
         except ReportError as exc:
-            if require_c:
-                errors.append(str(exc))
+            errors.append(str(exc))
             receipt = None
             receipt_status = "invalid"
             receipt_error = str(exc)
-    elif require_c:
-        errors.append("C motion capture receipt is missing at build/motion/C/capture.json")
+    else:
+        errors.append(f"{stage} motion capture receipt is missing at build/motion/{stage}/capture.json")
 
     review_path = secure_path(stage_dir, "motion/review/motion-review.json", "motion review", required=False)
     review_url = rel_url(review_path, output) if review_path is not None and review_path.is_file() else None

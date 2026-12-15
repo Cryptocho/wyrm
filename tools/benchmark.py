@@ -646,6 +646,54 @@ def git_commit(root: Path) -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
+def validate_output_target(output_dir: Path, stage: str) -> None:
+    output_dir = Path(os.path.abspath(output_dir))
+    for candidate in (output_dir, *output_dir.parents):
+        if candidate.is_symlink():
+            raise BenchmarkError(f"benchmark output path must not traverse symlinks: {candidate}")
+    if output_dir.exists() and not output_dir.is_dir():
+        raise BenchmarkError(f"benchmark output is not a directory: {output_dir}")
+    if not output_dir.exists():
+        return
+
+    manifest_path = output_dir / "manifest.json"
+    if manifest_path.is_symlink():
+        raise BenchmarkError(f"stage manifest must not be a symlink: {manifest_path}")
+    if manifest_path.exists():
+        if not manifest_path.is_file():
+            raise BenchmarkError(f"stage manifest is not a file: {manifest_path}")
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            raise BenchmarkError(f"cannot validate existing stage manifest {manifest_path}: {error}") from error
+        if not isinstance(manifest, dict) or manifest.get("stage") != stage:
+            manifest_stage = manifest.get("stage") if isinstance(manifest, dict) else None
+            raise BenchmarkError(
+                f"benchmark stage {stage} does not match existing manifest stage {manifest_stage!r}: {manifest_path}"
+            )
+
+    benchmark_path = output_dir / "benchmark.json"
+    if benchmark_path.is_symlink():
+        raise BenchmarkError(f"benchmark output must not be a symlink: {benchmark_path}")
+    if benchmark_path.exists():
+        raise BenchmarkError(f"benchmark output already exists; refusing to overwrite: {benchmark_path}")
+
+    raw_dir = output_dir / "benchmark_raw"
+    if raw_dir.is_symlink():
+        raise BenchmarkError(f"benchmark raw output directory must not be a symlink: {raw_dir}")
+    if raw_dir.exists():
+        if not raw_dir.is_dir():
+            raise BenchmarkError(f"benchmark raw output is not a directory: {raw_dir}")
+        try:
+            stale_outputs = list(raw_dir.iterdir())
+        except OSError as error:
+            raise BenchmarkError(f"cannot inspect benchmark raw output directory {raw_dir}: {error}") from error
+        if stale_outputs:
+            raise BenchmarkError(
+                f"benchmark raw output already contains files; refusing stale output collisions: {raw_dir}"
+            )
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--executable", required=True, type=Path, help="release wyrm_desktop executable")
@@ -664,7 +712,7 @@ def main() -> int:
     args = parse_args()
     args.root = args.root.resolve()
     args.executable = args.executable.resolve()
-    args.output = args.output.resolve()
+    args.output = Path(os.path.abspath(args.output))
     if args.assets is not None:
         args.assets = args.assets.resolve()
     if args.wayland_wrapper is None:
@@ -683,6 +731,8 @@ def main() -> int:
         validate_assets_directory(args.assets)
     elif args.assets is not None:
         raise BenchmarkError("--assets is valid only for stage C; A/B must use their frozen procedural inputs")
+    validate_output_target(args.output, args.stage)
+    args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=True)
 
     all_runs: list[dict[str, Any]] = []
