@@ -15,6 +15,8 @@ add_library(wyrm_audio STATIC
   "${_WYRM_SOURCE_DIR}/src/audio/miniaudio_backend.c")
 add_library(wyrm::audio ALIAS wyrm_audio)
 target_compile_features(wyrm_audio PUBLIC cxx_std_20)
+# Prevent miniaudio's null backend from masquerading as a real device.
+target_compile_definitions(wyrm_audio PRIVATE MA_NO_NULL)
 target_include_directories(wyrm_audio PUBLIC
   "$<BUILD_INTERFACE:${_WYRM_SOURCE_DIR}/include>")
 target_include_directories(wyrm_audio SYSTEM PRIVATE "${WYRM_MINIAUDIO_INCLUDE_DIR}")

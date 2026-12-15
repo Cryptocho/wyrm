@@ -16,18 +16,25 @@ function(wyrm_add_render_test target)
 endfunction()
 
 function(wyrm_add_png_determinism_test name target output_dir)
-  set(_arguments ${ARGN})
+  cmake_parse_arguments(PARSE_ARGV 3 _png_test "COMPARE_STATE" "" "")
+  set(_arguments ${_png_test_UNPARSED_ARGUMENTS})
   string(JOIN " " _argument_string ${_arguments})
   wyrm_add_test("${name}" "${CMAKE_COMMAND}"
     "-DWYRM_PROGRAM=$<TARGET_FILE:${target}>"
     "-DWYRM_ARGUMENTS=${_argument_string}"
     "-DWYRM_OUTPUT_DIR=${output_dir}"
+    "-DWYRM_COMPARE_STATE=${_png_test_COMPARE_STATE}"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/expect_deterministic_png.cmake")
 endfunction()
 
 set(_wyrm_validation_argument)
 if(WYRM_ENABLE_VALIDATION)
   list(APPEND _wyrm_validation_argument --validation)
+endif()
+
+set(_wyrm_font_arguments)
+if(_WYRM_CJK_FONT)
+  list(APPEND _wyrm_font_arguments --font "${_WYRM_CJK_FONT}")
 endif()
 
 add_executable(wyrm_core_test core_test.cpp)
@@ -117,24 +124,16 @@ if(TARGET wyrm::render2d)
   add_executable(wyrm_render2d_test render2d/render2d_test.cpp)
   target_link_libraries(wyrm_render2d_test PRIVATE wyrm::render2d)
   wyrm_add_render_test(wyrm_render2d_test)
-  if(_WYRM_CJK_FONT)
-    wyrm_add_test(render2d "$<TARGET_FILE:wyrm_render2d_test>"
-      "${_WYRM_CJK_FONT}" ${_wyrm_validation_argument})
-  else()
-    message(STATUS "Skipping the render2d CTest: no CJK font is available")
-  endif()
+  wyrm_add_test(render2d "$<TARGET_FILE:wyrm_render2d_test>"
+    ${_wyrm_font_arguments} ${_wyrm_validation_argument})
 endif()
 
 if(TARGET wyrm::ui)
   add_executable(wyrm_ui_test ui/ui_test.cpp)
   target_link_libraries(wyrm_ui_test PRIVATE wyrm::ui)
   wyrm_add_render_test(wyrm_ui_test)
-  if(_WYRM_CJK_FONT)
-    wyrm_add_test(ui "$<TARGET_FILE:wyrm_ui_test>"
-      "${_WYRM_CJK_FONT}" ${_wyrm_validation_argument})
-  else()
-    message(STATUS "Skipping the UI CTest: no CJK font is available")
-  endif()
+  wyrm_add_test(ui "$<TARGET_FILE:wyrm_ui_test>"
+    ${_wyrm_font_arguments} ${_wyrm_validation_argument})
 endif()
 
 if(TARGET wyrm::imgui)
@@ -178,6 +177,20 @@ if(TARGET wyrm_showcase_mixed)
   set(_showcase_mixed_arguments --headless --frames 2 --scene mixed ${_wyrm_validation_argument})
   wyrm_add_png_determinism_test(showcase_mixed_deterministic wyrm_showcase_mixed showcase-mixed
     ${_showcase_mixed_arguments})
+endif()
+
+if(TARGET wyrm_game_2d)
+  set(_game_2d_arguments --headless --scripted-frames 240 ${_wyrm_validation_argument})
+  wyrm_add_png_determinism_test(game_2d_deterministic wyrm_game_2d game-2d
+    COMPARE_STATE ${_game_2d_arguments})
+  wyrm_add_test(game_2d_zero_step "$<TARGET_FILE:wyrm_game_2d>"
+    --headless --scripted-frames 0 ${_wyrm_validation_argument})
+endif()
+
+if(TARGET wyrm_game_3d)
+  set(_game_3d_arguments --headless --scripted-frames 180 ${_wyrm_validation_argument})
+  wyrm_add_png_determinism_test(game_3d_deterministic wyrm_game_3d game-3d
+    COMPARE_STATE ${_game_3d_arguments})
 endif()
 
 if(TARGET wyrm::assets)

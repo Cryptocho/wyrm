@@ -64,7 +64,8 @@ struct ObjectData {
     float4 emissive;
     // {base color, metallic-roughness, normal, emissive}
     uint4 textureIds;
-    // {occlusion texture, joint palette base, joint count, AlphaMode ordinal}
+    // {occlusion texture, joint palette base, joint count, AlphaMode ordinal;
+    //  high bit marks single-sided skinned objects}
     uint4 extraTextureIds;
 };
 

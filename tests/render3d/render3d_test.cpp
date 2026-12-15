@@ -248,31 +248,161 @@ void testTransparentViewDepthAndZeroScale(bool validation) {
           "view-depth sorting must put the nearer translucent quad on top of the farther one");
 }
 
-void testSkinnedMirroredCancellation(bool validation) {
-  constexpr core::Extent2D extent{64, 64};
+void testSkinnedHandednessLighting(bool validation) {
+  constexpr core::Extent2D extent{96, 64};
   graphics::Device device({.extent = extent, .enableValidation = validation});
   Renderer renderer(device);
   setSimpleOutput(renderer);
 
   MeshData source = quad();
   for (Vertex& vertex : source.vertices) {
+    vertex.tangent = {1.0f, 0.0f, 0.0f, 1.0f};
     vertex.joints = glm::uvec4(0);
     vertex.weights = {1.0f, 0.0f, 0.0f, 0.0f};
   }
   const MeshHandle mesh = renderer.createMesh(source);
-  MaterialDesc desc = emissive({0.0f, 4.0f, 0.0f});
-  desc.doubleSided = false;
-  const MaterialHandle material = renderer.createMaterial(desc);
+  MaterialDesc litDesc;
+  litDesc.baseColor = {0.8f, 0.75f, 0.65f, 1.0f};
+  litDesc.roughness = 0.8f;
+  litDesc.doubleSided = false;
+  const MaterialHandle material = renderer.createMaterial(litDesc);
   const glm::mat4 reflection = glm::scale(glm::mat4(1.0f), {-1.0f, 1.0f, 1.0f});
-  Scene scene = blackScene();
-  SceneObject skinned{mesh, material, glm::translate(glm::mat4(1.0f), {0.0f, 0.0f, -2.0f}) * reflection};
-  skinned.joints = {reflection};
-  scene.objects.push_back(std::move(skinned));
+  const glm::mat4 translated = glm::translate(glm::mat4(1.0f), {0.0f, 0.0f, -2.0f});
+  auto lightScene = [] {
+    Scene scene = blackScene();
+    scene.lighting.directional.direction = {0.0f, 0.0f, -1.0f};
+    scene.lighting.directional.color = glm::vec3(1.0f);
+    scene.lighting.directional.intensity = 4.0f;
+    scene.lighting.directional.shadowCascades = 1;
+    return scene;
+  };
+  auto requireLitCenter = [&device, extent](std::string_view message) {
+    const graphics::Pixel center = pixelAt(device, extent.width / 2, extent.height / 2);
+    require(center.r > 25 && center.g > 20 && center.b > 15, message);
+  };
 
-  renderer.renderFrame(scene);
-  const graphics::Pixel center = pixelAt(device, extent.width / 2, extent.height / 2);
-  require(center.g > 200 && center.r < 10 && center.b < 10,
-          "mirrored mesh transform canceled by its skin palette must keep the non-mirrored draw winding");
+  Scene baseline = lightScene();
+  baseline.objects.push_back({mesh, material, translated});
+  renderer.renderFrame(baseline);
+  const graphics::Pixel baselinePixel = pixelAt(device, extent.width / 2, extent.height / 2);
+  require(baselinePixel.r > 25 && baselinePixel.g > 20 && baselinePixel.b > 15,
+          "a non-emissive surface must receive directional PBR lighting");
+
+  Scene mirroredModel = lightScene();
+  mirroredModel.objects.push_back({mesh, material, translated * reflection});
+  renderer.renderFrame(mirroredModel);
+  requireLitCenter("a non-skinned mirrored model must preserve correctly oriented lighting");
+
+  // The negative actor and palette transforms cancel. Their effective
+  // handedness, rather than either transform in isolation, must orient normals
+  // and the single-sided raster pipeline.
+  Scene canceled = lightScene();
+  SceneObject canceledObject{mesh, material, translated * reflection};
+  canceledObject.joints = {reflection};
+  canceled.objects.push_back(std::move(canceledObject));
+  renderer.renderFrame(canceled);
+  requireLitCenter("a mirrored skinned transform canceled by its model must remain lit");
+
+  // A negative bone alone changes the effective orientation and must remain
+  // visible with correctly oriented lighting normals.
+  Scene reflectedBone = lightScene();
+  SceneObject reflectedObject{mesh, material, translated};
+  reflectedObject.joints = {reflection};
+  reflectedBone.objects.push_back(std::move(reflectedObject));
+  renderer.renderFrame(reflectedBone);
+  requireLitCenter("a reflected skin palette must orient lit normals and winding");
+
+  Scene backSide = lightScene();
+  backSide.camera.position = {0.0f, 0.0f, -4.0f};
+  backSide.camera.target = {0.0f, 0.0f, 0.0f};
+  backSide.lighting.ambientColor = glm::vec3(0.5f);
+  SceneObject backFacingObject{mesh, material, translated};
+  backFacingObject.joints = {glm::mat4(1.0f)};
+  backSide.objects.push_back(std::move(backFacingObject));
+  renderer.renderFrame(backSide);
+  const graphics::Pixel rejectedBackFace = pixelAt(device, extent.width / 2, extent.height / 2);
+  require(rejectedBackFace.r < 5 && rejectedBackFace.g < 5 && rejectedBackFace.b < 5,
+          "no-cull skinned draws must still reject the back side of single-sided materials");
+
+  // Joint zero is singular and unused; joint one is the sole positive-weight
+  // influence. Effective handedness must follow the influencing joint, not
+  // joints.front().
+  MeshData sparseInfluence = source;
+  for (Vertex& vertex : sparseInfluence.vertices) {
+    vertex.joints = glm::uvec4(0, 1, 1, 1);
+    vertex.weights = {0.0f, 1.0f, 0.0f, 0.0f};
+  }
+  const MeshHandle sparseMesh = renderer.createMesh(sparseInfluence);
+  Scene singularUnusedFirst = lightScene();
+  SceneObject sparseObject{sparseMesh, material, translated};
+  sparseObject.joints = {glm::mat4(0.0f), reflection};
+  singularUnusedFirst.objects.push_back(std::move(sparseObject));
+  renderer.renderFrame(singularUnusedFirst);
+  requireLitCenter("a singular unused first joint must not hide a valid reflected influence");
+
+  MeshData noInfluence = source;
+  for (Vertex& vertex : noInfluence.vertices) vertex.weights = glm::vec4(0.0f);
+  const MeshHandle noInfluenceMesh = renderer.createMesh(noInfluence);
+  Scene zeroWeights = lightScene();
+  SceneObject zeroWeightObject{noInfluenceMesh, material, translated * reflection};
+  zeroWeightObject.joints = {reflection};
+  zeroWeights.objects.push_back(std::move(zeroWeightObject));
+  renderer.renderFrame(zeroWeights);
+  requireLitCenter("zero-weight skinning must fall back to model handedness, not the first palette entry");
+
+  // Two triangles with opposite effective signs share one draw. The draw must
+  // avoid a single global cull orientation, while single-sided shading keeps
+  // the front side of each transformed piece lit.
+  MeshData mixed = quad(0.25f, 0.35f);
+  for (Vertex& vertex : mixed.vertices) {
+    vertex.position.x -= 0.45f;
+    vertex.tangent = {1.0f, 0.0f, 0.0f, 1.0f};
+    vertex.joints = glm::uvec4(0);
+    vertex.weights = {1.0f, 0.0f, 0.0f, 0.0f};
+  }
+  MeshData right = quad(0.25f, 0.35f);
+  for (Vertex& vertex : right.vertices) {
+    vertex.position.x += 0.45f;
+    vertex.tangent = {1.0f, 0.0f, 0.0f, 1.0f};
+    vertex.joints = glm::uvec4(1);
+    vertex.weights = {1.0f, 0.0f, 0.0f, 0.0f};
+  }
+  mixed.vertices.insert(mixed.vertices.end(), right.vertices.begin(), right.vertices.end());
+  for (const std::uint32_t index : right.indices) mixed.indices.push_back(index + 4U);
+  const MeshHandle mixedMesh = renderer.createMesh(mixed);
+  const glm::mat4 reflectRight =
+      glm::translate(glm::mat4(1.0f), {0.9f, 0.0f, 0.0f}) * reflection;
+  Scene mixedScene = lightScene();
+  SceneObject mixedObject{mixedMesh, material, translated};
+  mixedObject.joints = {glm::mat4(1.0f), reflectRight};
+  mixedScene.objects.push_back(std::move(mixedObject));
+  renderer.renderFrame(mixedScene);
+  const auto leftPixel = projectedPixel(mixedScene.camera, extent, {-0.45f, 0.0f, -2.0f});
+  const auto rightPixel = projectedPixel(mixedScene.camera, extent, {0.45f, 0.0f, -2.0f});
+  const graphics::Pixel leftLit = pixelAt(device, leftPixel[0], leftPixel[1]);
+  const graphics::Pixel rightLit = pixelAt(device, rightPixel[0], rightPixel[1]);
+  require(leftLit.r > 25 && rightLit.r > 25,
+          "mixed-sign skin influences must keep both single-sided regions visible and lit");
+
+  // A +Y normal-map sample specifically exercises the bitangent sign from a
+  // reflected bone. Enable AO so the matching prepass vertex/fragment path is
+  // also exercised; direct light remains independent of occlusion.
+  const TextureHandle normalTexture = renderer.createTexture(
+      ImageData{.width = 1, .height = 1, .rgba8 = {128, 230, 200, 255},
+                .colorSpace = ImageColorSpace::Linear});
+  MaterialDesc normalDesc = litDesc;
+  normalDesc.normalTexture = normalTexture;
+  const MaterialHandle normalMaterial = renderer.createMaterial(normalDesc);
+  RenderSettings aoSettings = renderer.settings();
+  aoSettings.ao = true;
+  renderer.setSettings(aoSettings);
+  Scene normalMapped = lightScene();
+  normalMapped.lighting.directional.direction = {0.0f, -0.8f, -0.6f};
+  SceneObject mappedObject{mesh, normalMaterial, translated};
+  mappedObject.joints = {reflection};
+  normalMapped.objects.push_back(std::move(mappedObject));
+  renderer.renderFrame(normalMapped);
+  requireLitCenter("normal-map bitangents must include reflected skin handedness in scene and prepass");
 }
 
 void testCullingShadowsAndDebugLines(bool validation) {
@@ -539,7 +669,7 @@ void run(const char* outputPath, bool validation) {
   testPublicCameraAndBuiltins();
   testDepthAlphaAndLights(validation);
   testTransparentViewDepthAndZeroScale(validation);
-  testSkinnedMirroredCancellation(validation);
+  testSkinnedHandednessLighting(validation);
   testCullingShadowsAndDebugLines(validation);
   testOffscreenRoofShadowWithCascades(validation);
   testToneMappingAndPointHalo(validation);

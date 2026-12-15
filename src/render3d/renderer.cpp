@@ -726,7 +726,10 @@ struct Renderer::Impl final {
       if ((blend && !includeBlend) || (!blend && !includeOpaque)) continue;
       const Material& material = detail::materialResource(draw.material);
       lvk::RenderPipelineHandle pipeline;
-      if (material.desc.doubleSided) pipeline = pipelines.doubleSided;
+      const bool skinned = slot.prepared.objectData[draw.objectIndex].extraTextureIds.z != 0U;
+      // A blended skin can change parity per vertex, so only static objects
+      // have a draw-wide winding. Single-sided skinned faces are shader-culled.
+      if (material.desc.doubleSided || skinned) pipeline = pipelines.doubleSided;
       else if (draw.mirrored) pipeline = pipelines.singleSidedMirrored;
       else pipeline = pipelines.singleSidedCCW;
       if (!boundPipeline.valid() || boundPipeline.index() != pipeline.index()) {

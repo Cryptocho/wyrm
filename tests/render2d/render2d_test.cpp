@@ -10,11 +10,13 @@
 #include <fstream>
 #include <iostream>
 #include <numbers>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -180,23 +182,48 @@ void requireNear(float actual, float expected, float tolerance, std::string_view
   require(std::abs(actual - expected) <= tolerance, message);
 }
 
+void appendUtf8(std::string& text, std::uint32_t codepoint) {
+  if (codepoint <= 0x7FU) {
+    text.push_back(static_cast<char>(codepoint));
+  } else if (codepoint <= 0x7FFU) {
+    text.push_back(static_cast<char>(0xC0U | (codepoint >> 6U)));
+    text.push_back(static_cast<char>(0x80U | (codepoint & 0x3FU)));
+  } else if (codepoint <= 0xFFFFU) {
+    text.push_back(static_cast<char>(0xE0U | (codepoint >> 12U)));
+    text.push_back(static_cast<char>(0x80U | ((codepoint >> 6U) & 0x3FU)));
+    text.push_back(static_cast<char>(0x80U | (codepoint & 0x3FU)));
+  } else {
+    text.push_back(static_cast<char>(0xF0U | (codepoint >> 18U)));
+    text.push_back(static_cast<char>(0x80U | ((codepoint >> 12U) & 0x3FU)));
+    text.push_back(static_cast<char>(0x80U | ((codepoint >> 6U) & 0x3FU)));
+    text.push_back(static_cast<char>(0x80U | (codepoint & 0x3FU)));
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   try {
-    if (argc < 2 || argc > 3) {
-      throw std::invalid_argument("usage: wyrm_render2d_test <cjk-font.ttf> [--validation]");
-    }
-    const std::filesystem::path fontPath = argv[1];
-    require(std::filesystem::is_regular_file(fontPath), "CJK font path must name an existing font file");
-
     bool validation = false;
 #if defined(WYRM_DEFAULT_VALIDATION) && WYRM_DEFAULT_VALIDATION
     validation = true;
 #endif
-    if (argc == 3) {
-      require(std::string_view(argv[2]) == "--validation", "expected optional --validation argument");
-      validation = true;
+    std::optional<std::filesystem::path> fontPath;
+    for (int i = 1; i < argc; ++i) {
+      const std::string_view argument(argv[i]);
+      if (argument == "--validation") {
+        validation = true;
+      } else if (argument == "--font") {
+        if (++i == argc || fontPath || std::string_view(argv[i]).starts_with("--")) {
+          throw std::invalid_argument("--font must be provided once with a font path");
+        }
+        fontPath = std::filesystem::path(argv[i]);
+      } else {
+        throw std::invalid_argument("usage: wyrm_render2d_test [--validation] [--font PATH]");
+      }
+    }
+    if (fontPath) {
+      require(std::filesystem::is_regular_file(*fontPath), "font path must name an existing font file");
     }
 
     constexpr wyrm::core::Extent2D extent{128, 128};
@@ -380,58 +407,155 @@ int main(int argc, char** argv) {
     requireColor(pixelAt(alternatingPixels, extent, 38, 6), {0, 255, 0, 255},
                  "second same-slot batch must survive repeated slot reuse");
 
-    // Both the embedded bitmap font and the FreeType/HarfBuzz path render. The second
-    // identical CJK+Latin draw follows first-use atlas population and checks stable reuse.
+    // The embedded ASCII face is always available, including fontless test runs.
     auto builtin = wyrm::render2d::Font::builtin(device);
-    auto cjkFont = wyrm::render2d::Font::load(device, fontPath, 22.0f);
-    const std::string_view english = "Wyrm";
-    const std::string_view chinese = "中文";
-    const std::string_view mixed = "Wyrm中文";
     require(builtin.hasGlyph(U'A') && builtin.hasGlyph(U'~') && !builtin.hasGlyph(U'中') &&
                 !builtin.hasGlyph(U'\n'),
             "built-in font must report only printable ASCII glyph coverage");
-    require(cjkFont.hasGlyph(U'中') && cjkFont.hasGlyph(U'文'),
-            "argv CJK font must contain both tested Chinese glyphs");
-    const auto englishSize = cjkFont.measureText(english);
-    const auto chineseSize = cjkFont.measureText(chinese);
-    const auto mixedSize = cjkFont.measureText(mixed);
-    require(cjkFont.lineHeight() > 0.0f && englishSize.x > 0.0f && chineseSize.x > 0.0f &&
-                mixedSize.x + 2.0f >= englishSize.x + chineseSize.x,
-            "UTF-8 Latin, Chinese, and mixed-script text must have shaped pixel measurements");
-    require(englishSize.y > 0.0f && chineseSize.y > 0.0f && mixedSize.y > 0.0f,
-            "text measurements must include positive line height");
-
+    const std::array<std::pair<std::string, std::string>, 4> truncatedUtf8{{
+        {std::string("\xC2", 1), std::string("\xEF\xBF\xBD", 3)},
+        {std::string("\xE2\x82", 2), std::string("\xEF\xBF\xBD", 3)},
+        {std::string("\xF0\x9F\x92", 3), std::string("\xEF\xBF\xBD", 3)},
+        {std::string("\xE4\xB8" "A", 3), std::string("\xEF\xBF\xBD" "A", 4)},
+    }};
+    for (const auto& [truncated, replacements] : truncatedUtf8) {
+      const auto truncatedSize = builtin.measureText(truncated);
+      const auto replacementSize = builtin.measureText(replacements);
+      requireNear(truncatedSize.x, replacementSize.x, 0.001f,
+                  "truncated UTF-8 at EOF must shape as one U+FFFD per incomplete sequence");
+      requireNear(truncatedSize.y, replacementSize.y, 0.001f,
+                  "truncated UTF-8 must preserve the replacement text line height");
+    }
     const Pixel textBackground{2, 4, 8, 255};
     device.clear(textBackground);
     batch.begin();
     batch.drawText(builtin, "BUILTIN 2D", {4, 4}, 1.0f, {1, 1, 1, 1});
-    batch.drawText(cjkFont, mixed, {4, 42}, 1.0f, {1, 1, 1, 1});
     batch.flush();
-    const auto firstTextReadback = device.pixels();
-    const std::vector<Pixel> firstTextPixels(firstTextReadback.begin(), firstTextReadback.end());
-    require(hasChangedPixel(firstTextPixels, extent, {3, 3, 94, 18}, textBackground),
+    const auto builtinPixels = device.pixels();
+    require(hasChangedPixel(builtinPixels, extent, {3, 3, 94, 18}, textBackground),
             "built-in bitmap font must render printable ASCII");
-    require(hasChangedPixel(firstTextPixels, extent, {3, 40, 120, 32}, textBackground),
-            "CJK font must render mixed Chinese and English text");
 
-    device.clear(textBackground);
-    batch.begin();
-    batch.drawText(cjkFont, mixed, {4, 42}, 1.0f, {1, 1, 1, 1});
-    batch.flush();
-    const auto reusedTextPixels = device.pixels();
-    require(hasChangedPixel(reusedTextPixels, extent, {3, 40, 120, 32}, textBackground),
-            "reused atlas glyphs must still render");
-    std::size_t repeatedTextDifferences = 0;
-    for (std::uint32_t y = 40; y < 72; ++y) {
-      for (std::uint32_t x = 3; x < 123; ++x) {
-        repeatedTextDifferences += pixelAt(firstTextPixels, extent, x, y) !=
-                                           pixelAt(reusedTextPixels, extent, x, y)
-                                       ? 1U
-                                       : 0U;
+    if (fontPath) {
+      // CJK coverage is conditional because configured fallback faces may only support
+      // Latin; texture, primitive, and embedded-font coverage above needs no font file.
+      auto freetypeFont = wyrm::render2d::Font::load(device, *fontPath, 22.0f);
+      const std::string_view english = "Wyrm";
+      const std::string_view chinese = "中文";
+      const std::string_view mixed = "Wyrm中文";
+      const auto englishSize = freetypeFont.measureText(english);
+      require(freetypeFont.lineHeight() > 0.0f && englishSize.x > 0.0f && englishSize.y > 0.0f,
+              "FreeType text must have shaped pixel measurements and positive line height");
+
+      device.clear(textBackground);
+      batch.begin();
+      batch.drawText(freetypeFont, english, {4, 42}, 1.0f, {1, 1, 1, 1});
+      batch.flush();
+      require(hasChangedPixel(device.pixels(), extent, {3, 40, 120, 32}, textBackground),
+              "FreeType font must render printable Latin text");
+
+      const bool hasChinese = freetypeFont.hasGlyph(U'中') && freetypeFont.hasGlyph(U'文');
+      if (hasChinese) {
+        const auto chineseSize = freetypeFont.measureText(chinese);
+        const auto mixedSize = freetypeFont.measureText(mixed);
+        require(chineseSize.x > 0.0f && mixedSize.x + 2.0f >= englishSize.x + chineseSize.x,
+                "UTF-8 Latin, Chinese, and mixed-script text must have shaped pixel measurements");
+        require(chineseSize.y > 0.0f && mixedSize.y > 0.0f,
+                "Chinese text measurements must include positive line height");
+
+        device.clear(textBackground);
+        batch.begin();
+        batch.drawText(freetypeFont, mixed, {4, 42}, 1.0f, {1, 1, 1, 1});
+        batch.flush();
+        const auto firstTextReadback = device.pixels();
+        const std::vector<Pixel> firstTextPixels(firstTextReadback.begin(), firstTextReadback.end());
+        require(hasChangedPixel(firstTextPixels, extent, {3, 40, 120, 32}, textBackground),
+                "Chinese and English glyph coverage must render when present");
+
+        device.clear(textBackground);
+        batch.begin();
+        batch.drawText(freetypeFont, mixed, {4, 42}, 1.0f, {1, 1, 1, 1});
+        batch.flush();
+        const auto reusedTextPixels = device.pixels();
+        require(hasChangedPixel(reusedTextPixels, extent, {3, 40, 120, 32}, textBackground),
+                "reused atlas glyphs must still render");
+        std::size_t repeatedTextDifferences = 0;
+        for (std::uint32_t y = 40; y < 72; ++y) {
+          for (std::uint32_t x = 3; x < 123; ++x) {
+            repeatedTextDifferences += pixelAt(firstTextPixels, extent, x, y) !=
+                                               pixelAt(reusedTextPixels, extent, x, y)
+                                           ? 1U
+                                           : 0U;
+          }
+        }
+        require(repeatedTextDifferences == 0,
+                "first-use and reused CJK atlas draws must produce identical pixels");
+      }
+
+      wyrm::render2d::Font stressFont = wyrm::render2d::Font::load(device, *fontPath, 24.0f);
+      std::vector<std::string> smallGlyphCalls;
+      for (std::uint32_t codepoint = 0x4E00; codepoint <= 0x9FFF && smallGlyphCalls.size() < 70; ++codepoint) {
+        if (stressFont.hasGlyph(static_cast<char32_t>(codepoint))) {
+          std::string glyph;
+          appendUtf8(glyph, codepoint);
+          smallGlyphCalls.push_back(std::move(glyph));
+        }
+      }
+      if (smallGlyphCalls.size() < 70) {
+        smallGlyphCalls.clear();
+        for (std::uint32_t codepoint = 33; codepoint <= 126 && smallGlyphCalls.size() < 70; ++codepoint) {
+          if (stressFont.hasGlyph(static_cast<char32_t>(codepoint))) {
+            smallGlyphCalls.emplace_back(1, static_cast<char>(codepoint));
+          }
+        }
+      }
+      require(smallGlyphCalls.size() > 64, "stress face must provide at least 65 distinct glyphs");
+      std::string longText;
+      for (const std::string& glyph : smallGlyphCalls) {
+        longText += glyph;
+      }
+      wyrm::render2d::Font smallCallFont = wyrm::render2d::Font::load(device, *fontPath, 24.0f);
+
+      device.clear(textBackground);
+      batch.begin();
+      batch.drawText(stressFont, longText, {-1000, 4}, 0.4f, {1, 1, 1, 1});
+      for (std::size_t i = 0; i < smallGlyphCalls.size(); ++i) {
+        const float x = 4.0f + static_cast<float>(i % 8U) * 15.0f;
+        const float y = 4.0f + static_cast<float>(i / 8U) * 13.0f;
+        batch.drawText(smallCallFont, smallGlyphCalls[i], {x, y}, 0.4f, {1, 1, 1, 1});
+      }
+      batch.flush();
+      require(hasChangedPixel(device.pixels(), extent, {4, 4, 120, 118}, textBackground),
+              "one long text and many small drawText calls must render over 64 new glyphs in one batch");
+
+      std::string rtlText;
+      for (std::uint32_t codepoint = 0x05D0; codepoint <= 0x05EA && rtlText.size() < 8; ++codepoint) {
+        if (freetypeFont.hasGlyph(static_cast<char32_t>(codepoint))) {
+          appendUtf8(rtlText, codepoint);
+        }
+      }
+      if (rtlText.size() >= 8) {
+        const float rtlWidth = freetypeFont.measureText(rtlText, 0.6f).x;
+        require(rtlWidth > 0.0f, "covered Hebrew text must have a measurable RTL run");
+        device.clear(textBackground);
+        batch.begin();
+        batch.drawText(freetypeFont, rtlText, {4, 100}, 0.6f, {1, 1, 1, 1});
+        batch.flush();
+        const Rect leftRun{4, 96, std::max(1.0f, rtlWidth * 0.35f), 30};
+        require(hasChangedPixel(device.pixels(), extent, leftRun, textBackground),
+                "RTL HarfBuzz glyphs must start near the measured run's left edge");
       }
     }
-    require(repeatedTextDifferences == 0,
-            "first-use and reused CJK atlas draws must produce identical pixels");
+
+    batch.begin();
+    batch.drawRect({4, 4, 12, 12}, {1, 1, 1, 1});
+    device.resize({extent.width - 1U, extent.height});
+    bool resizeRejected = false;
+    try {
+      batch.flush();
+    } catch (const std::logic_error&) {
+      resizeRejected = true;
+    }
+    require(resizeRejected, "SpriteBatch must reject a Device resize while recording a batch");
 
     return 0;
   } catch (const std::exception& error) {

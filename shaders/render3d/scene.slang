@@ -21,6 +21,7 @@ struct VertexOutput {
     float3 worldNormal : TEXCOORD1;
     float2 texCoord : TEXCOORD2;
     float4 worldTangent : TEXCOORD3;
+    float worldHandedness : TEXCOORD4;
 };
 
 float4x4 skinMatrix(FrameData frame, ObjectData object, VertexInput input) {
@@ -35,10 +36,15 @@ float4x4 skinMatrix(FrameData frame, ObjectData object, VertexInput input) {
             totalWeight += weight;
         }
     }
-    return totalWeight > 1.0e-6 ? result / totalWeight : float4x4(1.0);
+    return totalWeight > 1.0e-6
+               ? result / totalWeight
+               : float4x4(1.0, 0.0, 0.0, 0.0,
+                          0.0, 1.0, 0.0, 0.0,
+                          0.0, 0.0, 1.0, 0.0,
+                          0.0, 0.0, 0.0, 1.0);
 }
 
-float3 skinNormal(float4x4 skin, float3 normal) {
+float3 skinNormal(float4x4 skin, float3 normal, out float handedness) {
     float3x3 linear = (float3x3)skin;
     float3 axisX = mul(linear, float3(1.0, 0.0, 0.0));
     float3 axisY = mul(linear, float3(0.0, 1.0, 0.0));
@@ -47,6 +53,7 @@ float3 skinNormal(float4x4 skin, float3 normal) {
     float3 cofactorY = cross(axisZ, axisX);
     float3 cofactorZ = cross(axisX, axisY);
     float determinant = dot(axisX, cofactorX);
+    handedness = isfinite(determinant) && determinant < -1.0e-8 ? -1.0 : 1.0;
     bool nonsingular = isfinite(determinant) && abs(determinant) > 1.0e-8;
     float safeAbsDeterminant = max(isfinite(determinant) ? abs(determinant) : 0.0, 1.0e-8);
     float determinantSign = determinant < 0.0 ? -1.0 : 1.0;
@@ -61,6 +68,45 @@ float3 skinNormal(float4x4 skin, float3 normal) {
     return select(nonsingular, inverseTransposeNormal, fallback);
 }
 
+float matrixHandedness(float3x3 linear) {
+    float determinantValue = determinant(linear);
+    return isfinite(determinantValue) && determinantValue < -1.0e-8 ? -1.0 : 1.0;
+}
+
+uint materialAlphaMode(ObjectData object) {
+    return object.extraTextureIds.w & 0x3u;
+}
+
+bool singleSidedSkinned(ObjectData object) {
+    return (object.extraTextureIds.w & 0x80000000u) != 0u;
+}
+
+struct TransformedVertex {
+    float4 worldPosition;
+    float3 worldNormal;
+    float4 worldTangent;
+    float worldHandedness;
+};
+
+TransformedVertex transformVertex(FrameData frame, ObjectData object, VertexInput input) {
+    float4 localPosition = float4(input.position, 1.0);
+    float3 localNormal = input.normal;
+    float3 localTangent = input.tangent.xyz;
+    float skinHandedness = 1.0;
+    if (object.extraTextureIds.z != 0u) {
+        float4x4 skin = skinMatrix(frame, object, input);
+        localPosition = mul(skin, localPosition);
+        localNormal = skinNormal(skin, localNormal, skinHandedness);
+        localTangent = mul((float3x3)skin, localTangent);
+    }
+    TransformedVertex output;
+    output.worldPosition = mul(object.model, localPosition);
+    output.worldNormal = normalize(mul((float3x3)object.normalMatrix, localNormal));
+    output.worldTangent = float4(mul((float3x3)object.model, localTangent), input.tangent.w);
+    output.worldHandedness = matrixHandedness((float3x3)object.model) * skinHandedness;
+    return output;
+}
+
 float materialAlpha(FrameData frame, ObjectData object, float2 texCoord) {
     float alpha = object.baseColor.a;
     if (object.textureIds.x != 0xffffffffu) {
@@ -71,7 +117,7 @@ float materialAlpha(FrameData frame, ObjectData object, float2 texCoord) {
 }
 
 bool discardMaterial(FrameData frame, ObjectData object, float2 texCoord) {
-    uint alphaMode = object.extraTextureIds.w;
+    uint alphaMode = materialAlphaMode(object);
     if (alphaMode == 2u) return true;
     if (alphaMode != 1u) return false;
     return materialAlpha(frame, object, texCoord) < object.emissive.w;
@@ -81,22 +127,13 @@ bool discardMaterial(FrameData frame, ObjectData object, float2 texCoord) {
 VertexOutput scene_vertex(VertexInput input) {
     FrameData frame = *pc.frame;
     ObjectData object = *pc.object;
-    float4 localPosition = float4(input.position, 1.0);
-    float3 localNormal = input.normal;
-    float3 localTangent = input.tangent.xyz;
-    if (object.extraTextureIds.z != 0u) {
-        float4x4 skin = skinMatrix(frame, object, input);
-        localPosition = mul(skin, localPosition);
-        localNormal = skinNormal(skin, localNormal);
-        localTangent = mul((float3x3)skin, localTangent);
-    }
-    float4 world = mul(object.model, localPosition);
+    TransformedVertex transformed = transformVertex(frame, object, input);
     VertexOutput output;
-    output.position = mul(frame.viewProjection, world);
-    output.worldPosition = world.xyz;
-    output.worldNormal = normalize(mul((float3x3)object.normalMatrix, localNormal));
-    float3 tangent = mul((float3x3)object.model, localTangent);
-    output.worldTangent = float4(tangent, input.tangent.w);
+    output.position = mul(frame.viewProjection, transformed.worldPosition);
+    output.worldPosition = transformed.worldPosition.xyz;
+    output.worldNormal = transformed.worldNormal;
+    output.worldTangent = transformed.worldTangent;
+    output.worldHandedness = transformed.worldHandedness;
     output.texCoord = input.texCoord;
     return output;
 }
@@ -109,11 +146,10 @@ float3 applyNormalMap(FrameData frame, ObjectData object, VertexOutput input, fl
     tangentNormal = normalize(tangentNormal);
 
     float3 tangent = input.worldTangent.xyz - geometricNormal * dot(geometricNormal, input.worldTangent.xyz);
-    float handedness = input.worldTangent.w;
+    float handedness = input.worldTangent.w * input.worldHandedness;
     if (dot(tangent, tangent) > 1e-8 && abs(handedness) > 0.5) {
         tangent = normalize(tangent);
-        float modelSign = determinant((float3x3)object.model) < 0.0 ? -1.0 : 1.0;
-        float3 bitangent = normalize(cross(geometricNormal, tangent)) * handedness * modelSign;
+        float3 bitangent = normalize(cross(geometricNormal, tangent)) * handedness;
         return normalize(tangent * tangentNormal.x + bitangent * tangentNormal.y + geometricNormal * tangentNormal.z);
     }
 
@@ -136,10 +172,10 @@ float3 applyNormalMap(FrameData frame, ObjectData object, VertexOutput input, fl
                      geometricNormal * tangentNormal.z);
 }
 
-// Both raster pipelines use CullMode_None. Flip the *mapped* normal as a
-// whole: changing just N before reconstructing TBN also mirrors the map.
-float surfaceSide(ObjectData object, bool frontFace) {
-    bool mirrored = determinant((float3x3)object.model) < 0.0;
+// Flip the *mapped* normal as a whole: changing just N before reconstructing
+// TBN also mirrors the map.
+float surfaceSide(float worldHandedness, bool frontFace) {
+    bool mirrored = worldHandedness < 0.0;
     return frontFace != mirrored ? 1.0 : -1.0;
 }
 
@@ -191,7 +227,8 @@ float4 scene_fragment(VertexOutput input, bool frontFace : SV_IsFrontFace) : SV_
         base *= kTextures2D[NonUniformResourceIndex(object.textureIds.x)].Sample(
             kSamplers[NonUniformResourceIndex(frame.linearSampler)], input.texCoord);
     }
-    if (object.extraTextureIds.w == 1u && base.a < object.emissive.w) discard;
+    uint alphaMode = materialAlphaMode(object);
+    if (alphaMode == 1u && base.a < object.emissive.w) discard;
     float3 albedo = max(base.rgb, 0.0);
     float metallic = saturate(object.materialFactors.x);
     float roughness = clamp(object.materialFactors.y, 0.045, 1.0);
@@ -204,7 +241,8 @@ float4 scene_fragment(VertexOutput input, bool frontFace : SV_IsFrontFace) : SV_
 
     float3 geometricNormal = normalize(input.worldNormal);
     float3 normal = applyNormalMap(frame, object, input, geometricNormal);
-    float side = surfaceSide(object, frontFace);
+    float side = surfaceSide(input.worldHandedness, frontFace);
+    if (singleSidedSkinned(object) && side < 0.0) discard;
     geometricNormal *= side;
     normal *= side;
     float3 viewDirection = normalize(frame.cameraPosition.xyz - input.worldPosition);
@@ -251,7 +289,7 @@ float4 scene_fragment(VertexOutput input, bool frontFace : SV_IsFrontFace) : SV_
         color = lerp(color, haze, saturate(fogAmount));
     }
 
-    float alpha = object.extraTextureIds.w == 2u ? saturate(base.a) : 1.0;
+    float alpha = alphaMode == 2u ? saturate(base.a) : 1.0;
     return sceneOutput(color, alpha);
 }
 
@@ -261,27 +299,20 @@ struct PrepassOutput {
     float3 worldNormal : TEXCOORD1;
     float2 texCoord : TEXCOORD2;
     float4 worldTangent : TEXCOORD3;
+    float worldHandedness : TEXCOORD4;
 };
 
 [shader("vertex")]
 PrepassOutput prepass_vertex(VertexInput input) {
     FrameData frame = *pc.frame;
     ObjectData object = *pc.object;
-    float4 localPosition = float4(input.position, 1.0);
-    float3 localNormal = input.normal;
-    float3 localTangent = input.tangent.xyz;
-    if (object.extraTextureIds.z != 0u) {
-        float4x4 skin = skinMatrix(frame, object, input);
-        localPosition = mul(skin, localPosition);
-        localNormal = skinNormal(skin, localNormal);
-        localTangent = mul((float3x3)skin, localTangent);
-    }
-    float4 world = mul(object.model, localPosition);
+    TransformedVertex transformed = transformVertex(frame, object, input);
     PrepassOutput output;
-    output.position = mul(frame.viewProjection, world);
-    output.worldPosition = world.xyz;
-    output.worldNormal = normalize(mul((float3x3)object.normalMatrix, localNormal));
-    output.worldTangent = float4(mul((float3x3)object.model, localTangent), input.tangent.w);
+    output.position = mul(frame.viewProjection, transformed.worldPosition);
+    output.worldPosition = transformed.worldPosition.xyz;
+    output.worldNormal = transformed.worldNormal;
+    output.worldTangent = transformed.worldTangent;
+    output.worldHandedness = transformed.worldHandedness;
     output.texCoord = input.texCoord;
     return output;
 }
@@ -303,13 +334,17 @@ float4 prepass_fragment(PrepassOutput input, bool frontFace : SV_IsFrontFace) : 
     surface.worldNormal = input.worldNormal;
     surface.texCoord = input.texCoord;
     surface.worldTangent = input.worldTangent;
+    surface.worldHandedness = input.worldHandedness;
     float3 normal = applyNormalMap(frame, object, surface, normalize(input.worldNormal));
-    return float4(normal * surfaceSide(object, frontFace), roughness);
+    float side = surfaceSide(input.worldHandedness, frontFace);
+    if (singleSidedSkinned(object) && side < 0.0) discard;
+    return float4(normal * side, roughness);
 }
 
 struct ShadowVertexOutput {
     float4 position : SV_Position;
     float2 texCoord : TEXCOORD0;
+    float worldHandedness : TEXCOORD1;
 };
 
 [shader("vertex")]
@@ -318,20 +353,19 @@ ShadowVertexOutput shadowVertexMain(VertexInput input) {
     ObjectData object = *pc.object;
     ShadowVertexOutput output;
     uint cascade = min(pc.shadowCascadeIndex, 3u);
-    float4 localPosition = float4(input.position, 1.0);
-    if (object.extraTextureIds.z != 0u) {
-        localPosition = mul(skinMatrix(frame, object, input), localPosition);
-    }
-    output.position = mul(frame.lightViewProjection[cascade], mul(object.model, localPosition));
+    TransformedVertex transformed = transformVertex(frame, object, input);
+    output.position = mul(frame.lightViewProjection[cascade], transformed.worldPosition);
     output.texCoord = input.texCoord;
+    output.worldHandedness = transformed.worldHandedness;
     return output;
 }
 
 [shader("fragment")]
-void shadow_fragment(ShadowVertexOutput input) {
+void shadow_fragment(ShadowVertexOutput input, bool frontFace : SV_IsFrontFace) {
     FrameData frame = *pc.frame;
     ObjectData object = *pc.object;
     if (discardMaterial(frame, object, input.texCoord)) discard;
+    if (singleSidedSkinned(object) && surfaceSide(input.worldHandedness, frontFace) < 0.0) discard;
 }
 
 struct DebugLineInput {

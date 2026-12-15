@@ -119,7 +119,8 @@ std::uint32_t decodeUtf8(std::string_view text, std::size_t offset, std::size_t&
 bool isCjk(std::uint32_t codepoint) noexcept {
   return (codepoint >= 0x2e80 && codepoint <= 0x2fff) || (codepoint >= 0x3000 && codepoint <= 0x30ff) ||
          (codepoint >= 0x31f0 && codepoint <= 0x31ff) || (codepoint >= 0x3400 && codepoint <= 0x9fff) ||
-         (codepoint >= 0xf900 && codepoint <= 0xfaff) || (codepoint >= 0x20000 && codepoint <= 0x3134f);
+         (codepoint >= 0xf900 && codepoint <= 0xfaff) || (codepoint >= 0xff01 && codepoint <= 0xff60) ||
+         (codepoint >= 0x20000 && codepoint <= 0x3134f);
 }
 
 bool hasCjk(std::string_view text) noexcept {
@@ -133,6 +134,16 @@ bool hasCjk(std::string_view text) noexcept {
   return false;
 }
 
+bool isClosingPunctuation(std::uint32_t codepoint) noexcept {
+  constexpr std::u32string_view punctuation = U"、。〉》」』】〕〗〙〛，．！？）］｝｡｣”’";
+  return punctuation.find(static_cast<char32_t>(codepoint)) != std::u32string_view::npos;
+}
+
+bool isOpeningPunctuation(std::uint32_t codepoint) noexcept {
+  constexpr std::u32string_view punctuation = U"〈《「『【〔〖〘〚（［｛｢“‘";
+  return punctuation.find(static_cast<char32_t>(codepoint)) != std::u32string_view::npos;
+}
+
 std::string wrapAtGlyphs(std::string_view text, float maxWidth, float scale, const render2d::Font& font) {
   if (text.empty() || maxWidth <= 0.0f) {
     return std::string(text);
@@ -144,38 +155,62 @@ std::string wrapAtGlyphs(std::string_view text, float maxWidth, float scale, con
     line.clear();
   };
   const auto widthOf = [&](std::string_view value) { return font.measureText(value, scale).x; };
-  const auto appendGlyphRun = [&](std::string_view run, auto&& self) -> void {
+  const auto trailingOpeningPunctuation = [&]() {
+    std::size_t lastStart = std::string::npos;
+    std::uint32_t lastCodepoint = 0;
+    for (std::size_t offset = 0; offset < line.size();) {
+      std::size_t next = offset;
+      lastCodepoint = decodeUtf8(line, offset, next);
+      lastStart = offset;
+      offset = next;
+    }
+    return isOpeningPunctuation(lastCodepoint) ? lastStart : std::string::npos;
+  };
+  const auto appendGlyphRun = [&](std::string_view run) {
     if (run.empty()) {
       return;
     }
-    if (line.empty() && widthOf(run) > maxWidth) {
+    if ((line.empty() && widthOf(run) <= maxWidth) ||
+        (!line.empty() && widthOf(line) + widthOf(run) <= maxWidth)) {
+      line.append(run);
+      return;
+    }
+
+    if (line.empty() || widthOf(run) > maxWidth) {
       for (std::size_t offset = 0; offset < run.size();) {
         std::size_t next = offset;
-        decodeUtf8(run, offset, next);
+        const std::uint32_t codepoint = decodeUtf8(run, offset, next);
         const std::string_view glyph = run.substr(offset, next - offset);
-        if (!line.empty() && widthOf(line) + widthOf(glyph) > maxWidth) {
-          appendLine();
-          result.push_back('\n');
+        if (!line.empty() && widthOf(line) + widthOf(glyph) > maxWidth &&
+            !isClosingPunctuation(codepoint)) {
+          const std::size_t openingStart = trailingOpeningPunctuation();
+          if (openingStart != std::string::npos && openingStart > 0) {
+            std::string opening = line.substr(openingStart);
+            line.erase(openingStart);
+            appendLine();
+            result.push_back('\n');
+            line = std::move(opening);
+          } else if (openingStart == std::string::npos) {
+            appendLine();
+            result.push_back('\n');
+          }
         }
         line.append(glyph);
         offset = next;
       }
       return;
     }
-    if (!line.empty() && widthOf(line) + widthOf(run) > maxWidth) {
+
+    if (!line.empty()) {
       appendLine();
       result.push_back('\n');
-      if (widthOf(run) > maxWidth) {
-        self(run, self);
-        return;
-      }
     }
     line.append(run);
   };
 
   std::size_t paragraphStart = 0;
-  while (paragraphStart < text.size()) {
-    const std::size_t newline = text.find('\n', paragraphStart);
+  while (paragraphStart <= text.size()) {
+    const std::size_t newline = text.find_first_of("\r\n", paragraphStart);
     const std::size_t paragraphEnd = newline == std::string_view::npos ? text.size() : newline;
     std::size_t cursor = paragraphStart;
     while (cursor < paragraphEnd) {
@@ -200,13 +235,15 @@ std::string wrapAtGlyphs(std::string_view text, float maxWidth, float scale, con
         decodeUtf8(text, end, next);
         end = next;
       }
-      appendGlyphRun(text.substr(cursor, end - cursor), appendGlyphRun);
+      appendGlyphRun(text.substr(cursor, end - cursor));
       cursor = end;
     }
     appendLine();
     if (newline != std::string_view::npos) {
       result.push_back('\n');
-      paragraphStart = newline + 1;
+      paragraphStart = newline + (text[newline] == '\r' && newline + 1 < text.size() && text[newline + 1] == '\n'
+                                      ? 2
+                                      : 1);
     } else {
       break;
     }
@@ -234,21 +271,38 @@ struct Context::Impl final {
     std::vector<std::unique_ptr<Node>> children;
     Clay_ElementId clayId{};
     bool hasPublicId = false;
+    Interaction interaction{};
   };
 
   struct Result final {
     std::string id;
     std::uint32_t clayId = 0;
-    Interaction interaction{};
     ElementBounds bounds{};
+    Node* node = nullptr;
   };
 
   explicit Impl(render2d::Font& loadedFont) : font(loadedFont) {
-    const std::size_t capacity = static_cast<std::size_t>(Clay_MinMemorySize());
-    clayMemory = std::make_unique<std::byte[]>(capacity);
-    Clay_Arena arena = Clay_CreateArenaWithCapacityAndMemory(capacity, clayMemory.get());
-    clayContext = Clay_Initialize(arena, {1.0f, 1.0f}, makeErrorHandler(this));
-    Clay_SetMeasureTextFunction(measureText, this);
+    Clay_Context* const previousContext = Clay_GetCurrentContext();
+    try {
+      const std::size_t capacity = static_cast<std::size_t>(Clay_MinMemorySize());
+      clayMemory = std::make_unique<std::byte[]>(capacity);
+      Clay_Arena arena = Clay_CreateArenaWithCapacityAndMemory(capacity, clayMemory.get());
+      clayContext = Clay_Initialize(arena, {1.0f, 1.0f}, makeErrorHandler(this));
+      if (clayContext == nullptr) {
+        throw std::runtime_error("Clay context initialization failed");
+      }
+      Clay_SetMeasureTextFunction(measureText, this);
+    } catch (...) {
+      Clay_SetCurrentContext(previousContext);
+      throw;
+    }
+    Clay_SetCurrentContext(previousContext);
+  }
+
+  ~Impl() {
+    if (Clay_GetCurrentContext() == clayContext) {
+      Clay_SetCurrentContext(nullptr);
+    }
   }
 
   static Clay_ErrorHandler makeErrorHandler(Impl* self) noexcept {
@@ -300,9 +354,18 @@ struct Context::Impl final {
     return result;
   }
 
-  Clay_Vector2 scrollOffset(Clay_ElementId id) const noexcept {
+  Clay_Vector2 scrollOffset(Clay_ElementId id, const PanelStyle& style) const noexcept {
     const Clay_ScrollContainerData data = Clay_GetScrollContainerData(id);
-    return data.found && data.scrollPosition != nullptr ? *data.scrollPosition : Clay_Vector2{0.0f, 0.0f};
+    if (!data.found || data.scrollPosition == nullptr) {
+      return {};
+    }
+    if (!style.scrollX) {
+      data.scrollPosition->x = 0.0f;
+    }
+    if (!style.scrollY) {
+      data.scrollPosition->y = 0.0f;
+    }
+    return *data.scrollPosition;
   }
 
   void buildNode(Node& node, bool useWrapped) {
@@ -338,9 +401,11 @@ struct Context::Impl final {
         break;
       case Kind::Image: {
         Size imageSize = node.imageStyle.size;
-        if (imageSize.width.sizing == Sizing::Fit && imageSize.height.sizing == Sizing::Fit) {
-          const auto extent = node.texture->extent();
+        const auto extent = node.texture->extent();
+        if (imageSize.width.sizing == Sizing::Fit) {
           imageSize.width = Axis::fixed(static_cast<float>(extent.width));
+        }
+        if (imageSize.height.sizing == Sizing::Fit) {
           imageSize.height = Axis::fixed(static_cast<float>(extent.height));
         }
         layout = clayLayout(imageSize, {}, 0.0f, Direction::Column, Align::Start, Align::Start);
@@ -359,14 +424,15 @@ struct Context::Impl final {
                           {pixels(node.panelStyle.borderWidth.left), pixels(node.panelStyle.borderWidth.right),
                            pixels(node.panelStyle.borderWidth.top), pixels(node.panelStyle.borderWidth.bottom), 0}};
         element.clip = {node.panelStyle.clipX || node.panelStyle.scrollX,
-                        node.panelStyle.clipY || node.panelStyle.scrollY, scrollOffset(element.id)};
+                        node.panelStyle.clipY || node.panelStyle.scrollY, scrollOffset(element.id, node.panelStyle)};
         break;
       case Kind::Button: {
-        const bool isHovered = Clay_PointerOver(element.id);
-        const bool isPressed = isHovered && inputDown;
         const auto& style = node.buttonStyle;
-        element.backgroundColor = clayColor(isPressed ? style.pressedBackground
-                                                      : isHovered ? style.hoverBackground : style.background);
+        element.backgroundColor = clayColor(style.background);
+        if (element.backgroundColor.a <= 0.0f) {
+          element.backgroundColor.a = 1.0f;
+        }
+        element.userData = &node;
         element.border = {clayColor(style.borderColor),
                           {pixels(style.borderWidth.left), pixels(style.borderWidth.right),
                            pixels(style.borderWidth.top), pixels(style.borderWidth.bottom), 0}};
@@ -396,7 +462,8 @@ struct Context::Impl final {
                               {pixels(root.panelStyle.borderWidth.left), pixels(root.panelStyle.borderWidth.right),
                                pixels(root.panelStyle.borderWidth.top), pixels(root.panelStyle.borderWidth.bottom), 0}};
     rootDeclaration.clip = {root.panelStyle.clipX || root.panelStyle.scrollX,
-                            root.panelStyle.clipY || root.panelStyle.scrollY, scrollOffset(rootDeclaration.id)};
+                            root.panelStyle.clipY || root.panelStyle.scrollY,
+                            scrollOffset(rootDeclaration.id, root.panelStyle)};
     openElement(root, rootDeclaration);
     for (auto& child : root.children) {
       buildNode(*child, useWrapped);
@@ -405,12 +472,20 @@ struct Context::Impl final {
     commands = Clay_EndLayout();
   }
 
-  void gatherNodes(Node& node, std::vector<Node*>& nodes) {
+  void gatherNodes(Node& node, std::vector<std::pair<Node*, float>>& nodes, float ancestorWidth) {
+    float childWidth = ancestorWidth;
+    if (node.kind == Kind::Root || node.kind == Kind::Panel || node.kind == Kind::Button) {
+      const Clay_ElementData data = Clay_GetElementData(node.clayId);
+      if (data.found) {
+        const Insets padding = node.kind == Kind::Button ? node.buttonStyle.padding : node.panelStyle.padding;
+        childWidth = std::min(childWidth, std::max(data.boundingBox.width - padding.left - padding.right, 0.0f));
+      }
+    }
     if (node.kind == Kind::Text && node.textStyle.wrap && hasCjk(node.text)) {
-      nodes.push_back(&node);
+      nodes.emplace_back(&node, childWidth);
     }
     for (auto& child : node.children) {
-      gatherNodes(*child, nodes);
+      gatherNodes(*child, nodes, childWidth);
     }
   }
 
@@ -420,11 +495,12 @@ struct Context::Impl final {
       Result result{};
       result.id = node.id;
       result.clayId = node.clayId.id;
+      result.node = &node;
       result.bounds.found = data.found;
       if (data.found) {
         result.bounds.rect = {data.boundingBox.x, data.boundingBox.y, data.boundingBox.width, data.boundingBox.height};
       }
-      result.interaction.hovered = Clay_PointerOver(node.clayId);
+      node.interaction.hovered = Clay_PointerOver(node.clayId);
       results.push_back(std::move(result));
     }
     for (auto& child : node.children) {
@@ -436,22 +512,30 @@ struct Context::Impl final {
     const auto& border = command.renderData.border;
     const render2d::Color color = renderColor(border.color);
     const auto& box = command.boundingBox;
+    if (box.width <= 0.0f || box.height <= 0.0f) {
+      return;
+    }
     const float left = std::min(static_cast<float>(border.width.left), box.width);
     const float right = std::min(static_cast<float>(border.width.right), box.width);
     const float top = std::min(static_cast<float>(border.width.top), box.height);
     const float bottom = std::min(static_cast<float>(border.width.bottom), box.height);
+    const auto drawRectIfPositive = [&batch, color](render2d::Rect rect) {
+      if (rect.width > 0.0f && rect.height > 0.0f) {
+        batch.drawRect(rect, color);
+      }
+    };
     if (top > 0.0f) {
-      batch.drawRect({box.x, box.y, box.width, top}, color);
+      drawRectIfPositive({box.x, box.y, box.width, top});
     }
     if (bottom > 0.0f) {
-      batch.drawRect({box.x, box.y + box.height - bottom, box.width, bottom}, color);
+      drawRectIfPositive({box.x, box.y + box.height - bottom, box.width, bottom});
     }
     const float middleHeight = std::max(box.height - top - bottom, 0.0f);
     if (left > 0.0f) {
-      batch.drawRect({box.x, box.y + top, left, middleHeight}, color);
+      drawRectIfPositive({box.x, box.y + top, left, middleHeight});
     }
     if (right > 0.0f) {
-      batch.drawRect({box.x + box.width - right, box.y + top, right, middleHeight}, color);
+      drawRectIfPositive({box.x + box.width - right, box.y + top, right, middleHeight});
     }
   }
 
@@ -463,7 +547,19 @@ struct Context::Impl final {
       const render2d::Rect rect{box.x, box.y, box.width, box.height};
       switch (command->commandType) {
         case CLAY_RENDER_COMMAND_TYPE_RECTANGLE:
-          batch.drawRect(rect, renderColor(command->renderData.rectangle.backgroundColor));
+          if (rect.width > 0.0f && rect.height > 0.0f) {
+            Clay_Color color = command->renderData.rectangle.backgroundColor;
+            if (command->userData != nullptr) {
+              const auto* node = static_cast<const Node*>(command->userData);
+              if (node->kind == Kind::Button) {
+                const auto& style = node->buttonStyle;
+                color = clayColor(node->interaction.pressed ? style.pressedBackground
+                                                            : node->interaction.hovered ? style.hoverBackground
+                                                                                       : style.background);
+              }
+            }
+            batch.drawRect(rect, renderColor(color));
+          }
           break;
         case CLAY_RENDER_COMMAND_TYPE_BORDER:
           drawBorder(batch, *command);
@@ -479,7 +575,7 @@ struct Context::Impl final {
         }
         case CLAY_RENDER_COMMAND_TYPE_IMAGE: {
           auto* texture = static_cast<render2d::Texture*>(command->renderData.image.imageData);
-          if (texture != nullptr) {
+          if (texture != nullptr && rect.width > 0.0f && rect.height > 0.0f) {
             const auto extent = texture->extent();
             batch.draw(*texture, rect, {0.0f, 0.0f, static_cast<float>(extent.width),
                                         static_cast<float>(extent.height)},
@@ -532,28 +628,26 @@ Context::Context(render2d::Font& font) : impl_(std::make_unique<Impl>(font)) {}
 Context::~Context() = default;
 
 void Context::begin(const core::InputState& input, glm::vec2 viewport, float deltaTime, PanelStyle rootStyle) {
-  if (impl_->hasLayout) {
-    impl_->hasLayout = false;
-  }
   impl_->setCurrent();
-  impl_->root.children.clear();
-  impl_->panelStack.clear();
-  impl_->results.clear();
-  impl_->commands = {};
-  impl_->nextGeneratedId = 0;
-  impl_->layoutError.clear();
   impl_->pointer = input.mousePosition();
   impl_->scroll = input.scrollDelta();
   impl_->deltaTime = std::max(deltaTime, 0.0f);
   impl_->inputDown = input.mouseDown(core::MouseButton::Left);
   impl_->inputPressed = input.mousePressed(core::MouseButton::Left);
   impl_->inputReleased = input.mouseReleased(core::MouseButton::Left);
-  impl_->root.panelStyle = rootStyle;
-  impl_->root.panelStyle.size = {Axis::grow(), Axis::grow()};
-  impl_->panelStack.push_back(&impl_->root);
   Clay_SetLayoutDimensions({std::max(viewport.x, 0.0f), std::max(viewport.y, 0.0f)});
   Clay_SetPointerState({impl_->pointer.x, impl_->pointer.y}, impl_->inputDown);
   Clay_UpdateScrollContainers(false, {impl_->scroll.x, impl_->scroll.y}, impl_->deltaTime);
+  impl_->hasLayout = false;
+  impl_->results.clear();
+  impl_->root.children.clear();
+  impl_->panelStack.clear();
+  impl_->commands = {};
+  impl_->nextGeneratedId = 0;
+  impl_->layoutError.clear();
+  impl_->root.panelStyle = rootStyle;
+  impl_->root.panelStyle.size = {Axis::grow(), Axis::grow()};
+  impl_->panelStack.push_back(&impl_->root);
 }
 
 void Context::panel(std::string_view id, PanelStyle style) {
@@ -617,17 +711,17 @@ void Context::finish() {
     throw std::runtime_error("Clay layout failed: " + impl_->layoutError);
   }
 
-  std::vector<Impl::Node*> wrapNodes;
-  impl_->gatherNodes(impl_->root, wrapNodes);
+  std::vector<std::pair<Impl::Node*, float>> wrapNodes;
+  impl_->gatherNodes(impl_->root, wrapNodes, std::numeric_limits<float>::max());
   bool hasWrappedText = false;
-  for (Impl::Node* node : wrapNodes) {
+  for (const auto& [node, ancestorWidth] : wrapNodes) {
     const Clay_ElementData box = Clay_GetElementData(node->clayId);
     if (!box.found) {
       continue;
     }
     const float fontSize = static_cast<float>(pixels(std::max(node->textStyle.fontSize, 1.0f)));
     const float scale = fontSize / std::max(impl_->font.lineHeight(), 1.0f);
-    node->wrappedText = wrapAtGlyphs(node->text, box.boundingBox.width, scale, impl_->font);
+    node->wrappedText = wrapAtGlyphs(node->text, std::min(box.boundingBox.width, ancestorWidth), scale, impl_->font);
     hasWrappedText = hasWrappedText || node->wrappedText != node->text;
   }
   if (hasWrappedText) {
@@ -642,23 +736,32 @@ void Context::finish() {
   impl_->gatherResults(impl_->root);
   std::uint32_t hoveredId = 0;
   for (const auto& result : impl_->results) {
-    if (result.interaction.hovered) {
+    if (result.node->interaction.hovered) {
       hoveredId = result.clayId;
     }
   }
-  if (impl_->inputPressed && hoveredId != 0) {
+  const std::uint32_t previousCapturedId = impl_->capturedId;
+  std::uint32_t clickedId = 0;
+  if (impl_->inputReleased) {
+    if (previousCapturedId != 0) {
+      for (const auto& result : impl_->results) {
+        if (result.clayId == previousCapturedId && result.node->interaction.hovered) {
+          clickedId = previousCapturedId;
+          break;
+        }
+      }
+    } else if (impl_->inputPressed && !impl_->inputDown) {
+      clickedId = hoveredId;
+    }
+    impl_->capturedId = 0;
+  }
+  if (impl_->inputPressed && impl_->inputDown) {
     impl_->capturedId = hoveredId;
   }
   for (auto& result : impl_->results) {
     const std::uint32_t id = result.clayId;
-    result.interaction.pressed = id == impl_->capturedId && impl_->inputDown;
-    if (id == impl_->capturedId && result.interaction.hovered &&
-        (impl_->inputReleased || (impl_->inputPressed && impl_->inputReleased))) {
-      result.interaction.clicked = true;
-    }
-  }
-  if (impl_->inputReleased) {
-    impl_->capturedId = 0;
+    result.node->interaction.pressed = id == impl_->capturedId && impl_->inputDown;
+    result.node->interaction.clicked = id == clickedId;
   }
   impl_->hasLayout = true;
   impl_->panelStack.clear();
@@ -667,7 +770,7 @@ void Context::finish() {
 Interaction Context::interaction(std::string_view id) const noexcept {
   for (const auto& result : impl_->results) {
     if (result.id == id) {
-      return result.interaction;
+      return result.node != nullptr ? result.node->interaction : Interaction{};
     }
   }
   return {};

@@ -57,8 +57,18 @@ int main(int argc, char** argv) try {
                                            options.height ? options.height : 900};
   auto window = wyrm::platform::Window(
       {.extent = initialExtent, .title = "Wyrm — The Sun Archive"});
+  InputState input;
+  auto framebufferExtent = window.framebufferExtent();
+  while (framebufferExtent.empty() && !window.shouldClose()) {
+    window.pollEvents(input);
+    input.beginStep();
+    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    framebufferExtent = window.framebufferExtent();
+  }
+  if (window.shouldClose()) return 0;
+
   const auto extensions = window.requiredVulkanInstanceExtensions();
-  wyrm::graphics::Device device({.extent = window.framebufferExtent(), .enableValidation = options.validation,
+  wyrm::graphics::Device device({.extent = framebufferExtent, .enableValidation = options.validation,
                                  .instanceExtensions = extensions, .framesInFlight = 2});
   wyrm::platform::VulkanPresenter presenter(window, device);
   wyrm::render3d::Renderer renderer(device);
@@ -69,7 +79,6 @@ int main(int argc, char** argv) try {
   wyrm::examples::applyRenderSettings(renderer, scene);
 
   std::cout << "WASD move, Q/E raise or lower, arrow keys look around, hold Shift to move faster, Esc quits.\n";
-  InputState input;
   auto last = std::chrono::steady_clock::now();
   std::uint32_t presentedFrames = 0;
   while (!window.shouldClose() && (!options.framesSpecified || presentedFrames < options.frames)) {
@@ -95,6 +104,7 @@ int main(int argc, char** argv) try {
     if (presenter.present()) ++presentedFrames;
   }
 
+  presenter.drain();
   if (!options.screenshot.empty()) device.savePng(options.screenshot);
   return 0;
 } catch (const std::exception& error) {

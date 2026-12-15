@@ -498,6 +498,7 @@ struct SpriteBatch::Impl final {
     for (const DrawRun& run : runs) {
       const lvk::TextureHandle handle = run.texture->texture;
       if (std::find(sampledTextures.begin(), sampledTextures.end(), handle) == sampledTextures.end()) {
+        run.texture->flushAtlasUpload();
         sampledTextures.push_back(handle);
       }
       const auto found = std::find_if(slot.retainedTextures.begin(), slot.retainedTextures.end(),

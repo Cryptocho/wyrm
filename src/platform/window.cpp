@@ -161,6 +161,7 @@ struct Window::Impl final {
   std::exception_ptr callbackError;
   bool pendingCursorPositionValid = false;
   bool resetInputPending = false;
+  bool focused = false;
   glm::vec2 lastCursorPosition{0.0f};
   glm::vec2 lastCursorScale{1.0f};
   bool hasCursorPosition = false;
@@ -208,7 +209,7 @@ void Window::Impl::mouseButtonCallback(GLFWwindow* window, int button, int actio
 
 void Window::Impl::cursorPositionCallback(GLFWwindow* window, double x, double y) {
   auto* impl = static_cast<Impl*>(glfwGetWindowUserPointer(window));
-  if (!impl) return;
+  if (!impl || !impl->focused) return;
   const auto scale = windowFramebufferScale(window);
   const glm::vec2 position{static_cast<float>(x) * scale.x, static_cast<float>(y) * scale.y};
   captureCallbackError(*impl, [&] {
@@ -243,8 +244,9 @@ void Window::Impl::characterCallback(GLFWwindow* window, unsigned int codepoint)
 void Window::Impl::focusCallback(GLFWwindow* window, int focused) {
   auto* impl = static_cast<Impl*>(glfwGetWindowUserPointer(window));
   if (!impl) return;
+  impl->focused = focused == GLFW_TRUE;
   impl->hasCursorPosition = false;
-  if (focused == GLFW_TRUE) {
+  if (impl->focused) {
     return;
   }
   impl->pendingKeys.clear();
@@ -286,6 +288,7 @@ Window::Window(WindowConfig config) : impl_(std::make_unique<Impl>()) {
   glfwSetScrollCallback(impl_->window, Impl::scrollCallback);
   glfwSetCharCallback(impl_->window, Impl::characterCallback);
   glfwSetWindowFocusCallback(impl_->window, Impl::focusCallback);
+  impl_->focused = glfwGetWindowAttrib(impl_->window, GLFW_FOCUSED) == GLFW_TRUE;
 }
 
 Window::~Window() {
@@ -303,10 +306,12 @@ Window::~Window() {
 
 void Window::pollEvents(core::InputState& input) const {
   glfwPollEvents();
-  double cursorX = 0.0;
-  double cursorY = 0.0;
-  glfwGetCursorPos(impl_->window, &cursorX, &cursorY);
-  Impl::cursorPositionCallback(impl_->window, cursorX, cursorY);
+  if (impl_->focused) {
+    double cursorX = 0.0;
+    double cursorY = 0.0;
+    glfwGetCursorPos(impl_->window, &cursorX, &cursorY);
+    Impl::cursorPositionCallback(impl_->window, cursorX, cursorY);
+  }
 
   if (impl_->resetInputPending) {
     input.reset();
@@ -391,8 +396,10 @@ void Window::setCursorMode(CursorMode mode) noexcept {
     case CursorMode::Hidden: glfwMode = GLFW_CURSOR_HIDDEN; break;
     case CursorMode::Locked: glfwMode = GLFW_CURSOR_DISABLED; break;
   }
-  glfwSetInputMode(impl_->window, GLFW_CURSOR, glfwMode);
   impl_->hasCursorPosition = false;
+  impl_->pendingCursorDelta = {};
+  impl_->pendingCursorPositionValid = false;
+  glfwSetInputMode(impl_->window, GLFW_CURSOR, glfwMode);
 }
 
 void Window::setTitle(const std::string& title) {

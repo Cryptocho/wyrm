@@ -30,12 +30,13 @@ void writeU32(std::ostream& output, std::uint32_t value) {
   output.put(static_cast<char>((value >> 24) & 0xff));
 }
 
-std::filesystem::path writeWaveFixture(const std::filesystem::path& path) {
+std::filesystem::path writeWaveFixture(
+    const std::filesystem::path& path,
+    std::uint32_t frameCount = 4'410) {
   constexpr std::uint32_t sampleRate = 22'050;
   constexpr std::uint16_t channels = 1;
   constexpr std::uint16_t bitsPerSample = 16;
-  constexpr std::uint32_t frameCount = 4'410;
-  constexpr std::uint32_t dataSize =
+  const std::uint32_t dataSize =
       frameCount * channels * (bitsPerSample / 8);
 
   std::ofstream output(path, std::ios::binary);
@@ -75,7 +76,11 @@ void testHeadlessPlayback() {
   const auto fixturePath = std::filesystem::temp_directory_path() /
                            ("wyrm-audio-" + std::to_string(uniquePart) +
                             ".wav");
+  const auto longFixturePath = std::filesystem::temp_directory_path() /
+                               ("wyrm-audio-stream-" +
+                                std::to_string(uniquePart) + ".wav");
   writeWaveFixture(fixturePath);
+  writeWaveFixture(longFixturePath, 8 * 22'050);
 
   try {
     AudioDevice device({.headless = true, .maxVoices = 2});
@@ -156,6 +161,24 @@ void testHeadlessPlayback() {
     expect(!music.isPlaying(),
            "headless non-looping music did not finish after elapsed simulation time");
 
+    auto streamedMusic = Music::load(device, longFixturePath);
+    expect(streamedMusic.duration() > 7.9 && streamedMusic.duration() < 8.1,
+           "headless music stream duration was incorrect");
+    streamedMusic.setLooping(true);
+    streamedMusic.play();
+    device.update(4.25);
+    streamedMusic.seek(5.0);
+    streamedMusic.play();
+    device.update(0.25);
+    expect(streamedMusic.isPlaying() &&
+               std::abs(streamedMusic.position() - 5.25) < 0.05,
+           "stream seek/play did not use the source sample rate");
+    device.update(7.0);
+    expect(streamedMusic.isPlaying() &&
+               streamedMusic.position() > 4.0 &&
+               streamedMusic.position() < 4.5,
+           "headless streaming music starved while null-stepping across pages");
+
     device.stopAll();
     expect(!device.isPlaying(right), "stopAll left a sound voice playing");
 
@@ -173,6 +196,44 @@ void testHeadlessPlayback() {
            "failed sound loading did not report the offending file path");
   } catch (...) {
     std::filesystem::remove(fixturePath);
+    std::filesystem::remove(longFixturePath);
+    throw;
+  }
+  std::filesystem::remove(fixturePath);
+  std::filesystem::remove(longFixturePath);
+}
+
+void testNoBackendFallback() {
+  using namespace wyrm::audio;
+
+  // Invoke only from an isolated build with all real miniaudio backends disabled.
+  bool fallbackWasRejected = false;
+  try {
+    AudioDevice device({.allowHeadlessFallback = false});
+    (void)device;
+  } catch (const std::runtime_error&) {
+    fallbackWasRejected = true;
+  }
+  expect(fallbackWasRejected,
+         "audio initialization did not fail when headless fallback was disabled");
+
+  const auto uniquePart =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto fixturePath = std::filesystem::temp_directory_path() /
+                           ("wyrm-audio-fallback-" +
+                            std::to_string(uniquePart) + ".wav");
+  writeWaveFixture(fixturePath);
+  try {
+    AudioDevice device({.allowHeadlessFallback = true});
+    expect(device.isHeadless() && !device.isUsingDevice(),
+           "device failure did not produce an explicit headless fallback");
+    auto music = Music::load(device, fixturePath);
+    music.play();
+    device.update(0.05);
+    expect(music.position() > 0.03,
+           "automatic headless fallback did not simulate playback time");
+  } catch (...) {
+    std::filesystem::remove(fixturePath);
     throw;
   }
   std::filesystem::remove(fixturePath);
@@ -180,9 +241,17 @@ void testHeadlessPlayback() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   try {
-    testHeadlessPlayback();
+    if (argc == 1) {
+      testHeadlessPlayback();
+    } else if (argc == 2 &&
+               std::string_view(argv[1]) == "--no-backend-fallback") {
+      testNoBackendFallback();
+    } else {
+      throw std::invalid_argument(
+          "usage: wyrm_audio_test [--no-backend-fallback]");
+    }
     std::cout << "audio tests passed\n";
     return 0;
   } catch (const std::exception& error) {

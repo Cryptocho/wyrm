@@ -5,6 +5,7 @@
 #include <wyrm/platform/window.hpp>
 
 #include "graphics/device_access.hpp"
+#include "input_transitions.hpp"
 
 #include <imgui.h>
 #include <imgui_impl_vulkan.h>
@@ -163,21 +164,11 @@ void sendKeyEvents(ImGuiIO& io, const core::InputState& input,
 
   for (const KeyBinding& binding : keyBindings) {
     const auto index = static_cast<std::size_t>(binding.source);
-    const bool pressed = input.keyPressed(binding.source);
-    const bool released = input.keyReleased(binding.source);
-    if (pressed) {
-      io.AddKeyEvent(binding.destination, true);
-    }
-    if (released) {
-      io.AddKeyEvent(binding.destination, false);
-    }
-    if (!pressed && !released) {
-      const bool down = input.keyDown(binding.source);
-      if (down != previousKeys[index]) {
-        io.AddKeyEvent(binding.destination, down);
-      }
-    }
-    previousKeys[index] = input.keyDown(binding.source);
+    detail::emitInputTransitions(input.keyPressed(binding.source), input.keyReleased(binding.source),
+                                 input.keyDown(binding.source), previousKeys[index],
+                                 [&io, &binding](bool down) {
+                                   io.AddKeyEvent(binding.destination, down);
+                                 });
   }
 }
 
@@ -192,21 +183,11 @@ void sendMouseEvents(ImGuiIO& io, const core::InputState& input,
   };
   for (const auto& [source, destination] : bindings) {
     const auto index = static_cast<std::size_t>(source);
-    const bool pressed = input.mousePressed(source);
-    const bool released = input.mouseReleased(source);
-    if (pressed) {
-      io.AddMouseButtonEvent(destination, true);
-    }
-    if (released) {
-      io.AddMouseButtonEvent(destination, false);
-    }
-    if (!pressed && !released) {
-      const bool down = input.mouseDown(source);
-      if (down != previousButtons[index]) {
-        io.AddMouseButtonEvent(destination, down);
-      }
-    }
-    previousButtons[index] = input.mouseDown(source);
+    detail::emitInputTransitions(input.mousePressed(source), input.mouseReleased(source),
+                                 input.mouseDown(source), previousButtons[index],
+                                 [&io, destination](bool down) {
+                                   io.AddMouseButtonEvent(destination, down);
+                                 });
   }
 }
 

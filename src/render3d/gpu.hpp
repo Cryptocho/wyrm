@@ -9,6 +9,9 @@
 namespace wyrm::render3d::gpu {
 
 inline constexpr std::uint32_t kNoTexture = std::numeric_limits<std::uint32_t>::max();
+// Skinned single-sided objects use no-cull rasterization and reject the
+// ineffective side in the fragment shader. This bit sits above AlphaMode.
+inline constexpr std::uint32_t kObjectSingleSidedSkinned = 1U << 31U;
 
 struct alignas(16) PointLightData final {
   glm::vec4 positionRange{};
@@ -77,7 +80,7 @@ struct alignas(16) ObjectData final {
   glm::vec4 emissive{};
   // {base color, metallic-roughness, normal, emissive}
   glm::uvec4 textureIds{kNoTexture};
-  // {occlusion texture, joint palette base, joint count, AlphaMode ordinal}
+  // {occlusion texture, joint palette base, joint count, AlphaMode + object flags}
   glm::uvec4 extraTextureIds{kNoTexture};
 };
 

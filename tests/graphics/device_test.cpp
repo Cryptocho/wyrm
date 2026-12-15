@@ -173,6 +173,38 @@ bool testDeviceFrameSlots() {
   return passed;
 }
 
+bool testResizeFrameBoundary() {
+  bool passed = true;
+  wyrm::graphics::Device device({.extent = {2, 2}, .framesInFlight = 2});
+  const std::uint32_t activeSlot = wyrm::graphics::beginFrame(device);
+  const std::uint64_t activeSerial = wyrm::graphics::frameSerial(device);
+
+  device.resize({2, 2});
+  passed &= expect(wyrm::graphics::frameSlot(device) == activeSlot &&
+                       wyrm::graphics::frameSerial(device) == activeSerial,
+                   "no-op resize preserves the in-flight frame");
+
+  device.resize({3, 2});
+  passed &= expect(wyrm::graphics::frameSlot(device) == activeSlot &&
+                       wyrm::graphics::frameSerial(device) == activeSerial + 1,
+                   "extent change invalidates the in-flight frame without changing the slot cursor");
+  auto pixels = device.pixels();
+  passed &= expect(pixels.size() == 6 && pixels[0] == wyrm::graphics::Pixel{},
+                   "resize reclaims the active slot with a cleared target of the new extent");
+
+  device.resize({3, 2});
+  passed &= expect(wyrm::graphics::frameSerial(device) == activeSerial + 1,
+                   "repeated no-op resize does not advance the frame serial");
+  const std::uint32_t nextSlot = wyrm::graphics::beginFrame(device);
+  passed &= expect(nextSlot == (activeSlot + 1) % 2 &&
+                       wyrm::graphics::frameSerial(device) == activeSerial + 2,
+                   "frame-slot rotation resumes correctly after resize");
+  pixels = device.pixels();
+  passed &= expect(pixels.size() == 6 && pixels[0] == wyrm::graphics::Pixel{},
+                   "next frame slot is reclaimed with the resized target");
+  return passed;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -194,5 +226,6 @@ int main(int argc, char** argv) {
   passed &= testFrameSlotConfiguration();
   passed &= testDeviceLifecycleAndPixels(enableValidation, enableValidationSync);
   passed &= testDeviceFrameSlots();
+  passed &= testResizeFrameBoundary();
   return passed ? 0 : 1;
 }

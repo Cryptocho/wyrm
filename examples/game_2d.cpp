@@ -161,6 +161,12 @@ class Moonwake final {
     const float width = static_cast<float>(extent.width);
     const float height = static_cast<float>(extent.height);
     updateCamera(extent);
+    if (uiLayoutExtent_.width != extent.width || uiLayoutExtent_.height != extent.height) {
+      // Drawing may be the first frame (or the first after a resize). Rebuild
+      // layout only; an empty input and zero dt keep redraws from consuming input
+      // or advancing simulation state.
+      buildUi({}, 0.0f);
+    }
 
     batch_.begin();
     batch_.draw(pond_, {0.0f, 0.0f, width, height});
@@ -964,6 +970,7 @@ class Moonwake final {
       ui_.endPanel();
     }
     ui_.finish();
+    uiLayoutExtent_ = extent;
   }
 
   void drawOrnaments() {
@@ -1031,6 +1038,7 @@ class Moonwake final {
 
   wyrm::render2d::Camera2D camera_{};
   Phase phase_ = Phase::Title;
+  wyrm::core::Extent2D uiLayoutExtent_{};
   wyrm::core::InputState lastInput_{};
   bool pendingStart_ = false;
   wyrm::physics2d::BodyId koiBody_{};

@@ -404,6 +404,9 @@ struct Device::Impl final {
     extent = newExtent;
     readbackPixels.clear();
     newSlots.clear();
+    // Replacing the target images invalidates any renderer still recording
+    // against the old frame, even though the slot ring itself is unchanged.
+    ++serial;
     for (std::uint32_t index = 0; index < slots.size(); ++index) {
       clear(Pixel{}, index);
     }

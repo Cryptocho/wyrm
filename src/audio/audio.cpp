@@ -162,20 +162,29 @@ struct AudioDevice::Impl {
             "audio sample rate must be greater than zero");
       }
 
-      auto resourceConfig = ma_resource_manager_config_init();
-      resourceConfig.decodedFormat = ma_format_f32;
-      resourceConfig.decodedChannels = 0;
-      resourceConfig.decodedSampleRate = config.sampleRate;
-      resourceConfig.ppCustomDecodingBackendVTables = gCustomDecoders;
-      resourceConfig.customDecodingBackendCount = 1;
-      const auto resourceResult =
-          ma_resource_manager_init(&resourceConfig, &resourceManager);
-      if (resourceResult != MA_SUCCESS) {
-        throw std::runtime_error(
-            std::string("audio resource manager initialization failed: ") +
-            ma_result_description(resourceResult));
-      }
-      resourceManagerInitialized = true;
+      const auto initResourceManager = [this](bool noThreading) {
+        auto resourceConfig = ma_resource_manager_config_init();
+        resourceConfig.decodedFormat = ma_format_f32;
+        resourceConfig.decodedChannels = 0;
+        resourceConfig.decodedSampleRate = config.sampleRate;
+        resourceConfig.ppCustomDecodingBackendVTables = gCustomDecoders;
+        resourceConfig.customDecodingBackendCount = 1;
+        if (noThreading) {
+          resourceConfig.flags |= MA_RESOURCE_MANAGER_FLAG_NO_THREADING;
+          resourceConfig.jobThreadCount = 0;
+        }
+        const auto result =
+            ma_resource_manager_init(&resourceConfig, &resourceManager);
+        if (result != MA_SUCCESS) {
+          throw std::runtime_error(
+              std::string(noThreading
+                              ? "headless audio resource manager initialization failed: "
+                              : "audio resource manager initialization failed: ") +
+              ma_result_description(result));
+        }
+        resourceManagerInitialized = true;
+      };
+      initResourceManager(config.headless);
 
       auto engineConfig = ma_engine_config_init();
       engineConfig.pResourceManager = &resourceManager;
@@ -186,6 +195,9 @@ struct AudioDevice::Impl {
       auto engineResult = ma_engine_init(&engineConfig, &engine);
       if (engineResult != MA_SUCCESS && !config.headless &&
           config.allowHeadlessFallback) {
+        ma_resource_manager_uninit(&resourceManager);
+        resourceManagerInitialized = false;
+        initResourceManager(true);
         engineConfig.noDevice = MA_TRUE;
         engineResult = ma_engine_init(&engineConfig, &engine);
         headless = engineResult == MA_SUCCESS;
@@ -267,6 +279,20 @@ struct AudioDevice::Impl {
       }
     }
   }
+
+  void processHeadlessJobs() {
+    if (!headless) {
+      return;
+    }
+    for (;;) {
+      const auto result =
+          ma_resource_manager_process_next_job(&resourceManager);
+      if (result == MA_NO_DATA_AVAILABLE || result == MA_CANCELLED) {
+        return;
+      }
+      checkResult(result, "headless streaming job");
+    }
+  }
 };
 
 struct Sound::Impl {
@@ -287,12 +313,17 @@ struct Music::Impl {
   std::shared_ptr<AudioDevice::Impl> owner;
   ma_sound sound{};
   bool initialized = false;
+  ma_decoder decoder{};
+  bool decoderInitialized = false;
   std::filesystem::path sourcePath;
 
   ~Impl() {
     if (initialized) {
       ma_sound_stop(&sound);
       ma_sound_uninit(&sound);
+    }
+    if (decoderInitialized) {
+      ma_decoder_uninit(&decoder);
     }
   }
 };
@@ -331,18 +362,16 @@ void AudioDevice::update(double deltaSeconds) {
     auto framesRemaining = static_cast<ma_uint64>(framesAsDouble);
     constexpr ma_uint64 chunkFrames = 1024;
     std::array<float, static_cast<std::size_t>(chunkFrames) * 2> output{};
+    impl_->processHeadlessJobs();
     while (framesRemaining > 0) {
       const auto frames = std::min(framesRemaining, chunkFrames);
-      ma_uint64 framesRead = 0;
       const auto result = ma_engine_read_pcm_frames(
-          &impl_->engine, output.data(), frames, &framesRead);
+          &impl_->engine, output.data(), frames, nullptr);
       if (result != MA_SUCCESS) {
         checkResult(result, "headless playback advancement");
       }
-      if (framesRead == 0) {
-        break;
-      }
-      framesRemaining -= framesRead;
+      framesRemaining -= frames;
+      impl_->processHeadlessJobs();
     }
   }
 
@@ -558,14 +587,55 @@ Music::Music(AudioDevice& device, const std::filesystem::path& path)
   impl_->sourcePath = path;
   const auto loadFlags =
       MA_SOUND_FLAG_WAIT_INIT | MA_SOUND_FLAG_NO_SPATIALIZATION |
-      (impl_->owner->headless ? MA_SOUND_FLAG_DECODE : MA_SOUND_FLAG_STREAM);
-  const auto result = ma_sound_init_from_file(
-      &impl_->owner->engine, path.string().c_str(), loadFlags,
+      MA_SOUND_FLAG_STREAM;
+  const auto filePath = impl_->sourcePath.string();
+  auto result = ma_sound_init_from_file(
+      &impl_->owner->engine, filePath.c_str(), loadFlags,
       &impl_->owner->musicGroup, nullptr, &impl_->sound);
   if (result != MA_SUCCESS) {
     throw std::runtime_error(resultMessage("music load failed", path, result));
   }
   impl_->initialized = true;
+
+  if (impl_->owner->headless) {
+    ma_uint64 sourceLength = 0;
+    ma_uint32 sourceSampleRate = 0;
+    const auto lengthResult =
+        ma_sound_get_length_in_pcm_frames(&impl_->sound, &sourceLength);
+    const auto formatResult =
+        ma_sound_get_data_format(&impl_->sound, nullptr, nullptr,
+                                 &sourceSampleRate, nullptr, 0);
+    if (lengthResult == MA_SUCCESS && sourceLength > 0 &&
+        formatResult == MA_SUCCESS && sourceSampleRate > 0 &&
+        sourceLength <= sourceSampleRate) {
+      // Miniaudio prefetches one second before looping is configured; short
+      // headless streams can stall during rapid null stepping without a worker.
+      // The direct file decoder still streams on demand.
+      ma_sound_stop(&impl_->sound);
+      ma_sound_uninit(&impl_->sound);
+      impl_->initialized = false;
+
+      auto decoderConfig = ma_decoder_config_init_default();
+      decoderConfig.ppCustomBackendVTables = gCustomDecoders;
+      decoderConfig.customBackendCount = 1;
+      result = ma_decoder_init_file(filePath.c_str(), &decoderConfig,
+                                    &impl_->decoder);
+      if (result != MA_SUCCESS) {
+        throw std::runtime_error(
+            resultMessage("music load failed", path, result));
+      }
+      impl_->decoderInitialized = true;
+      result = ma_sound_init_from_data_source(
+          &impl_->owner->engine, &impl_->decoder,
+          MA_SOUND_FLAG_NO_SPATIALIZATION, &impl_->owner->musicGroup,
+          &impl_->sound);
+      if (result != MA_SUCCESS) {
+        throw std::runtime_error(
+            resultMessage("music load failed", path, result));
+      }
+      impl_->initialized = true;
+    }
+  }
 }
 
 Music::~Music() = default;
@@ -605,7 +675,13 @@ void Music::seek(double seconds) {
   if (!std::isfinite(seconds) || seconds < 0.0) {
     throw std::invalid_argument("music seek position must be finite and non-negative");
   }
-  const auto sampleRate = ma_engine_get_sample_rate(&impl_->owner->engine);
+  ma_uint32 sampleRate = 0;
+  checkResult(ma_sound_get_data_format(&impl_->sound, nullptr, nullptr,
+                                      &sampleRate, nullptr, 0),
+              "music source format query");
+  if (sampleRate == 0) {
+    throw std::runtime_error("music source has an invalid sample rate");
+  }
   const auto frameAsDouble =
       std::floor(seconds * static_cast<double>(sampleRate));
   if (frameAsDouble >

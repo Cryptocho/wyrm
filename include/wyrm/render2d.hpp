@@ -58,9 +58,12 @@ class Texture final {
                     std::span<const graphics::Pixel> rgba);
 
  private:
+  void queueAtlasRegion(core::Extent2D origin, core::Extent2D regionExtent,
+                        std::span<const graphics::Pixel> pixels);
   struct Impl;
   std::shared_ptr<Impl> impl_;
 
+  friend class Font;
   friend class SpriteBatch;
 };
 

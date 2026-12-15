@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -65,6 +66,65 @@ Texture::Impl::Impl(graphics::Device& device, core::Extent2D requestedExtent,
   }
 }
 
+void Texture::Impl::queueAtlasRegion(core::Extent2D origin, core::Extent2D regionExtent,
+                                     std::span<const graphics::Pixel> pixels) {
+  const std::size_t expectedPixels = pixelCount(regionExtent);
+  if (pixels.size() != expectedPixels) {
+    throw std::invalid_argument("font atlas update must contain exactly width * height RGBA pixels");
+  }
+  if (origin.width > textureExtent.width || origin.height > textureExtent.height ||
+      regionExtent.width > textureExtent.width - origin.width ||
+      regionExtent.height > textureExtent.height - origin.height) {
+    throw std::out_of_range("font atlas upload region lies outside its texture");
+  }
+  if (atlasPixels.empty()) {
+    atlasPixels.assign(pixelCount(textureExtent), graphics::Pixel{255, 255, 255, 0});
+  }
+
+  for (std::uint32_t row = 0; row < regionExtent.height; ++row) {
+    const std::size_t sourceOffset = static_cast<std::size_t>(row) * regionExtent.width;
+    const std::size_t destinationOffset = static_cast<std::size_t>(origin.height + row) * textureExtent.width +
+                                          origin.width;
+    std::copy_n(pixels.data() + sourceOffset, regionExtent.width, atlasPixels.data() + destinationOffset);
+  }
+
+  if (pendingExtent.empty()) {
+    pendingOrigin = origin;
+    pendingExtent = regionExtent;
+    return;
+  }
+
+  const std::uint32_t left = std::min(pendingOrigin.width, origin.width);
+  const std::uint32_t top = std::min(pendingOrigin.height, origin.height);
+  const std::uint32_t right = std::max(pendingOrigin.width + pendingExtent.width,
+                                       origin.width + regionExtent.width);
+  const std::uint32_t bottom = std::max(pendingOrigin.height + pendingExtent.height,
+                                        origin.height + regionExtent.height);
+  pendingOrigin = {left, top};
+  pendingExtent = {right - left, bottom - top};
+}
+
+void Texture::Impl::flushAtlasUpload() {
+  if (pendingExtent.empty()) {
+    return;
+  }
+  std::vector<graphics::Pixel> pixels(pixelCount(pendingExtent));
+  for (std::uint32_t row = 0; row < pendingExtent.height; ++row) {
+    const std::size_t sourceOffset =
+        static_cast<std::size_t>(pendingOrigin.height + row) * textureExtent.width + pendingOrigin.width;
+    const std::size_t destinationOffset = static_cast<std::size_t>(row) * pendingExtent.width;
+    std::copy_n(atlasPixels.data() + sourceOffset, pendingExtent.width, pixels.data() + destinationOffset);
+  }
+
+  lvk::TextureRangeDesc range;
+  range.offset = {static_cast<std::int32_t>(pendingOrigin.width),
+                  static_cast<std::int32_t>(pendingOrigin.height), 0};
+  range.dimensions = {pendingExtent.width, pendingExtent.height, 1};
+  requireResult(context->upload(texture, range, pixels.data()), "LVK upload font atlas region");
+  pendingOrigin = {};
+  pendingExtent = {};
+}
+
 Texture::Texture(graphics::Device& device, core::Extent2D extent, std::span<const graphics::Pixel> rgba,
                  TextureFilter filter)
     : impl_(std::make_shared<Impl>(device, extent, rgba, filter)) {}
@@ -110,6 +170,14 @@ void Texture::updateRegion(core::Extent2D origin, core::Extent2D regionExtent,
   range.offset = {static_cast<std::int32_t>(origin.width), static_cast<std::int32_t>(origin.height), 0};
   range.dimensions = {regionExtent.width, regionExtent.height, 1};
   requireResult(impl_->context->upload(impl_->texture, range, rgba.data()), "LVK update sprite texture region");
+}
+
+void Texture::queueAtlasRegion(core::Extent2D origin, core::Extent2D regionExtent,
+                               std::span<const graphics::Pixel> pixels) {
+  if (!impl_ || !impl_->texture.valid()) {
+    throw std::logic_error("cannot queue an atlas update without a live LVK resource");
+  }
+  impl_->queueAtlasRegion(origin, regionExtent, pixels);
 }
 
 }  // namespace wyrm::render2d

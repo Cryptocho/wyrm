@@ -56,12 +56,6 @@ constexpr std::array<std::string_view, kBuiltinLast - kBuiltinFirst + 1> kBuilti
     "04040404040404", "08040402040408", "00000916000000",
 }};
 
-struct DecodedCodepoint final {
-  std::uint32_t value;
-  std::size_t begin;
-  std::size_t end;
-};
-
 struct ShapeGlyph final {
   std::uint32_t id;
   float x;
@@ -82,8 +76,8 @@ struct Glyph final {
   int bearingTop = 0;
 };
 
-std::vector<DecodedCodepoint> decodeUtf8(std::string_view text) {
-  std::vector<DecodedCodepoint> result;
+std::vector<std::uint32_t> decodeUtf8(std::string_view text) {
+  std::vector<std::uint32_t> result;
   result.reserve(text.size());
   for (std::size_t i = 0; i < text.size();) {
     const std::size_t begin = i;
@@ -108,18 +102,24 @@ std::vector<DecodedCodepoint> decodeUtf8(std::string_view text) {
         value = first & 0x07U;
         minimum = 0x10000U;
       }
-      if (expected != 0 && begin + expected <= text.size()) {
+      if (expected != 0) {
+        const std::size_t available = text.size() - begin;
         bool valid = true;
-        for (std::size_t j = 1; j < expected; ++j) {
+        std::size_t validPrefixLength = 1;
+        for (std::size_t j = 1; j < expected && j < available; ++j) {
           const auto next = static_cast<unsigned char>(text[begin + j]);
           if ((next & 0xC0U) != 0x80U) {
             valid = false;
             break;
           }
           value = (value << 6U) | (next & 0x3FU);
+          ++validPrefixLength;
         }
-        if (valid && value >= minimum && value <= 0x10FFFFU &&
-            !(value >= 0xD800U && value <= 0xDFFFU)) {
+        if (!valid || available < expected) {
+          value = 0xFFFDU;
+          length = validPrefixLength;
+        } else if (value >= minimum && value <= 0x10FFFFU &&
+                   !(value >= 0xD800U && value <= 0xDFFFU)) {
           length = expected;
         } else {
           value = 0xFFFDU;
@@ -127,7 +127,7 @@ std::vector<DecodedCodepoint> decodeUtf8(std::string_view text) {
       }
     }
     i += length;
-    result.push_back({value, begin, i});
+    result.push_back(value);
   }
   return result;
 }
@@ -234,22 +234,24 @@ struct Font::Impl final {
       const Rect source{static_cast<float>(cellX), static_cast<float>(cellY), 8.0f, 8.0f};
       glyphs.emplace(codepoint, Glyph{nullptr, source, 8U, 8U, 0, 7});
     }
-    pages.push_back({std::make_unique<Texture>(*device, extent, pixels, TextureFilter::Nearest), 0, 0, 0});
+    AtlasPage page;
+    page.texture = std::make_unique<Texture>(*device, extent, pixels, TextureFilter::Nearest);
+    pages.push_back(std::move(page));
     for (auto& [codepoint, glyph] : glyphs) {
       (void)codepoint;
       glyph.texture = pages.front().texture.get();
     }
   }
 
-  std::vector<DecodedCodepoint> decodeLine(std::string_view line) const { return decodeUtf8(line); }
+  std::vector<std::uint32_t> decodeLine(std::string_view line) const { return decodeUtf8(line); }
 
   ShapedLine shapeBuiltin(std::string_view line) const {
     ShapedLine shaped;
     const auto codepoints = decodeLine(line);
     shaped.glyphs.reserve(codepoints.size());
-    for (const DecodedCodepoint& codepoint : codepoints) {
+    for (const std::uint32_t codepoint : codepoints) {
       const std::uint32_t glyphId =
-          codepoint.value >= kBuiltinFirst && codepoint.value <= kBuiltinLast ? codepoint.value : '?';
+          codepoint >= kBuiltinFirst && codepoint <= kBuiltinLast ? codepoint : '?';
       shaped.glyphs.push_back({glyphId, shaped.width, 0.0f});
       shaped.width += 8.0f;
     }
@@ -269,8 +271,8 @@ struct Font::Impl final {
     std::vector<hb_script_t> scripts;
     scripts.reserve(codepoints.size());
     hb_unicode_funcs_t* unicode = hb_unicode_funcs_get_default();
-    for (const DecodedCodepoint& codepoint : codepoints) {
-      scripts.push_back(hb_unicode_script(unicode, codepoint.value));
+    for (const std::uint32_t codepoint : codepoints) {
+      scripts.push_back(hb_unicode_script(unicode, codepoint));
     }
     for (std::size_t i = 0; i < scripts.size(); ++i) {
       if (!isNeutralScript(scripts[i])) {
@@ -301,15 +303,13 @@ struct Font::Impl final {
       while (last < codepoints.size() && scripts[last] == scripts[first]) {
         ++last;
       }
-      const std::size_t byteStart = codepoints[first].begin;
-      const std::size_t byteEnd = codepoints[last - 1].end;
       std::unique_ptr<hb_buffer_t, decltype(&hb_buffer_destroy)> buffer{hb_buffer_create(), &hb_buffer_destroy};
       if (!buffer) {
         throw std::runtime_error("HarfBuzz could not allocate a shaping buffer");
       }
       hb_buffer_set_cluster_level(buffer.get(), HB_BUFFER_CLUSTER_LEVEL_MONOTONE_CHARACTERS);
-      hb_buffer_add_utf8(buffer.get(), line.data(), static_cast<int>(line.size()), static_cast<unsigned int>(byteStart),
-                         static_cast<int>(byteEnd - byteStart));
+      hb_buffer_add_codepoints(buffer.get(), codepoints.data(), static_cast<int>(codepoints.size()),
+                               static_cast<unsigned int>(first), static_cast<int>(last - first));
       hb_buffer_set_script(buffer.get(), scripts[first]);
       hb_buffer_set_language(buffer.get(), hb_language_get_default());
       hb_buffer_set_direction(buffer.get(), hb_script_get_horizontal_direction(scripts[first]));
@@ -323,13 +323,14 @@ struct Font::Impl final {
         runAdvance += static_cast<float>(positions[i].x_advance) / 64.0f;
       }
       const bool rightToLeft = hb_buffer_get_direction(buffer.get()) == HB_DIRECTION_RTL;
-      float runPen = rightToLeft ? std::abs(runAdvance) : 0.0f;
+      float runPen = 0.0f;
+      const float runOffset = rightToLeft && runAdvance < 0.0f ? -runAdvance : 0.0f;
       const float runOrigin = linePen;
       for (unsigned int i = 0; i < glyphCount; ++i) {
         const hb_glyph_position_t& position = positions[i];
         shaped.glyphs.push_back(
             {infos[i].codepoint,
-             runOrigin + runPen + static_cast<float>(position.x_offset) / 64.0f,
+             runOrigin + runOffset + runPen + static_cast<float>(position.x_offset) / 64.0f,
              static_cast<float>(position.y_offset) / 64.0f});
         runPen += static_cast<float>(position.x_advance) / 64.0f;
       }
@@ -346,9 +347,13 @@ struct Font::Impl final {
 
   Texture& newAtlasPage() {
     const core::Extent2D extent{kAtlasExtent, kAtlasExtent};
-    const std::vector<graphics::Pixel> clearPixels(static_cast<std::size_t>(extent.width) * extent.height,
-                                                  graphics::Pixel{255, 255, 255, 0});
-    pages.push_back({std::make_unique<Texture>(*device, extent, clearPixels, TextureFilter::Linear), 1, 1, 0});
+    const std::vector<graphics::Pixel> pixels(static_cast<std::size_t>(extent.width) * extent.height,
+                                              graphics::Pixel{255, 255, 255, 0});
+    AtlasPage page;
+    page.texture = std::make_unique<Texture>(*device, extent, pixels, TextureFilter::Linear);
+    page.cursorX = 1;
+    page.cursorY = 1;
+    pages.push_back(std::move(page));
     return *pages.back().texture;
   }
 
@@ -419,7 +424,7 @@ struct Font::Impl final {
                     static_cast<float>(height)};
     page->cursorX += paddedWidth;
     page->rowHeight = std::max(page->rowHeight, paddedHeight);
-    page->texture->updateRegion({x, y}, {width, height}, pixels);
+    page->texture->queueAtlasRegion({x, y}, {width, height}, pixels);
     return glyph;
   }
 

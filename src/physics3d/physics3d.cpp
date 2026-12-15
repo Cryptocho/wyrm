@@ -578,6 +578,21 @@ struct PhysicsWorld3D::Impl final : JPH::ContactListener {
     }
   }
 
+  void markSensorPairsForLayerChange(std::uint8_t first, std::uint8_t second) {
+    std::lock_guard lock(eventMutex);
+    for (auto& [pair, state] : contactPairs) {
+      if (!state.sensor) {
+        continue;
+      }
+      const std::uint8_t firstLayer = slots[pair.first.index].layer;
+      const std::uint8_t secondLayer = slots[pair.second.index].layer;
+      if (firstLayer == first || firstLayer == second ||
+          secondLayer == first || secondLayer == second) {
+        state.needsRecheck = true;
+      }
+    }
+  }
+
   [[nodiscard]] bool sensorPairOverlaps(const PairKey& pair) const {
     if (!isValid(pair.first) || !isValid(pair.second)) {
       return false;
@@ -800,6 +815,8 @@ BodyId PhysicsWorld3D::createBody(const BodyDef& definition) {
   bodySettings.mLinearDamping = std::max(0.0f, definition.linearDamping);
   bodySettings.mAngularDamping = std::max(0.0f, definition.angularDamping);
   bodySettings.mIsSensor = definition.isSensor;
+  bodySettings.mCollideKinematicVsNonDynamic =
+      definition.type == BodyType::Kinematic;
   bodySettings.mAllowSleeping = definition.allowSleep;
   if (definition.fixedRotation) {
     bodySettings.mAllowedDOFs = JPH::EAllowedDOFs::TranslationX |
@@ -853,10 +870,10 @@ bool PhysicsWorld3D::destroyBody(BodyId body) {
 bool PhysicsWorld3D::isValid(BodyId body) const { return impl_->isValid(body); }
 
 void PhysicsWorld3D::step(float elapsedSeconds) {
-  if (!std::isfinite(elapsedSeconds) || elapsedSeconds <= 0.0f) {
-    return;
-  }
   impl_->recordedEvents.clear();
+  if (!std::isfinite(elapsedSeconds) || elapsedSeconds <= 0.0f) {
+    throw std::invalid_argument("physics3d: step requires finite positive dt");
+  }
   const JPH::EPhysicsUpdateError errors =
       impl_->system.Update(elapsedSeconds, 1, &impl_->tempAllocator, &impl_->jobSystem);
   if (errors != JPH::EPhysicsUpdateError::None) {
@@ -1008,18 +1025,31 @@ bool PhysicsWorld3D::setLayerCollision(std::uint8_t first, std::uint8_t second,
   const std::uint32_t firstBit = 1u << second;
   const std::uint32_t secondBit = 1u << first;
   if (enabled) {
+    if ((impl_->layerRows[first] & firstBit) != 0) {
+      return true;
+    }
     impl_->layerRows[first] |= firstBit;
     impl_->layerRows[second] |= secondBit;
   } else {
+    if ((impl_->layerRows[first] & firstBit) == 0) {
+      return true;
+    }
     impl_->layerRows[first] &= ~firstBit;
     impl_->layerRows[second] &= ~secondBit;
   }
-  impl_->markAllSensorPairsForRecheck();
-  // Reinsert current object layers so Jolt refreshes cached broad-phase pairs.
+  impl_->markSensorPairsForLayerChange(first, second);
+  // LayerPairFilter is consulted during collision detection, but changing its
+  // table does not update Jolt's cached contacts or wake sleeping broad-phase
+  // pairs. Invalidate affected bodies' contact caches and activate movable
+  // bodies on either layer so changed overlaps are reconsidered.
   auto& bodyInterface = impl_->system.GetBodyInterface();
   for (const auto& slot : impl_->slots) {
-    if (slot.alive) {
-      bodyInterface.SetObjectLayer(slot.bodyId, objectLayer(slot.layer, slot.type));
+    if (!slot.alive || (slot.layer != first && slot.layer != second)) {
+      continue;
+    }
+    bodyInterface.InvalidateContactCache(slot.bodyId);
+    if (slot.type != BodyType::Static) {
+      bodyInterface.ActivateBody(slot.bodyId);
     }
   }
   return true;

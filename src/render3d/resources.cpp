@@ -430,6 +430,8 @@ void prepareDraws(const Scene& scene, const graphics::Device& device,
       prepared.jointMatrices.push_back(joint);
     }
 
+    const bool mirrored = object.joints.empty() && determinant < 0.0f;
+
     const std::uint32_t objectIndex = static_cast<std::uint32_t>(prepared.objectData.size());
     gpu::ObjectData objectGpu = material.packed;
     objectGpu.model = object.transform;
@@ -439,25 +441,13 @@ void prepareDraws(const Scene& scene, const graphics::Device& device,
     }
     objectGpu.extraTextureIds.y = paletteOffset;
     objectGpu.extraTextureIds.z = paletteCount;
+    if (!object.joints.empty() && !material.desc.doubleSided) {
+      objectGpu.extraTextureIds.w |= gpu::kObjectSingleSidedSkinned;
+    }
     prepared.objectData.push_back(objectGpu);
 
     const core::Sphere worldBounds = transformedBounds(mesh.bounds, object.transform);
-    float effectiveDeterminant = determinant;
-    if (!object.joints.empty()) {
-      // Inverse(meshNodeWorld) in the palette cancels mesh-node handedness.
-      // The first palette entry represents the common skin handedness while
-      // preserving an independently mirrored actorWorld transform.
-      const glm::mat4 effectiveTransform = object.transform * object.joints.front();
-      if (!finite(effectiveTransform)) {
-        throw std::invalid_argument("scene object effective skinned transform must be finite");
-      }
-      effectiveDeterminant = glm::determinant(effectiveTransform);
-      if (!std::isfinite(effectiveDeterminant)) {
-        throw std::invalid_argument("scene object effective skinned transform determinant must be finite");
-      }
-    }
-    DrawItem draw{object.mesh, object.material, objectIndex,
-                  effectiveDeterminant < 0.0f, material.desc.alphaMode, 0.0};
+    DrawItem draw{object.mesh, object.material, objectIndex, mirrored, material.desc.alphaMode, 0.0};
     const glm::dvec3 centerFromCamera = glm::dvec3(worldBounds.center) - cameraPosition;
     draw.cameraDepth = glm::dot(centerFromCamera, viewForward);
     if (!std::isfinite(draw.cameraDepth)) {

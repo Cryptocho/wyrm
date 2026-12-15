@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -32,6 +33,18 @@ BodyId addSphere(PhysicsWorld3D& world, BodyType type, glm::vec3 position,
   definition.layer = layer;
   definition.isSensor = sensor;
   return world.createBody(definition);
+}
+
+bool hasEvent(const PhysicsWorld3D& world, PhysicsEventType type, BodyId first,
+              BodyId second) {
+  for (const auto& event : world.events()) {
+    if (event.type == type &&
+        ((event.bodyA == first && event.bodyB == second) ||
+         (event.bodyA == second && event.bodyB == first))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 float fallAndGetHeight() {
@@ -251,6 +264,156 @@ void layerPairsAffectContacts() {
           "enabled layer pair did not generate a physical collision");
 }
 
+void layerChangesRefreshSleepingSensorPairs() {
+  PhysicsWorld3D::Settings noGravity;
+  noGravity.gravity = {0.0f, 0.0f, 0.0f};
+  PhysicsWorld3D world(noGravity);
+  const BodyId trigger = addSphere(world, BodyType::Static, {}, 1, true);
+  const BodyId actor = addSphere(world, BodyType::Dynamic, {}, 2);
+  require(trigger && actor, "layer-transition sensor bodies failed to create");
+
+  world.step(1.0f / 60.0f);
+  require(hasEvent(world, PhysicsEventType::SensorBegin, trigger, actor),
+          "initial overlapping sensor pair did not begin");
+  require(world.setLayerCollision(1, 2, false),
+          "disabling an overlapping layer pair failed");
+  world.step(1.0f / 60.0f);
+  require(hasEvent(world, PhysicsEventType::SensorEnd, trigger, actor),
+          "disabling an active overlapping pair did not end its sensor event");
+  for (int step = 0; step < 120; ++step) {
+    world.step(1.0f / 60.0f);
+  }
+
+  require(world.setLayerCollision(1, 2, true),
+          "re-enabling an overlapping layer pair failed");
+  world.step(1.0f / 60.0f);
+  require(hasEvent(world, PhysicsEventType::SensorBegin, trigger, actor),
+          "re-enabling a sleeping overlapping pair did not begin its sensor event");
+}
+
+void layerChangesRefreshSleepingContactPairs() {
+  PhysicsWorld3D::Settings noGravity;
+  noGravity.gravity = {0.0f, 0.0f, 0.0f};
+  PhysicsWorld3D world(noGravity);
+  BodyDef floor;
+  floor.type = BodyType::Static;
+  floor.shape = BoxShape{{5.0f, 0.5f, 5.0f}};
+  floor.transform.position.y = -0.5f;
+  floor.layer = 1;
+  const BodyId fixedBody = world.createBody(floor);
+  const BodyId actor = addSphere(world, BodyType::Dynamic, {0.0f, 0.5f, 0.0f}, 2);
+  require(fixedBody && actor, "layer-transition contact bodies failed to create");
+
+  world.step(1.0f / 60.0f);
+  require(hasEvent(world, PhysicsEventType::ContactBegin, fixedBody, actor),
+          "initial overlapping contact pair did not begin");
+  require(world.setLayerCollision(1, 2, false),
+          "disabling an overlapping contact layer pair failed");
+  world.step(1.0f / 60.0f);
+  require(hasEvent(world, PhysicsEventType::ContactEnd, fixedBody, actor),
+          "disabling an active contact pair did not end its contact event");
+  for (int step = 0; step < 120; ++step) {
+    world.step(1.0f / 60.0f);
+  }
+
+  require(world.setLayerCollision(1, 2, true),
+          "re-enabling an overlapping contact layer pair failed");
+  world.step(1.0f / 60.0f);
+  require(hasEvent(world, PhysicsEventType::ContactBegin, fixedBody, actor),
+          "re-enabling a sleeping contact pair did not begin its contact event");
+}
+
+void kinematicStaticContactsAndSensors() {
+  PhysicsWorld3D::Settings noGravity;
+  noGravity.gravity = {0.0f, 0.0f, 0.0f};
+  PhysicsWorld3D world(noGravity);
+  const BodyId fixedBody = addSphere(world, BodyType::Static, {});
+  const BodyId staticSensor = addSphere(world, BodyType::Static, {}, 0, true);
+  const BodyId mover = addSphere(world, BodyType::Kinematic, {});
+  require(fixedBody && staticSensor && mover,
+          "kinematic/static contact bodies failed to create");
+
+  struct ExpectedEvents {
+    BodyId target;
+    PhysicsEventType begin;
+    PhysicsEventType end;
+  };
+  const ExpectedEvents expected[] = {
+      {fixedBody, PhysicsEventType::ContactBegin, PhysicsEventType::ContactEnd},
+      {staticSensor, PhysicsEventType::SensorBegin, PhysicsEventType::SensorEnd},
+  };
+  std::vector<PhysicsEvent> observed;
+  const auto collectEvents = [&] {
+    observed.insert(observed.end(), world.events().begin(), world.events().end());
+  };
+  const auto sawPairEvent = [&](PhysicsEventType type, BodyId target) {
+    for (const auto& event : observed) {
+      if (event.type == type &&
+          ((event.bodyA == mover && event.bodyB == target) ||
+           (event.bodyA == target && event.bodyB == mover))) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  world.step(1.0f / 60.0f);
+  collectEvents();
+  for (const auto& test : expected) {
+    require(sawPairEvent(test.begin, test.target),
+            "kinematic/static contact or sensor begin was not reported");
+  }
+
+  BodyPose outside;
+  outside.position.x = 3.0f;
+  const auto moveAndObserve = [&](const BodyPose& target) {
+    require(world.moveKinematic(mover, target, 1.0f / 60.0f),
+            "moving kinematic body failed");
+    world.step(1.0f / 60.0f);
+    collectEvents();
+    require(world.moveKinematic(mover, target, 1.0f / 60.0f),
+            "stopping kinematic body at its target failed");
+    world.step(1.0f / 60.0f);
+    collectEvents();
+  };
+  observed.clear();
+  moveAndObserve(outside);
+  for (const auto& test : expected) {
+    require(sawPairEvent(test.end, test.target),
+            "kinematic/static contact or sensor end was not reported");
+  }
+  observed.clear();
+  moveAndObserve(BodyPose{});
+  for (const auto& test : expected) {
+    require(sawPairEvent(test.begin, test.target),
+            "kinematic/static contact or sensor re-entry was not reported");
+  }
+}
+
+void invalidStepThrowsAndClearsEvents() {
+  PhysicsWorld3D::Settings noGravity;
+  noGravity.gravity = {0.0f, 0.0f, 0.0f};
+  PhysicsWorld3D world(noGravity);
+  addSphere(world, BodyType::Static, {}, 0, true);
+  addSphere(world, BodyType::Dynamic, {});
+  world.step(1.0f / 60.0f);
+  require(!world.events().empty(), "invalid-step setup did not create an event");
+
+  const float invalidDts[] = {0.0f, -1.0f,
+                              std::numeric_limits<float>::infinity(),
+                              std::numeric_limits<float>::quiet_NaN()};
+  for (const float dt : invalidDts) {
+    bool threw = false;
+    try {
+      world.step(dt);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    require(threw, "invalid dt did not throw std::invalid_argument");
+    require(world.events().empty(), "invalid step exposed stale physics events");
+  }
+}
+
 void updateCapacityErrorsAreReported() {
   PhysicsWorld3D::Settings constrained;
   constrained.maxBodyPairs = 1;
@@ -335,6 +498,10 @@ int main() {
     layersQueriesAndSweep();
     sensorEventsAndLayerPairRules();
     layerPairsAffectContacts();
+    layerChangesRefreshSleepingSensorPairs();
+    layerChangesRefreshSleepingContactPairs();
+    kinematicStaticContactsAndSensors();
+    invalidStepThrowsAndClearsEvents();
     updateCapacityErrorsAreReported();
     supportedShapes();
   } catch (const std::exception& error) {

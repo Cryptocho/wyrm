@@ -111,7 +111,14 @@ int main(int argc, char** argv) try {
   poll(window, input);
   checkInputSanity(input, window, true);
 
-  const auto initialExtent = window.framebufferExtent();
+  auto initialExtent = window.framebufferExtent();
+  const auto framebufferDeadline = std::chrono::steady_clock::now() + 3s;
+  while (initialExtent.empty() && !window.shouldClose() &&
+         std::chrono::steady_clock::now() < framebufferDeadline) {
+    poll(window, input);
+    std::this_thread::sleep_for(10ms);
+    initialExtent = window.framebufferExtent();
+  }
   if (initialExtent.empty()) throw std::runtime_error("desktop test: window has a zero framebuffer extent");
   const auto extensions = window.requiredVulkanInstanceExtensions();
   wyrm::graphics::Device device({.extent = initialExtent,
@@ -231,6 +238,9 @@ int main(int argc, char** argv) try {
     window.setCursorMode(mode);
     poll(window, input);
     checkInputSanity(input, window);
+    if (std::abs(input.mouseDelta().x) > 1.0f || std::abs(input.mouseDelta().y) > 1.0f) {
+      throw std::runtime_error("desktop test: changing cursor mode caused an unexpected pointer jump");
+    }
   }
   presenter.drain();
   std::cout << "desktop: public WSI resize/minimize/restore cycle completed; presented "
