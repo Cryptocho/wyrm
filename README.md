@@ -85,9 +85,9 @@ Set `WYRM_MODULES` before `add_subdirectory`. Link `wyrm::<name>` for each modul
 
 ## Examples
 
-`WYRM_EXAMPLES` selects programs. [Presets](CMakePresets.json) bundle programs and modules.
+Use `cmake --preset <name>` then `cmake --build --preset <name>`. [Example presets](CMakePresets.json): `hello`, `triangle`, `skyline`, `sun-archive`, `moonwake`, `bellrunner`.
 
-| [Moonwake](examples/moonwake/README.md) · `game-2d` | [Bellrunner](examples/bellrunner/README.md) · `game-3d` |
+| [Moonwake](examples/moonwake/README.md) | [Bellrunner](examples/bellrunner/README.md) |
 | --- | --- |
 | ![Moonwake](docs/images/moonwake.jpg) | ![Bellrunner](docs/images/bellrunner.jpg) |
 | [2D gameplay](examples/moonwake/main.cpp) | [3D gameplay](examples/bellrunner/main.cpp) |

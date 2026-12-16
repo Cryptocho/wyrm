@@ -7,15 +7,15 @@
 ## 构建与游玩
 
 ```sh
-cmake --preset game-2d
-cmake --build --preset game-2d
-build/game-2d/wyrm_game_2d
+cmake --preset moonwake
+cmake --build --preset moonwake
+build/moonwake/wyrm_game_2d
 ```
 
 在支持 Vulkan 的桌面会话中运行最后一条命令即可交互游玩。也可以无窗口运行脚本并保存画面：
 
 ```sh
-build/game-2d/wyrm_game_2d --headless --scripted-frames 150 --screenshot build/moonwake.png
+build/moonwake/wyrm_game_2d --headless --scripted-frames 150 --screenshot build/moonwake.png
 ```
 
 无窗口模式不需要显示会话，但依然需要可用的 Vulkan 驱动/设备。

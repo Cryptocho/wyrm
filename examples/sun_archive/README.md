@@ -7,29 +7,28 @@
 ## 桌面场景
 
 ```sh
-cmake --preset desktop
-cmake --build --preset desktop
-build/desktop/wyrm_desktop
+cmake --preset sun-archive
+cmake --build --preset sun-archive
+build/sun-archive/wyrm_desktop
 ```
 
-桌面程序需要可用的 Vulkan 设备和桌面显示会话。`3d` 与 `mixed` 预设分别构建离屏目标 `wyrm_showcase_3d` 和 `wyrm_showcase_mixed`：
+桌面程序需要可用的 Vulkan 设备和桌面显示会话。需要加载外部 GLB 模型时，先阅读[工具说明](../../tools/README.md)，再启用资产模块并将导出目录传给程序：
 
 ```sh
-cmake --preset 3d
-cmake --build --preset 3d
-build/3d/wyrm_showcase_3d --headless --frames 2
-
-cmake --preset mixed
-cmake --build --preset mixed
-build/mixed/wyrm_showcase_mixed --headless --frames 2
+cmake --preset sun-archive -DWYRM_MODULES=assets
+cmake --build --preset sun-archive
+build/sun-archive/wyrm_desktop --assets DIR
 ```
 
-需要可选的外部 GLB 模型时，先阅读[工具说明](../../tools/README.md)，再启用资产模块并将导出目录传给程序：
+## 离屏渲染
+
+没有桌面会话时，直接选择纯 3D 和带 2D 仪表盘的两个离屏程序。它们需要 Vulkan，不需要 GLFW。
 
 ```sh
-cmake --preset desktop -DWYRM_MODULES=assets
-cmake --build --preset desktop
-build/desktop/wyrm_desktop --assets DIR
+cmake -S . -B build/offscreen -DWYRM_EXAMPLES='sun_archive;mixed'
+cmake --build build/offscreen
+build/offscreen/wyrm_showcase_3d --screenshot build/sun.png
+build/offscreen/wyrm_showcase_mixed --screenshot build/sun-mixed.png
 ```
 
 ## 控制与命令行

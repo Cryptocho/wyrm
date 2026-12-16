@@ -25,24 +25,24 @@ cmake --build --preset core
 ctest --preset core
 ```
 
-`validation` 会构建离屏 Vulkan 验证配置并运行相应测试，需要 Vulkan 设备和 Vulkan validation layer：
+在 `triangle` 上开启 Vulkan 验证层，需要可用的 Vulkan 设备和 validation layer：
 
 ```sh
-cmake --preset validation
-cmake --build --preset validation
-ctest --preset validation
+cmake --preset triangle -DWYRM_ENABLE_VALIDATION=ON
+cmake --build --preset triangle
+ctest --preset triangle
 ```
 
-测试按所启用的模块注册。图形、游戏和 PNG 确定性测试通过离屏 Vulkan 渲染；测试环境会清除显示会话变量，不会打开桌面窗口。因此「无显示器」不等于「无需 Vulkan 驱动」。图形测试可在无 `DISPLAY` / `WAYLAND_DISPLAY` 的环境运行，但仍要求 Vulkan 能正常工作。`headless` 预设用于构建离屏三角形示例；运行游戏时的 `--headless` 是另一回事，见各游戏说明。
+测试按启用的模块注册。图形和游戏测试通过离屏 Vulkan 渲染，不需要 `DISPLAY` 或 `WAYLAND_DISPLAY`，但仍需要 Vulkan 驱动。
 
-确定性测试会用相同参数运行示例两次，检查输出 PNG 字节完全一致；游戏测试还会比较状态摘要。运行启用相关模块的测试预设（例如 `ctest --preset game-2d` 或 `ctest --preset game-3d`）即可执行这些检查。
+确定性测试会用相同参数运行示例两次，检查输出 PNG 字节完全一致；游戏测试还会比较状态摘要。构建对应游戏后，运行 `ctest --preset moonwake` 或 `ctest --preset bellrunner`。
 
 桌面 WSI 测试与普通离屏测试刻意分开，默认关闭。仅在**真实、隔离且可用的桌面显示会话**中开启并运行：
 
 ```sh
-cmake --preset desktop -DWYRM_TEST_DESKTOP_WSI=ON
-cmake --build --preset desktop
-ctest --preset desktop -R '^desktop_wsi$'
+cmake --preset sun-archive -DWYRM_TEST_DESKTOP_WSI=ON
+cmake --build --preset sun-archive
+ctest --preset sun-archive -R '^desktop_wsi$'
 ```
 
 不要在无显示器的 CI 或共享桌面会话中运行 WSI 测试。WSI 还需要 Vulkan 设备；显示会话和 Vulkan 是两项独立条件。

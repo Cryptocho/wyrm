@@ -5,9 +5,9 @@
 ## 构建与运行
 
 ```sh
-cmake --preset headless
-cmake --build --preset headless
-build/headless/wyrm_headless --screenshot build/triangle.png
+cmake --preset triangle
+cmake --build --preset triangle
+build/triangle/wyrm_headless --screenshot build/triangle.png
 ```
 
 可用 `--frames N` 设置绘制帧数（默认 1，必须为正整数），`--screenshot FILE` 保存 PNG，`--validation` / `--no-validation` 控制 Vulkan 验证。`--headless` 也可接受，但该程序本身始终使用离屏渲染；它不支持 `--help`。截图路径相对于当前工作目录。

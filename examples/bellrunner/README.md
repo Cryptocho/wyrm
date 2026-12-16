@@ -7,15 +7,15 @@
 ## 构建与游玩
 
 ```sh
-cmake --preset game-3d
-cmake --build --preset game-3d
-build/game-3d/wyrm_game_3d
+cmake --preset bellrunner
+cmake --build --preset bellrunner
+build/bellrunner/wyrm_game_3d
 ```
 
 在支持 Vulkan 的桌面会话中运行最后一条命令即可交互游玩。也可以无窗口运行脚本并保存画面：
 
 ```sh
-build/game-3d/wyrm_game_3d --headless --scripted-frames 180 --screenshot build/bellrunner.png
+build/bellrunner/wyrm_game_3d --headless --scripted-frames 180 --screenshot build/bellrunner.png
 ```
 
 无窗口模式不需要显示会话，但仍需要可用的 Vulkan 驱动/设备。

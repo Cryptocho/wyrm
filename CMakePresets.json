@@ -5,118 +5,61 @@
     {
       "name": "core",
       "displayName": "Wyrm Core",
-      "binaryDir": "${sourceDir}/build/core",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug"
-      }
-    },
-    {
-      "name": "headless",
-      "displayName": "Wyrm headless Vulkan",
-      "inherits": "core",
-      "binaryDir": "${sourceDir}/build/headless",
-      "cacheVariables": {
-        "WYRM_MODULES": "graphics",
-        "WYRM_EXAMPLES": "triangle"
-      }
-    },
-    {
-      "name": "validation",
-      "displayName": "Wyrm headless Vulkan with validation",
-      "inherits": "headless",
-      "binaryDir": "${sourceDir}/build/validation",
-      "cacheVariables": { "WYRM_ENABLE_VALIDATION": "ON" }
-    },
-    {
-      "name": "2d",
-      "displayName": "Wyrm 2D rendering",
-      "inherits": "core",
-      "binaryDir": "${sourceDir}/build/2d",
-      "cacheVariables": {
-        "WYRM_MODULES": "ui",
-        "WYRM_EXAMPLES": "skyline"
-      }
-    },
-    {
-      "name": "3d",
-      "displayName": "Wyrm 3D rendering",
-      "inherits": "core",
-      "binaryDir": "${sourceDir}/build/3d",
-      "cacheVariables": {
-        "WYRM_EXAMPLES": "sun_archive"
-      }
-    },
-    {
-      "name": "mixed",
-      "displayName": "Wyrm mixed 2D/3D rendering",
-      "inherits": "core",
-      "binaryDir": "${sourceDir}/build/mixed",
-      "cacheVariables": {
-        "WYRM_MODULES": "ui",
-        "WYRM_EXAMPLES": "mixed"
-      }
-    },
-    {
-      "name": "desktop",
-      "displayName": "Wyrm desktop window",
-      "inherits": "core",
-      "binaryDir": "${sourceDir}/build/desktop",
-      "cacheVariables": {
-        "WYRM_EXAMPLES": "desktop"
-      }
-    },
-    {
-      "name": "game-2d",
-      "displayName": "Wyrm 2D game with desktop support",
-      "inherits": "core",
-      "binaryDir": "${sourceDir}/build/game-2d",
-      "cacheVariables": {
-        "WYRM_MODULES": "platform",
-        "WYRM_EXAMPLES": "moonwake"
-      }
-    },
-    {
-      "name": "game-3d",
-      "displayName": "Wyrm 3D game with desktop support",
-      "inherits": "core",
-      "binaryDir": "${sourceDir}/build/game-3d",
-      "cacheVariables": {
-        "WYRM_MODULES": "platform",
-        "WYRM_EXAMPLES": "bellrunner"
-      }
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
     },
     {
       "name": "hello",
-      "displayName": "Wyrm Hello World",
+      "displayName": "Hello World",
       "inherits": "core",
-      "binaryDir": "${sourceDir}/build/hello",
-      "cacheVariables": {
-        "BUILD_TESTING": "OFF",
-        "WYRM_EXAMPLES": "hello_world"
-      }
+      "cacheVariables": { "WYRM_EXAMPLES": "hello_world", "BUILD_TESTING": "OFF" }
+    },
+    {
+      "name": "triangle",
+      "displayName": "Triangle",
+      "inherits": "core",
+      "cacheVariables": { "WYRM_EXAMPLES": "triangle" }
+    },
+    {
+      "name": "skyline",
+      "displayName": "Skyline",
+      "inherits": "core",
+      "cacheVariables": { "WYRM_EXAMPLES": "skyline" }
+    },
+    {
+      "name": "sun-archive",
+      "displayName": "Sun Archive",
+      "inherits": "core",
+      "cacheVariables": { "WYRM_EXAMPLES": "desktop" }
+    },
+    {
+      "name": "moonwake",
+      "displayName": "Moonwake",
+      "inherits": "core",
+      "cacheVariables": { "WYRM_EXAMPLES": "moonwake", "WYRM_MODULES": "platform" }
+    },
+    {
+      "name": "bellrunner",
+      "displayName": "Bellrunner",
+      "inherits": "core",
+      "cacheVariables": { "WYRM_EXAMPLES": "bellrunner", "WYRM_MODULES": "platform" }
     }
   ],
   "buildPresets": [
     { "name": "core", "configurePreset": "core" },
-    { "name": "headless", "configurePreset": "headless" },
-    { "name": "validation", "configurePreset": "validation" },
-    { "name": "2d", "configurePreset": "2d" },
-    { "name": "3d", "configurePreset": "3d" },
-    { "name": "mixed", "configurePreset": "mixed" },
-    { "name": "desktop", "configurePreset": "desktop" },
-    { "name": "game-2d", "configurePreset": "game-2d" },
-    { "name": "game-3d", "configurePreset": "game-3d" },
-    { "name": "hello", "configurePreset": "hello" }
+    { "name": "hello", "configurePreset": "hello" },
+    { "name": "triangle", "configurePreset": "triangle" },
+    { "name": "skyline", "configurePreset": "skyline" },
+    { "name": "sun-archive", "configurePreset": "sun-archive" },
+    { "name": "moonwake", "configurePreset": "moonwake" },
+    { "name": "bellrunner", "configurePreset": "bellrunner" }
   ],
   "testPresets": [
     { "name": "core", "configurePreset": "core", "output": { "outputOnFailure": true } },
-    { "name": "headless", "configurePreset": "headless", "output": { "outputOnFailure": true } },
-    { "name": "validation", "configurePreset": "validation", "output": { "outputOnFailure": true } },
-    { "name": "2d", "configurePreset": "2d", "output": { "outputOnFailure": true } },
-    { "name": "3d", "configurePreset": "3d", "output": { "outputOnFailure": true } },
-    { "name": "mixed", "configurePreset": "mixed", "output": { "outputOnFailure": true } },
-    { "name": "desktop", "configurePreset": "desktop", "output": { "outputOnFailure": true } },
-    { "name": "game-2d", "configurePreset": "game-2d", "output": { "outputOnFailure": true } },
-    { "name": "game-3d", "configurePreset": "game-3d", "output": { "outputOnFailure": true } }
+    { "name": "triangle", "configurePreset": "triangle", "output": { "outputOnFailure": true } },
+    { "name": "skyline", "configurePreset": "skyline", "output": { "outputOnFailure": true } },
+    { "name": "sun-archive", "configurePreset": "sun-archive", "output": { "outputOnFailure": true } },
+    { "name": "moonwake", "configurePreset": "moonwake", "output": { "outputOnFailure": true } },
+    { "name": "bellrunner", "configurePreset": "bellrunner", "output": { "outputOnFailure": true } }
   ]
 }

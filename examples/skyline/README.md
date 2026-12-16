@@ -7,9 +7,9 @@
 ## 构建与运行
 
 ```sh
-cmake --preset 2d
-cmake --build --preset 2d
-build/2d/wyrm_skyline --screenshot build/skyline.png
+cmake --preset skyline
+cmake --build --preset skyline
+build/skyline/wyrm_skyline --screenshot build/skyline.png
 ```
 
 示例使用离屏 Vulkan 渲染，不需要显示会话；需要可用的 Vulkan 驱动/设备。
