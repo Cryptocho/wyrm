@@ -68,6 +68,8 @@ struct alignas(16) FrameData final {
   glm::vec4 volumeParameters{};
   // {resolved AO, prepass depth, prepass normal, reserved}
   glm::uvec4 screenTextureIds{kNoTexture};
+  // Sampler descriptor IDs for material variant bits 0..3.
+  glm::uvec4 materialSamplers{};
 };
 
 struct alignas(16) ObjectData final {
@@ -121,7 +123,7 @@ enum class FullscreenOp : std::uint32_t {
 static_assert(sizeof(PointLightData) == 48);
 static_assert(offsetof(PointLightData, colorIntensity) == 16);
 static_assert(offsetof(PointLightData, glowRadius) == 32);
-static_assert(sizeof(FrameData) == 784);
+static_assert(sizeof(FrameData) == 800);
 static_assert(offsetof(FrameData, cameraPosition) == 320);
 static_assert(offsetof(FrameData, pointLightsAddress) == 384);
 static_assert(offsetof(FrameData, jointMatricesAddress) == 392);
@@ -139,6 +141,7 @@ static_assert(offsetof(FrameData, cameraPlanes) == 704);
 static_assert(offsetof(FrameData, bloomParameters) == 720);
 static_assert(offsetof(FrameData, volumeParameters) == 752);
 static_assert(offsetof(FrameData, screenTextureIds) == 768);
+static_assert(offsetof(FrameData, materialSamplers) == 784);
 static_assert(sizeof(ObjectData) == 208);
 static_assert(offsetof(ObjectData, emissive) == 160);
 static_assert(offsetof(ObjectData, extraTextureIds) == 192);

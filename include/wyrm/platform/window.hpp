@@ -1,12 +1,15 @@
 #pragma once
 
 #include <wyrm/core/extent.hpp>
+#include <wyrm/core/geometry.hpp>
 #include <wyrm/core/input.hpp>
 
 #include <cstdint>
 #include <glm/vec2.hpp>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace wyrm::platform {
@@ -40,6 +43,8 @@ class Window final {
   // Pointer positions and deltas are in framebuffer pixels (top-left origin, +x right, +y down).
   // GLFW client-area coordinates are scaled by framebufferScale() before entering InputState.
   void pollEvents(core::InputState& input) const;
+  // Positions the IME candidate area in framebuffer pixels; nullopt exits text input.
+  void setTextInputArea(std::optional<core::Rect2D> area);
   [[nodiscard]] bool shouldClose() const noexcept;
   void requestClose() noexcept;
 
@@ -51,6 +56,8 @@ class Window final {
   [[nodiscard]] glm::vec2 contentScale() const noexcept;
   void setSize(core::Extent2D extent);
   void setTitle(const std::string& title);
+  [[nodiscard]] std::string clipboardText() const;
+  void setClipboardText(std::string_view utf8);
   // Request compositor/window-manager minimization and restoration. A compositor
   // may ignore these requests; query isIconified() and framebufferExtent() for state.
   void minimize() noexcept;

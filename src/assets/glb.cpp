@@ -730,6 +730,7 @@ struct Importer final {
       fail(sourcePath, "material", "primitive material index is out of range", node);
     }
     const auto& input = gltf.materials[*materialIndex];
+    result.name = input.name;
     result.doubleSided = input.doubleSided;
     const std::string prefix = "material[" + std::to_string(*materialIndex) + "]";
     switch (input.alphaMode) {
@@ -1389,8 +1390,12 @@ UploadedModel uploadModel(render3d::Renderer& renderer, const ModelData& model) 
   UploadedModel uploaded;
   uploaded.skeleton = model.skeleton;
   uploaded.animations = model.animations;
+  uploaded.nodeNames.reserve(model.nodes.size());
+  for (const auto& node : model.nodes) uploaded.nodeNames.push_back(node.name);
+  uploaded.materialNames.reserve(model.materials.size());
+  for (const auto& material : model.materials) uploaded.materialNames.push_back(material.name);
   render3d::AnimationClip rest;
-  const auto restPose = render3d::sampleAnimation(uploaded.skeleton, rest, 0.0f, false);
+  auto restPose = render3d::sampleAnimation(uploaded.skeleton, rest, 0.0f, false);
   std::vector<std::vector<std::uint32_t>> children(uploaded.skeleton.nodes.size());
   for (std::size_t node = 0; node < uploaded.skeleton.nodes.size(); ++node) {
     const auto parent = uploaded.skeleton.nodes[node].parent;
@@ -1425,6 +1430,7 @@ UploadedModel uploadModel(render3d::Renderer& renderer, const ModelData& model) 
       ObjectBinding binding;
       binding.node = static_cast<std::uint32_t>(node);
       binding.skin = instance.skin;
+      binding.material = primitive.material;
       if (binding.skin != kNoIndex) {
         object.joints = render3d::jointPalette(uploaded.skeleton, restPose, binding.skin, binding.node);
       }
@@ -1441,6 +1447,7 @@ UploadedModel uploadModel(render3d::Renderer& renderer, const ModelData& model) 
     }
     appendNode(appendNode, root);
   }
+  uploaded.restNodeWorldMatrices = std::move(restPose.nodeWorldMatrices);
   return uploaded;
 }
 

@@ -1,4 +1,4 @@
-// Sky and output helpers; matching irradiance environment is baked by src/render3d/ibl.cpp.
+// Sky and output helpers; the IBL bake in ibl.slang shares the horizon profile.
 // Inputs are linear scene colors; directions are world-space with +Y up.
 // Right-handed like glm::rotate: positive yaw turns +Z toward +X.
 // Sky and IBL pass the inverse yaw to transform world rays into probe space.
@@ -10,7 +10,6 @@ float3 rotateEnvironmentY(float3 direction, float angle) {
 }
 
 // Smooth at the horizon, exactly the authored sky colors at y = 0 and +/-1.
-// Keep the radiance profile in sync with evaluateEnvironment in ibl.cpp.
 float horizonProfile(float y) {
     return (1.0 - y * y) / (1.0 + 38.0 * y * y);
 }

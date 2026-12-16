@@ -157,7 +157,10 @@ void testDepthAlphaAndLights(bool validation) {
   // A fully transparent MASK texel discards the near fragment; OPAQUE behind it remains visible.
   ImageData transparentPixel{.width = 1, .height = 1, .rgba8 = {255, 255, 255, 0},
                              .colorSpace = ImageColorSpace::SRGB};
-  const TextureHandle alphaTexture = renderer.createTexture(transparentPixel);
+  const TextureHandle alphaTexture = renderer.createTexture(transparentPixel,
+      TextureOptions{.filter = TextureFilter::Nearest,
+                     .addressMode = TextureAddressMode::ClampToEdge,
+                     .generateMipmaps = false});
   MaterialDesc maskDesc = emissive({1.0f, 0.0f, 0.0f});
   maskDesc.alphaMode = AlphaMode::Mask;
   maskDesc.alphaCutoff = 0.5f;
@@ -166,10 +169,14 @@ void testDepthAlphaAndLights(bool validation) {
   Scene masked = blackScene();
   masked.objects = {{surface, greenMat, glm::translate(glm::mat4(1), {0, 0, -3})},
                     {surface, maskMat, glm::translate(glm::mat4(1), {0, 0, -2})}};
+  RenderSettings maskSettings = renderer.settings();
+  maskSettings.ao = true;
+  renderer.setSettings(maskSettings);
   renderer.renderFrame(masked);
   const graphics::Pixel afterMask = pixelAt(device, extent.width / 2, extent.height / 2);
   require(afterMask.g > 220 && afterMask.r < 25,
-          "MASK alpha discard must preserve the opaque surface behind transparent texels");
+          "MASK alpha discard must preserve opaque geometry through prepass and shadow texture sampling");
+  setSimpleOutput(renderer);
 
   // BLEND contributes the front half-alpha blue surface over an opaque red receiver.
   MaterialDesc blendDesc = emissive({0.0f, 0.0f, 1.0f});
@@ -211,6 +218,173 @@ void testDepthAlphaAndLights(bool validation) {
   const graphics::Pixel sixtyFourLights = pixelAt(device, extent.width / 2, extent.height / 2);
   require(sixtyFourLights.r > eightDimLights.r + 20,
           "all 64 supported point lights must contribute to visible PBR pixels");
+}
+
+void testDirectionalLightWithIblEnabled(bool validation) {
+  constexpr core::Extent2D extent{64, 64};
+  graphics::Device device({.extent = extent, .enableValidation = validation, .framesInFlight = 2});
+  Renderer renderer(device);
+  setSimpleOutput(renderer);
+  RenderSettings settings = renderer.settings();
+  settings.ibl = true;
+  renderer.setSettings(settings);
+
+  MaterialDesc matte;
+  matte.baseColor = {0.8f, 0.8f, 0.8f, 1.0f};
+  matte.roughness = 0.8f;
+  const MeshHandle mesh = renderer.createMesh(quad());
+  const MaterialHandle material = renderer.createMaterial(matte);
+  Scene scene = blackScene();
+  scene.sky.zenithColor = glm::vec3(0.0f);
+  scene.sky.horizonColor = glm::vec3(0.0f);
+  scene.sky.starColor = glm::vec3(0.0f);
+  scene.sky.fogColor = glm::vec3(0.0f);
+  scene.sky.fogDensity = 0.0f;
+  scene.lighting.directional.direction = {0.0f, 0.0f, -1.0f};
+  scene.lighting.directional.color = glm::vec3(1.0f);
+  scene.lighting.directional.intensity = 4.0f;
+  scene.lighting.directional.shadowMapSize = 64;
+  scene.objects.push_back({mesh, material, glm::translate(glm::mat4(1.0f), {0.0f, 0.0f, -2.0f})});
+
+  renderer.renderFrame(scene);
+  const graphics::Pixel bright = pixelAt(device, extent.width / 2, extent.height / 2);
+  scene.lighting.directional.intensity = 0.0f;
+  renderer.renderFrame(scene);
+  const graphics::Pixel dim = pixelAt(device, extent.width / 2, extent.height / 2);
+  scene.lighting.directional.intensity = 4.0f;
+  renderer.renderFrame(scene);
+  const graphics::Pixel restored = pixelAt(device, extent.width / 2, extent.height / 2);
+  require(bright.r > dim.r + 20 && std::abs(static_cast<int>(bright.r) - restored.r) < 12,
+          "directional intensity changes must respond with IBL enabled and return consistently");
+}
+
+void testDynamicTexturesAndInstanceOverrides(bool validation) {
+  constexpr core::Extent2D extent{96, 64};
+  graphics::Device device({.extent = extent, .enableValidation = validation, .framesInFlight = 2});
+  Renderer renderer(device);
+  setSimpleOutput(renderer, ToneMap::Linear);
+
+  MeshData texturedQuad = quad();
+  for (Vertex& vertex : texturedQuad.vertices) vertex.texCoord = {-0.25f, 0.4f};
+  const MeshHandle textureMesh = renderer.createMesh(texturedQuad);
+  const ImageData singlePixel{.width = 1, .height = 1, .rgba8 = {255, 0, 0, 255}};
+  const TextureHandle singleLevelTexture = renderer.createTexture(singlePixel);
+  MaterialDesc singleLevelDesc;
+  singleLevelDesc.baseColorTexture = singleLevelTexture;
+  const MaterialHandle singleLevelMaterial = renderer.createMaterial(singleLevelDesc);
+  const std::array<std::uint8_t, 4> singleGreen{0, 255, 0, 255};
+  renderer.updateTexture(singleLevelTexture, singleGreen);
+  Scene singleLevel = blackScene();
+  singleLevel.lighting.ambientColor = glm::vec3(1.0f);
+  singleLevel.objects.push_back(
+      {textureMesh, singleLevelMaterial, glm::translate(glm::mat4(1), {0, 0, -2})});
+  renderer.renderFrame(singleLevel);
+  const graphics::Pixel singleLevelPixel = pixelAt(device, extent.width / 2, extent.height / 2);
+  require(singleLevelPixel.g > 220 && singleLevelPixel.r < 35,
+          "single-level texture updates must upload pixels in place before the next draw");
+
+  const ImageData image{.width = 2, .height = 2,
+      .rgba8 = {255, 0, 0, 255, 0, 0, 255, 255,
+                0, 255, 0, 255, 255, 255, 0, 255},
+      .colorSpace = ImageColorSpace::Linear};
+  const TextureOptions sampling{.filter = TextureFilter::Nearest,
+      .addressMode = TextureAddressMode::ClampToEdge, .generateMipmaps = false};
+  const TextureHandle texture = renderer.createTexture(image, sampling);
+  MaterialDesc texturedDesc;
+  texturedDesc.baseColorTexture = texture;
+  const MaterialHandle texturedMaterial = renderer.createMaterial(texturedDesc);
+  Scene textured = blackScene();
+  textured.lighting.ambientColor = glm::vec3(1.0f);
+  textured.objects.push_back({textureMesh, texturedMaterial, glm::translate(glm::mat4(1), {0, 0, -2})});
+
+  renderer.renderFrame(textured);
+  graphics::Pixel sampled = pixelAt(device, extent.width / 2, extent.height / 2);
+  require(sampled.r > 220 && sampled.g < 35 && sampled.b < 35,
+          "a texture's nearest/clamp sampler options must select its edge texel");
+
+  const std::array<std::uint8_t, 16> greenPixels{
+      0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255};
+  const std::array<std::uint8_t, 16> bluePixels{
+      0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255};
+  const std::array<std::array<std::uint8_t, 16>, 6> repeatedUpdates{
+      greenPixels, bluePixels, greenPixels, bluePixels, greenPixels, bluePixels};
+  for (const auto& pixels : repeatedUpdates) {
+    renderer.updateTexture(texture, pixels);
+    renderer.renderFrame(textured);
+  }
+  sampled = pixelAt(device, extent.width / 2, extent.height / 2);
+  require(sampled.b > 220 && sampled.r < 35 && sampled.g < 35,
+          "texture updates must affect the next draw and remain valid across in-flight frames");
+
+  bool rejectedShortUpdate = false;
+  try {
+    const std::array<std::uint8_t, 4> shortPixels{255, 0, 0, 255};
+    renderer.updateTexture(texture, shortPixels);
+  } catch (const std::invalid_argument&) {
+    rejectedShortUpdate = true;
+  }
+  require(rejectedShortUpdate, "texture updates must reject buffers with the wrong dimensions");
+
+  const auto solidPixels = [](core::Extent2D size, std::array<std::uint8_t, 4> color) {
+    std::vector<std::uint8_t> pixels(static_cast<std::size_t>(size.width) * size.height * 4U);
+    for (std::size_t offset = 0; offset < pixels.size(); offset += 4U) {
+      std::copy(color.begin(), color.end(), pixels.data() + offset);
+    }
+    return pixels;
+  };
+  MeshData minifiedMeshData = quad(0.2f, 0.2f);
+  for (Vertex& vertex : minifiedMeshData.vertices) {
+    vertex.texCoord = {vertex.position.x < 0.0f ? 0.0f : 8.0f,
+                       vertex.position.y < 0.0f ? 0.0f : 8.0f};
+  }
+  const MeshHandle minifiedMesh = renderer.createMesh(minifiedMeshData);
+  constexpr core::Extent2D mipExtent{64, 64};
+  const ImageData mipImage{.width = mipExtent.width, .height = mipExtent.height,
+      .rgba8 = solidPixels(mipExtent, {255, 0, 255, 255}), .colorSpace = ImageColorSpace::Linear};
+  const TextureHandle mipTexture = renderer.createTexture(mipImage);
+  MaterialDesc mipDesc;
+  mipDesc.baseColorTexture = mipTexture;
+  const MaterialHandle mipMaterialA = renderer.createMaterial(mipDesc);
+  const MaterialHandle mipMaterialB = renderer.createMaterial(mipDesc);
+  Scene minified = blackScene();
+  minified.lighting.ambientColor = glm::vec3(1.0f);
+  minified.objects = {
+      {minifiedMesh, mipMaterialA, glm::translate(glm::mat4(1.0f), {-0.35f, 0.0f, -2.0f})},
+      {minifiedMesh, mipMaterialB, glm::translate(glm::mat4(1.0f), {0.35f, 0.0f, -2.0f})}};
+  renderer.renderFrame(minified);
+  const std::array<std::array<std::uint8_t, 4>, 6> mipUpdates{{
+      {255, 0, 0, 255}, {0, 255, 0, 255}, {0, 0, 255, 255},
+      {255, 255, 0, 255}, {255, 255, 255, 255}, {0, 255, 255, 255}}};
+  for (const auto color : mipUpdates) {
+    const std::vector<std::uint8_t> pixels = solidPixels(mipExtent, color);
+    renderer.updateTexture(mipTexture, pixels);
+    renderer.renderFrame(minified);
+  }
+  const auto leftMipSample = projectedPixel(minified.camera, extent, {-0.35f, 0.0f, -2.0f});
+  const auto rightMipSample = projectedPixel(minified.camera, extent, {0.35f, 0.0f, -2.0f});
+  const graphics::Pixel leftMip = pixelAt(device, leftMipSample[0], leftMipSample[1]);
+  const graphics::Pixel rightMip = pixelAt(device, rightMipSample[0], rightMipSample[1]);
+  require(leftMip.g > 220 && leftMip.b > 220 && leftMip.r < 35 &&
+              rightMip.g > 220 && rightMip.b > 220 && rightMip.r < 35,
+          "minified draws sharing a texture must see refreshed mip levels after in-flight updates");
+
+  const MeshHandle emitterMesh = renderer.createMesh(quad(0.4f, 0.5f));
+  const MaterialHandle sharedEmitter = renderer.createMaterial(emissive({0.2f, 0.2f, 0.2f}));
+  Scene emitters = blackScene();
+  SceneObject redEmitter{emitterMesh, sharedEmitter,
+                         glm::translate(glm::mat4(1.0f), {-0.6f, 0.0f, -2.0f})};
+  redEmitter.emissiveMultiplier = {3.0f, 0.0f, 0.0f};
+  SceneObject greenEmitter{emitterMesh, sharedEmitter,
+                           glm::translate(glm::mat4(1.0f), {0.6f, 0.0f, -2.0f})};
+  greenEmitter.emissiveMultiplier = {0.0f, 3.0f, 0.0f};
+  emitters.objects = {redEmitter, greenEmitter};
+  renderer.renderFrame(emitters);
+  const auto redPixel = projectedPixel(emitters.camera, extent, {-0.6f, 0.0f, -2.0f});
+  const auto greenPixel = projectedPixel(emitters.camera, extent, {0.6f, 0.0f, -2.0f});
+  const graphics::Pixel red = pixelAt(device, redPixel[0], redPixel[1]);
+  const graphics::Pixel green = pixelAt(device, greenPixel[0], greenPixel[1]);
+  require(red.r > red.g * 2 && green.g > green.r * 2,
+          "instances sharing a material must apply independent emissive multipliers");
 }
 
 void testTransparentViewDepthAndZeroScale(bool validation) {
@@ -434,11 +608,18 @@ void testCullingShadowsAndDebugLines(bool validation) {
                           glm::translate(glm::mat4(1), {6.0f, 0.0f, -2.0f})}};
   renderer.renderFrame(shadowScene);
   const graphics::Pixel withOffscreenCaster = pixelAt(device, 112, 48);
+  shadowScene.objects.back().castShadow = false;
+  renderer.renderFrame(shadowScene);
+  const graphics::Pixel withoutShadowFlag = pixelAt(device, 112, 48);
+  require(withoutShadowFlag.r > withOffscreenCaster.r + 10,
+          "SceneObject::castShadow must suppress only the instance's shadow contribution");
   shadowScene.objects.pop_back();
   renderer.renderFrame(shadowScene);
   const graphics::Pixel withoutCaster = pixelAt(device, 112, 48);
   require(withoutCaster.r > withOffscreenCaster.r + 10,
           "offscreen geometry must remain a shadow caster for visible receiver pixels");
+  require(std::abs(static_cast<int>(withoutShadowFlag.r) - withoutCaster.r) < 4,
+          "disabling castShadow must match removing the offscreen caster");
 
   // Main-pass clipping must not leak an offscreen emissive primitive onto the image.
   Scene clipped = blackScene();
@@ -668,6 +849,8 @@ void testFrameSlotsResizeAndRelease(bool validation) {
 void run(const char* outputPath, bool validation) {
   testPublicCameraAndBuiltins();
   testDepthAlphaAndLights(validation);
+  testDirectionalLightWithIblEnabled(validation);
+  testDynamicTexturesAndInstanceOverrides(validation);
   testTransparentViewDepthAndZeroScale(validation);
   testSkinnedHandednessLighting(validation);
   testCullingShadowsAndDebugLines(validation);

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -34,6 +35,15 @@ struct MeshData final {
 };
 
 enum class ImageColorSpace : std::uint8_t { Linear, SRGB };
+
+enum class TextureFilter : std::uint8_t { Nearest, Linear };
+enum class TextureAddressMode : std::uint8_t { ClampToEdge, Repeat };
+
+struct TextureOptions final {
+  TextureFilter filter = TextureFilter::Linear;
+  TextureAddressMode addressMode = TextureAddressMode::Repeat;
+  bool generateMipmaps = true;
+};
 
 struct ImageData final {
   std::uint32_t width = 0;
@@ -153,6 +163,8 @@ struct SceneObject final {
   glm::mat4 transform{1.0f};
   std::string name{};
   std::vector<glm::mat4> joints{};
+  bool castShadow = true;
+  glm::vec3 emissiveMultiplier{1.0f};
 };
 
 }  // namespace wyrm::render3d
@@ -207,9 +219,13 @@ class Renderer final {
 
   [[nodiscard]] MeshHandle createMesh(const MeshData& data);
   [[nodiscard]] MaterialHandle createMaterial(const MaterialDesc& desc);
-  [[nodiscard]] TextureHandle createTexture(const ImageData& data);
+  [[nodiscard]] TextureHandle createTexture(const ImageData& data, TextureOptions options = {});
   [[nodiscard]] TextureHandle createTexture(const std::filesystem::path& path,
-                                            ImageColorSpace colorSpace);
+                                            ImageColorSpace colorSpace,
+                                            TextureOptions options = {});
+  // Replaces the texture image without changing its dimensions, color space, or sampling options.
+  // Submitted frames retain the old image until their GPU work has completed.
+  void updateTexture(const TextureHandle& texture, std::span<const std::uint8_t> rgba8);
 
   void renderFrame(const wyrm::Scene& scene);
   void setSettings(const RenderSettings& settings);

@@ -31,6 +31,10 @@ wyrm_compile_slang_shader(wyrm_render3d "${_WYRM_SOURCE_DIR}/shaders/render3d/sk
   sky_vertex vertex WYRM_RENDER3D_SKY_VERTEX_SPIRV)
 wyrm_compile_slang_shader(wyrm_render3d "${_WYRM_SOURCE_DIR}/shaders/render3d/sky.slang"
   sky_fragment fragment WYRM_RENDER3D_SKY_FRAGMENT_SPIRV)
+wyrm_compile_slang_shader(wyrm_render3d "${_WYRM_SOURCE_DIR}/shaders/render3d/ibl.slang"
+  brdf_fragment fragment WYRM_RENDER3D_IBL_BRDF_SPIRV)
+wyrm_compile_slang_shader(wyrm_render3d "${_WYRM_SOURCE_DIR}/shaders/render3d/ibl.slang"
+  probe_fragment fragment WYRM_RENDER3D_IBL_PROBE_SPIRV)
 
 wyrm_compile_slang_shader(wyrm_render3d "${_WYRM_SOURCE_DIR}/shaders/render3d/air.slang"
   air_vertex vertex WYRM_RENDER3D_AIR_VERTEX_SPIRV)

@@ -8,6 +8,7 @@
 #include "input_transitions.hpp"
 
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <imgui_impl_vulkan.h>
 #include <lvk/LVK.h>
 #include <vulkan/vulkan.h>
@@ -19,6 +20,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 
 namespace wyrm::imgui {
@@ -191,10 +193,44 @@ void sendMouseEvents(ImGuiIO& io, const core::InputState& input,
   }
 }
 
+void clearImGuiKeyOwners() {
+  for (int key = ImGuiKey_NamedKey_BEGIN; key < ImGuiKey_NamedKey_END; ++key) {
+    ImGui::SetKeyOwner(static_cast<ImGuiKey>(key), ImGuiKeyOwner_NoOwner);
+  }
+}
+
 }  // namespace
 
 struct Overlay::Impl final {
-  explicit Impl(graphics::Device& owner) : device(&owner) {
+  explicit Impl(graphics::Device& owner, const std::filesystem::path& userFontPath,
+                float pixelHeight,
+                bool useUserFont)
+      : device(&owner) {
+    if (useUserFont && (!std::isfinite(pixelHeight) || pixelHeight <= 0.0f)) {
+      throw std::invalid_argument("ImGui user font pixel height must be finite and positive");
+    }
+    const std::string terminatedFontPath = userFontPath.string();
+    if (useUserFont) {
+      if (userFontPath.empty()) {
+        throw std::invalid_argument("ImGui user font path must not be empty");
+      }
+      std::error_code error;
+      if (!std::filesystem::is_regular_file(userFontPath, error)) {
+        const std::string reason = error ? ": " + error.message() : "";
+        throw std::runtime_error("ImGui user font is not a regular file: " +
+                                 terminatedFontPath + reason);
+      }
+      const std::uintmax_t fontFileSize = std::filesystem::file_size(userFontPath, error);
+      if (error) {
+        throw std::runtime_error("could not read ImGui user font size for " +
+                                 terminatedFontPath + ": " + error.message());
+      }
+      if (fontFileSize <= 100) {
+        throw std::runtime_error("ImGui user font is too small to be a TTF/OTF file: " +
+                                 terminatedFontPath);
+      }
+    }
+
     ImGuiContext* previousContext = ImGui::GetCurrentContext();
     context = ImGui::CreateContext();
     try {
@@ -232,34 +268,57 @@ struct Overlay::Impl final {
         throw std::runtime_error("ImGui_ImplVulkan_Init failed");
       }
       initialized = true;
-      ImFont* defaultFont = io.Fonts->AddFontDefaultBitmap();
-      if (!defaultFont) {
-        throw std::runtime_error("failed to add ImGui's built-in bitmap font");
+      ImFont* defaultFont = nullptr;
+      if (useUserFont) {
+        if ((io.BackendFlags & ImGuiBackendFlags_RendererHasTextures) == 0) {
+          throw std::runtime_error(
+              "the installed ImGui Vulkan backend does not support dynamic font textures");
+        }
+        ImFontConfig userFontConfig;
+        userFontConfig.Flags |= ImFontFlags_NoLoadError;
+        defaultFont =
+            io.Fonts->AddFontFromFileTTF(terminatedFontPath.c_str(), pixelHeight, &userFontConfig);
+        if (!defaultFont) {
+          throw std::runtime_error("failed to load ImGui user font: " + terminatedFontPath);
+        }
+      } else {
+        defaultFont = io.Fonts->AddFontDefaultBitmap();
+        if (!defaultFont) {
+          throw std::runtime_error("failed to add ImGui's built-in bitmap font");
+        }
       }
       io.FontDefault = defaultFont;
       ImFontBaked* bakedFont = defaultFont->GetFontBaked(defaultFont->LegacySize, 1.0f);
       if (!bakedFont) {
-        throw std::runtime_error("failed to bake ImGui's built-in bitmap font");
+        throw std::runtime_error("failed to bake ImGui font");
       }
-      // Materialize the built-in Basic/Extended Latin repertoire before its one GPU upload.
-      // Locking this bitmap font prevents user text from triggering runtime atlas growth.
-      const ImWchar* glyphRanges = io.Fonts->GetGlyphRangesDefault();
-      for (const ImWchar* range = glyphRanges; range[0] != 0; range += 2) {
-        const unsigned int first = range[0];
-        const unsigned int last = range[1];
-        for (unsigned int codepoint = first; codepoint <= last; ++codepoint) {
+      if (useUserFont) {
+        // Warm common inspector glyphs; Chinese is requested from the texture backend only
+        // when drawn, rather than preloading the full CJK Unicode range.
+        for (unsigned int codepoint = 0x20; codepoint <= 0x7e; ++codepoint) {
           (void)bakedFont->FindGlyph(static_cast<ImWchar>(codepoint));
         }
+      } else {
+        // Materialize the built-in Basic/Extended Latin repertoire before its one GPU upload.
+        // Locking this bitmap font prevents user text from triggering runtime atlas growth.
+        const ImWchar* glyphRanges = io.Fonts->GetGlyphRangesDefault();
+        for (const ImWchar* range = glyphRanges; range[0] != 0; range += 2) {
+          const unsigned int first = range[0];
+          const unsigned int last = range[1];
+          for (unsigned int codepoint = first; codepoint <= last; ++codepoint) {
+            (void)bakedFont->FindGlyph(static_cast<ImWchar>(codepoint));
+          }
+        }
+        defaultFont->Flags |= ImFontFlags_NoLoadGlyphs | ImFontFlags_LockBakedSizes;
       }
-      defaultFont->Flags |= ImFontFlags_NoLoadGlyphs | ImFontFlags_LockBakedSizes;
       if (!io.Fonts->TexData) {
-        throw std::runtime_error("ImGui's built-in font did not produce an atlas texture");
+        throw std::runtime_error("ImGui font did not produce an atlas texture");
       }
-      // The Vulkan 1.92 backend may wait for queue idle while applying texture requests.
-      // Upload the fully baked, fixed-size atlas once here; steady-state frames have no updates.
+      // Upload the initial atlas here; on-demand user-font glyphs are handled by the 1.92
+      // Vulkan backend's texture-update path.
       ImGui_ImplVulkan_UpdateTexture(io.Fonts->TexData);
       if (io.Fonts->TexData->Status != ImTextureStatus_OK) {
-        throw std::runtime_error("failed to upload ImGui's built-in bitmap font atlas");
+        throw std::runtime_error("failed to upload ImGui font atlas");
       }
     } catch (...) {
       if (initialized) {
@@ -296,6 +355,8 @@ struct Overlay::Impl final {
   bool frameOpen = false;
   bool windowOpen = false;
   bool windowVisible = false;
+  bool captureMouse = false;
+  bool captureKeyboard = false;
   std::uint64_t frameSerial = 0;
   std::uint64_t lastRenderedFrameSerial = 0;
   bool hasRenderedFrame = false;
@@ -304,7 +365,12 @@ struct Overlay::Impl final {
   std::array<bool, static_cast<std::size_t>(core::MouseButton::Count)> previousButtons{};
 };
 
-Overlay::Overlay(graphics::Device& device) : impl_(std::make_unique<Impl>(device)) {}
+Overlay::Overlay(graphics::Device& device)
+    : impl_(std::make_unique<Impl>(device, std::filesystem::path{}, 0.0f, false)) {}
+
+Overlay::Overlay(graphics::Device& device, const std::filesystem::path& userFontPath,
+                 float pixelHeight)
+    : impl_(std::make_unique<Impl>(device, userFontPath, pixelHeight, true)) {}
 
 Overlay::~Overlay() = default;
 
@@ -315,6 +381,19 @@ void Overlay::processInput(const core::InputState& input) {
   }
   ImGuiIO& io = ImGui::GetIO();
   const glm::vec2 mouse = input.mousePosition();
+  if (input.cancelled()) {
+    // Drop stale queued events and release ImGui's current state. Fresh state from this same
+    // InputState step is then queued normally below (focus may already have returned).
+    io.ClearEventsQueue();
+    io.ClearInputKeys();
+    io.ClearInputMouse();
+    ImGui::ClearActiveID();
+    clearImGuiKeyOwners();
+    impl_->previousKeys.fill(false);
+    impl_->previousButtons.fill(false);
+    impl_->captureMouse = false;
+    impl_->captureKeyboard = false;
+  }
   io.AddMousePosEvent(mouse.x, mouse.y);
   io.AddMouseWheelEvent(input.scrollDelta().x, input.scrollDelta().y);
   sendMouseEvents(io, input, impl_->previousButtons);
@@ -354,6 +433,10 @@ void Overlay::beginFrame(core::Extent2D framebufferExtent, float deltaSeconds) {
 void Overlay::beginFrame(const platform::Window& window, float deltaSeconds) {
   beginFrame(window.framebufferExtent(), deltaSeconds);
 }
+
+bool Overlay::capturesMouse() const noexcept { return impl_->captureMouse; }
+
+bool Overlay::capturesKeyboard() const noexcept { return impl_->captureKeyboard; }
 
 bool Overlay::beginWindow(std::string_view title) {
   CurrentContext current(impl_->context);
@@ -418,6 +501,9 @@ void Overlay::render() {
 
   ImGui::Render();
   impl_->frameOpen = false;
+  const ImGuiIO& io = ImGui::GetIO();
+  impl_->captureMouse = io.WantCaptureMouse;
+  impl_->captureKeyboard = io.WantCaptureKeyboard;
   impl_->lastRenderedFrameSerial = impl_->frameSerial;
   impl_->hasRenderedFrame = true;
   ImDrawData* drawData = ImGui::GetDrawData();

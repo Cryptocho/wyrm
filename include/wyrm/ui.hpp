@@ -2,11 +2,15 @@
 
 #include <glm/glm.hpp>
 
+#include <wyrm/core/geometry.hpp>
 #include <wyrm/core/input.hpp>
 #include <wyrm/render2d.hpp>
 
+#include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <string>
 #include <string_view>
 
 namespace wyrm::ui {
@@ -85,6 +89,18 @@ struct ButtonStyle final {
   float fontSize = 16.0f;
 };
 
+struct TextFieldStyle final {
+  Size size{Axis::grow(), Axis::fit()};
+  Insets padding{8.0f, 5.0f, 8.0f, 5.0f};
+  Insets borderWidth{};
+  render2d::Color background{0.10f, 0.12f, 0.16f, 1.0f};
+  render2d::Color hoverBackground{0.14f, 0.17f, 0.23f, 1.0f};
+  render2d::Color focusedBackground{0.14f, 0.18f, 0.25f, 1.0f};
+  render2d::Color borderColor{0.0f, 0.0f, 0.0f, 0.0f};
+  render2d::Color textColor{1.0f, 1.0f, 1.0f, 1.0f};
+  float fontSize = 16.0f;
+};
+
 struct ImageStyle final {
   Size size{};
   render2d::Color tint{1.0f, 1.0f, 1.0f, 1.0f};
@@ -94,6 +110,8 @@ struct Interaction final {
   bool hovered = false;
   bool pressed = false;
   bool clicked = false;
+  bool focused = false;
+  bool submitted = false;
 };
 
 struct ElementBounds final {
@@ -121,9 +139,19 @@ class Context final {
   void endPanel();
   void text(std::string_view utf8, TextStyle style = {});
   void button(std::string_view id, std::string_view label, ButtonStyle style = {});
+  // Edits value in place; Enter commits and Escape restores the value from when it was focused.
+  void textField(std::string_view id, std::string& value, TextFieldStyle style = {});
   void image(std::string_view id, render2d::Texture& texture, ImageStyle style = {});
   void finish();
 
+  // Clipboard access is opt-in and occurs only on Ctrl+V while a text field is focused.
+  void setClipboardReader(std::function<std::string()> reader);
+
+  // Capture remains active from a control press through its release step.
+  [[nodiscard]] bool capturesPointer() const noexcept;
+  [[nodiscard]] bool capturesKeyboard() const noexcept;
+  // Framebuffer-pixel caret area for platform IME placement; empty without a focused text field.
+  [[nodiscard]] std::optional<core::Rect2D> textInputArea() const noexcept;
   [[nodiscard]] Interaction interaction(std::string_view id) const noexcept;
   [[nodiscard]] bool hovered(std::string_view id) const noexcept;
   [[nodiscard]] bool clicked(std::string_view id) const noexcept;

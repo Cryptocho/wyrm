@@ -50,6 +50,17 @@ float2 environmentLatLongUv(float3 direction) {
                   asin(clamp(d.y, -1.0, 1.0)) * (1.0 / kPi) + 0.5);
 }
 
+// Apply current sky colors and light radiance after filtering the basis in
+// ibl.slang. Only the direction of the sun affects the probe textures.
+float3 sampleProbe(FrameData frame, uint textureId, uint samplerIndex, float2 uv, float lod) {
+    float4 basis = kTextures2D[NonUniformResourceIndex(textureId)].SampleLevel(
+        kSamplers[NonUniformResourceIndex(samplerIndex)], uv, lod);
+    float3 sky = lerp(max(frame.skyZenithStarDensity.rgb, 0.0),
+                      max(frame.skyHorizonStarScale.rgb, 0.0), basis.a);
+    float3 sun = max(frame.directionalColor.rgb, 0.0) * frame.directionalDirectionIntensity.w;
+    return sky + basis.rgb * sun;
+}
+
 float3 evaluateIndirectIbl(FrameData frame, float3 normal, float3 viewDirection,
                            float3 albedo, float metallic, float roughness) {
     float3 f0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
@@ -70,14 +81,12 @@ float3 evaluateIndirectIbl(FrameData frame, float3 normal, float3 viewDirection,
     float2 irradianceUv = environmentLatLongUv(rotatedNormal);
     float2 specularUv = environmentLatLongUv(rotatedReflection);
 
-    float3 irradiance = kTextures2D[NonUniformResourceIndex(frame.iblTextureIds.x)].SampleLevel(
-        kSamplers[NonUniformResourceIndex(samplerIndex)], irradianceUv, 0.0).rgb;
+    float3 irradiance = sampleProbe(frame, frame.iblTextureIds.x, samplerIndex, irradianceUv, 0.0);
     float mipCount = max(frame.iblParameters.x, 1.0);
     // Inverse of the alpha spacing in ibl.cpp; only the prefilter uses
     // this mapping. The split-sum LUT is indexed by perceptual roughness.
     float lod = log2(1.0 + roughness * roughness * (exp2(mipCount - 1.0) - 1.0));
-    float3 prefiltered = kTextures2D[NonUniformResourceIndex(frame.iblTextureIds.y)].SampleLevel(
-        kSamplers[NonUniformResourceIndex(samplerIndex)], specularUv, lod).rgb;
+    float3 prefiltered = sampleProbe(frame, frame.iblTextureIds.y, samplerIndex, specularUv, lod);
     uint lutWidth = 1u;
     uint lutHeight = 1u;
     kTextures2D[NonUniformResourceIndex(frame.iblTextureIds.z)].GetDimensions(lutWidth, lutHeight);

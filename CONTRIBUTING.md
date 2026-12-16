@@ -47,6 +47,39 @@ ctest --preset sun-archive -R '^desktop_wsi$'
 
 不要在无显示器的 CI 或共享桌面会话中运行 WSI 测试。WSI 还需要 Vulkan 设备；显示会话和 Vulkan 是两项独立条件。
 
+## 可选：Linux IME 实验支持
+
+标准 GLFW 3.4 只向应用提供已提交的文本。需要预编辑文本时，可在本地构建固定的 GLFW PR #2130（不安装到系统）：
+
+```sh
+mkdir -p build/ime
+curl -L https://github.com/glfw/glfw/archive/068858eece20cd6b6128f6f07a1d61f2dc2cbfaf.tar.gz \
+  -o build/ime/glfw-2130.tar.gz
+tar -xf build/ime/glfw-2130.tar.gz -C build/ime
+cmake -S build/ime/glfw-068858eece20cd6b6128f6f07a1d61f2dc2cbfaf \
+  -B build/ime/glfw-2130-build \
+  -DCMAKE_INSTALL_PREFIX="$PWD/build/ime/prefix" \
+  -DBUILD_SHARED_LIBS=OFF \
+  -DGLFW_BUILD_X11=ON -DGLFW_BUILD_WAYLAND=ON \
+  -DGLFW_BUILD_EXAMPLES=OFF -DGLFW_BUILD_TESTS=OFF -DGLFW_BUILD_DOCS=OFF
+cmake --build build/ime/glfw-2130-build
+cmake --install build/ime/glfw-2130-build
+
+# 使用全新的 Wyrm 构建目录
+cmake -S . -B build/ime/wyrm-ime-build-2130 \
+  -DCMAKE_PREFIX_PATH="$PWD/build/ime/prefix" \
+  -DWYRM_MODULES='platform;ui'
+```
+
+调用 `ui.finish()` 后，将输入区域交给窗口：
+
+```cpp
+ui.finish();
+window.setTextInputArea(ui.textInputArea());
+```
+
+X11 默认使用 over-the-spot，由原生 XIM/输入法绘制预编辑文本；Wayland 则通过 compositor 提供的 text-input 协议传递预编辑文本，应用负责绘制。两种后端行为不同。
+
 ## Public consumer
 
 仓库中的 [`tests/consumer`](tests/consumer/) 是独立的 public consumer 示例：它以顶层 CMake 项目通过 `add_subdirectory` 引入 Wyrm，只链接公开目标，不依赖私有源码目录。可单独构建、运行它（需要 Vulkan 设备）：

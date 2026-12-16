@@ -293,8 +293,9 @@ class GlbBuilder final {
     }
     if (kind == FixtureKind::InstancedParent) {
       replaceArray(jsonText, R"("nodes":[)", R"(],"scenes":[)",
-                   R"({"name":"instance-parent","translation":[0.2,-0.1,-3],"scale":[-1.25,0.75,1],"children":[1,2]},)"
-                   R"({"name":"first-instance","mesh":0},{"name":"second-instance","mesh":0,"translation":[0.8,0,0]})");
+                   R"({"name":"instance-parent","translation":[0.2,-0.1,-3],"scale":[-1.25,0.75,1],"children":[1,2,3]},)"
+                   R"({"name":"first-instance","mesh":0},{"name":"second-instance","mesh":0,"translation":[0.8,0,0]},)"
+                   R"({"name":"cable_out","translation":[0.5,0.25,0]})");
     }
     if (kind == FixtureKind::NonAffineMatrix) {
       replaceOnce(jsonText, R"("translation":[0.2,-0.1,-3],"scale":[-1.25,0.75,1])",

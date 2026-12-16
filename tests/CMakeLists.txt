@@ -140,7 +140,8 @@ if(TARGET wyrm::imgui)
   add_executable(wyrm_imgui_test imgui/imgui_test.cpp)
   target_link_libraries(wyrm_imgui_test PRIVATE wyrm::imgui)
   wyrm_add_render_test(wyrm_imgui_test)
-  wyrm_add_test(imgui "$<TARGET_FILE:wyrm_imgui_test>" ${_wyrm_validation_argument})
+  wyrm_add_test(imgui "$<TARGET_FILE:wyrm_imgui_test>"
+    ${_wyrm_font_arguments} ${_wyrm_validation_argument})
 endif()
 
 if(TARGET wyrm::render3d)

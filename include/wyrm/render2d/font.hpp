@@ -17,11 +17,13 @@ class SpriteBatch;
 
 class Font final {
  public:
-  // Creates a self-contained 8x8 bitmap font for printable ASCII.
+  // Creates a self-contained 8x8 bitmap font for printable ASCII. The Device must
+  // outlive this font.
   [[nodiscard]] static Font builtin(graphics::Device& device);
-  // Loads a FreeType face and shapes UTF-8 text with HarfBuzz.
+  // Loads a FreeType face and shapes UTF-8 text with HarfBuzz. collectionIndex
+  // selects a face in a TTC/OTC collection (zero for ordinary font files).
   [[nodiscard]] static Font load(graphics::Device& device, const std::filesystem::path& path,
-                                 float pixelHeight);
+                                 float pixelHeight, long collectionIndex = 0);
 
   ~Font();
 
@@ -34,6 +36,11 @@ class Font final {
   [[nodiscard]] glm::vec2 measureText(std::string_view utf8, float scale = 1.0f) const;
   [[nodiscard]] float lineHeight() const noexcept;
   [[nodiscard]] bool hasGlyph(char32_t codepoint) const noexcept;
+
+  // Appends a fallback face. Faces are tried in insertion order per Unicode
+  // cluster, at this font's pixel height, for both measurement and drawing.
+  // Paths may refer to bundled or system-installed fonts.
+  void addFallback(const std::filesystem::path& path, long collectionIndex = 0);
 
  private:
   struct Impl;

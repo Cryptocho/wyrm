@@ -2,9 +2,11 @@
 
 #include <glm/glm.hpp>
 
+#include <array>
 #include <bitset>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -128,13 +130,33 @@ enum class MouseButton : std::uint8_t {
   Count,
 };
 
+enum class Modifier : std::uint8_t {
+  None = 0,
+  Shift = 1 << 0,
+  Control = 1 << 1,
+  Alt = 1 << 2,
+  Super = 1 << 3,
+};
+
+[[nodiscard]] constexpr Modifier operator|(Modifier lhs, Modifier rhs) noexcept {
+  return static_cast<Modifier>(static_cast<std::uint8_t>(lhs) | static_cast<std::uint8_t>(rhs));
+}
+
+constexpr Modifier& operator|=(Modifier& lhs, Modifier rhs) noexcept {
+  lhs = lhs | rhs;
+  return lhs;
+}
+
 class InputState final {
  public:
   void beginStep() noexcept;
 
   [[nodiscard]] bool keyDown(Key key) const noexcept;
   [[nodiscard]] bool keyPressed(Key key) const noexcept;
+  // Modifiers are matched exactly as they were held when the key was pressed.
+  [[nodiscard]] bool keyPressed(Key key, Modifier modifiers) const noexcept;
   [[nodiscard]] bool keyReleased(Key key) const noexcept;
+  [[nodiscard]] bool cancelled() const noexcept;
   [[nodiscard]] bool mouseDown(MouseButton button) const noexcept;
   [[nodiscard]] bool mousePressed(MouseButton button) const noexcept;
   [[nodiscard]] bool mouseReleased(MouseButton button) const noexcept;
@@ -142,8 +164,16 @@ class InputState final {
   [[nodiscard]] glm::vec2 mouseDelta() const noexcept;
   [[nodiscard]] glm::vec2 scrollDelta() const noexcept;
   [[nodiscard]] const std::string& textInput() const noexcept;
+  // Persistent UTF-8 composition, updated independently from committed text.
+  [[nodiscard]] const std::string& preeditText() const noexcept;
+  // UTF-8 byte offset at the preedit caret, always on a codepoint boundary.
+  [[nodiscard]] std::size_t preeditCaret() const noexcept;
+  // True only on the simulation step that received a composition update.
+  [[nodiscard]] bool preeditChanged() const noexcept;
 
   void setKey(Key key, bool down) noexcept;
+  // Use this overload when the event source provides an authoritative modifier snapshot.
+  void setKey(Key key, bool down, Modifier modifiers) noexcept;
   void setMouseButton(MouseButton button, bool down) noexcept;
 
   // Cursor coordinates use framebuffer pixels: top-left origin, +x right, +y down.
@@ -155,6 +185,10 @@ class InputState final {
 
   void pushText(std::string_view utf8);
   void pushText(char32_t codepoint);
+  // Queues preedit text; caret is a Unicode codepoint index into text.
+  void setPreedit(std::u32string_view text, std::size_t caret);
+  // Cancels pending held input on the next step; unlike reset(), it preserves current state.
+  void cancel() noexcept;
   void reset() noexcept;
 
  private:
@@ -163,8 +197,9 @@ class InputState final {
 
   struct StepState {
     std::bitset<keyCount> keysDown;
-    std::bitset<keyCount> keysPressed;
     std::bitset<keyCount> keysReleased;
+    // Sixteen bits store modifier combos; nonzero also means this key was pressed this step.
+    std::array<std::uint16_t, keyCount> keyPressedModifiers{};
     std::bitset<mouseButtonCount> mouseButtonsDown;
     std::bitset<mouseButtonCount> mouseButtonsPressed;
     std::bitset<mouseButtonCount> mouseButtonsReleased;
@@ -172,7 +207,13 @@ class InputState final {
     glm::vec2 mouseDelta{};
     glm::vec2 scrollDelta{};
     std::string textInput;
+    std::string preeditText;
+    std::size_t preeditCaret = 0;
+    bool preeditChanged = false;
+    bool cancelled = false;
   };
+
+  void recordKey(Key key, bool down, std::optional<Modifier> modifiers) noexcept;
 
   StepState current_;
   StepState pending_;

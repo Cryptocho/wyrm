@@ -8,9 +8,15 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
+#include <span>
 #include <vector>
 
 namespace wyrm::render3d {
+
+struct TextureGpu final {
+  lvk::Holder<lvk::TextureHandle> texture;
+};
 
 // These are the private, uploaded definitions behind the public opaque handles.
 // The Device must outlive every handle; frame slots retain submitted handles.
@@ -25,16 +31,18 @@ struct Mesh final {
 
 struct Texture final {
   const graphics::Device* device = nullptr;
-  lvk::Holder<lvk::TextureHandle> texture;
+  std::shared_ptr<TextureGpu> gpu;
+  // Device frame slots retain their versions until safe reuse (at most two).
+  std::array<std::shared_ptr<TextureGpu>, 2> retiredGpu{};
   core::Extent2D extent{};
   ImageColorSpace colorSpace = ImageColorSpace::Linear;
+  TextureOptions options{};
 };
 
 struct Material final {
   const graphics::Device* device = nullptr;
   MaterialDesc desc{};  // Holds referenced TextureHandles for the material's full lifetime.
   gpu::ObjectData packed{};
-  std::array<lvk::TextureHandle, 5> textures{};
 };
 
 }  // namespace wyrm::render3d
@@ -62,10 +70,12 @@ struct PreparedDraws final {
 [[nodiscard]] MeshHandle createMesh(lvk::IContext& context, graphics::Device& device,
                                     const MeshData& data);
 [[nodiscard]] TextureHandle createTexture(lvk::IContext& context, graphics::Device& device,
-                                          const ImageData& data);
+                                          const ImageData& data, TextureOptions options);
 [[nodiscard]] TextureHandle createTexture(lvk::IContext& context, graphics::Device& device,
                                           const std::filesystem::path& path,
-                                          ImageColorSpace colorSpace);
+                                          ImageColorSpace colorSpace, TextureOptions options);
+void updateTexture(lvk::IContext& context, graphics::Device& device, const TextureHandle& texture,
+                   std::span<const std::uint8_t> rgba8);
 [[nodiscard]] MaterialHandle createMaterial(graphics::Device& device, const MaterialDesc& desc);
 
 [[nodiscard]] const Mesh& meshResource(const MeshHandle& mesh);

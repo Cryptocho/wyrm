@@ -8,6 +8,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -129,6 +130,101 @@ void validateVolume(float volume) {
 [[nodiscard]] float safeVolume(float volume) {
   return std::clamp(volume, 0.0f, 1.0f);
 }
+
+struct StreamDataSource {
+  ma_data_source_base base{};
+  ma_pcm_rb* ring = nullptr;
+  bool initialized = false;
+};
+
+static_assert(offsetof(StreamDataSource, base) == 0);
+
+[[nodiscard]] StreamDataSource* streamSource(ma_data_source* dataSource) {
+  return reinterpret_cast<StreamDataSource*>(dataSource);
+}
+
+ma_result streamRead(ma_data_source* dataSource, void* framesOut,
+                     ma_uint64 frameCount, ma_uint64* framesRead) {
+  auto& stream = *streamSource(dataSource);
+  if (framesRead != nullptr) {
+    *framesRead = 0;
+  }
+  if (stream.ring == nullptr) {
+    return MA_INVALID_ARGS;
+  }
+  if (framesOut == nullptr) {
+    return MA_NOT_IMPLEMENTED;
+  }
+
+  const auto bytesPerFrame = ma_get_bytes_per_frame(
+      ma_pcm_rb_get_format(stream.ring),
+      ma_pcm_rb_get_channels(stream.ring));
+  if (bytesPerFrame == 0 ||
+      frameCount >
+          std::numeric_limits<std::size_t>::max() / bytesPerFrame) {
+    return MA_INVALID_ARGS;
+  }
+
+  ma_uint64 framesFromRing = 0;
+  while (framesFromRing < frameCount) {
+    auto contiguousFrames = static_cast<ma_uint32>(std::min<ma_uint64>(
+        frameCount - framesFromRing,
+        std::numeric_limits<ma_uint32>::max()));
+    void* readBuffer = nullptr;
+    const auto acquireResult =
+        ma_pcm_rb_acquire_read(stream.ring, &contiguousFrames, &readBuffer);
+    if (acquireResult != MA_SUCCESS) {
+      return acquireResult;
+    }
+    if (contiguousFrames == 0) {
+      break;
+    }
+
+    const auto byteOffset =
+        static_cast<std::size_t>(framesFromRing) * bytesPerFrame;
+    const auto bytesToCopy =
+        static_cast<std::size_t>(contiguousFrames) * bytesPerFrame;
+    std::memcpy(static_cast<unsigned char*>(framesOut) + byteOffset,
+                readBuffer, bytesToCopy);
+    const auto commitResult =
+        ma_pcm_rb_commit_read(stream.ring, contiguousFrames);
+    framesFromRing += contiguousFrames;
+    if (commitResult == MA_AT_END) {
+      break;
+    }
+    if (commitResult != MA_SUCCESS) {
+      return commitResult;
+    }
+  }
+  if (framesFromRing < frameCount) {
+    auto* silence = static_cast<unsigned char*>(framesOut) +
+                    static_cast<std::size_t>(framesFromRing) * bytesPerFrame;
+    const auto silenceBytes =
+        static_cast<std::size_t>(frameCount - framesFromRing) * bytesPerFrame;
+    std::memset(silence, 0, silenceBytes);
+  }
+  // Keep the node playing across an underrun; subsequent writes resume it.
+  if (framesRead != nullptr) {
+    *framesRead = frameCount;
+  }
+  return MA_SUCCESS;
+}
+
+ma_result streamGetDataFormat(ma_data_source* dataSource, ma_format* format,
+                              ma_uint32* channels, ma_uint32* sampleRate,
+                              ma_channel* channelMap, size_t channelMapCap) {
+  auto* ring = streamSource(dataSource)->ring;
+  if (ring == nullptr) {
+    return MA_INVALID_ARGS;
+  }
+  return ma_data_source_get_data_format(
+      reinterpret_cast<ma_data_source*>(&ring->ds), format, channels,
+      sampleRate, channelMap, channelMapCap);
+}
+
+const ma_data_source_vtable gStreamDataSourceVtable = {
+    streamRead, nullptr, streamGetDataFormat, nullptr, nullptr, nullptr, 0,
+};
 
 }  // namespace
 
@@ -324,6 +420,33 @@ struct Music::Impl {
     }
     if (decoderInitialized) {
       ma_decoder_uninit(&decoder);
+    }
+  }
+};
+
+struct AudioStream::Impl {
+  std::shared_ptr<AudioDevice::Impl> owner;
+  ma_pcm_rb ring{};
+  bool ringInitialized = false;
+  StreamDataSource source{};
+  ma_sound sound{};
+  bool soundInitialized = false;
+
+  ~Impl() { cleanup(); }
+
+  void cleanup() noexcept {
+    if (soundInitialized) {
+      ma_sound_stop(&sound);
+      ma_sound_uninit(&sound);
+      soundInitialized = false;
+    }
+    if (source.initialized) {
+      ma_data_source_uninit(&source.base);
+      source.initialized = false;
+    }
+    if (ringInitialized) {
+      ma_pcm_rb_uninit(&ring);
+      ringInitialized = false;
     }
   }
 };
@@ -536,6 +659,23 @@ bool AudioDevice::isPlaying(VoiceId voice) const {
   return false;
 }
 
+void AudioDevice::setPosition(VoiceId voice, glm::vec3 position) {
+  if (!impl_) {
+    throw std::logic_error("audio device has been moved from");
+  }
+  if (!finiteVector(position)) {
+    throw std::invalid_argument("audio source position must be finite");
+  }
+  for (const auto& activeVoice : impl_->voices) {
+    if (activeVoice->id == voice) {
+      ma_sound_set_position(&activeVoice->sound, position.x, position.y,
+                            position.z);
+      ma_sound_set_spatialization_enabled(&activeVoice->sound, MA_TRUE);
+      return;
+    }
+  }
+}
+
 Sound::Sound(AudioDevice& device, const std::filesystem::path& path)
     : impl_(std::make_unique<Impl>()) {
   if (!device.impl_) {
@@ -741,6 +881,123 @@ double Music::duration() const {
 const std::filesystem::path& Music::path() const noexcept {
   static const std::filesystem::path emptyPath;
   return impl_ ? impl_->sourcePath : emptyPath;
+}
+
+AudioStream::AudioStream(AudioDevice& device, std::uint32_t sampleRate,
+                         std::uint32_t channels,
+                         std::uint32_t capacityFrames)
+    : impl_(std::make_unique<Impl>()) {
+  if (!device.impl_) {
+    throw std::logic_error("cannot create a stream on a moved-from audio device");
+  }
+  if (sampleRate == 0 || channels == 0 || channels > MA_MAX_CHANNELS ||
+      capacityFrames == 0) {
+    throw std::invalid_argument(
+        "audio stream sample rate, channels, and capacity must be positive");
+  }
+  const auto bytesPerFrame = ma_get_bytes_per_frame(ma_format_f32, channels);
+  if (bytesPerFrame == 0) {
+    throw std::invalid_argument("audio stream has an invalid channel format");
+  }
+  const auto capacityBytes =
+      static_cast<std::uint64_t>(capacityFrames) * bytesPerFrame;
+  constexpr auto maxRingBytes =
+      0x7FFF'FFFFu - (MA_SIMD_ALIGNMENT - 1u);
+  if (capacityBytes > maxRingBytes) {
+    throw std::invalid_argument("audio stream capacity is too large");
+  }
+
+  impl_->owner = device.impl_;
+  checkResult(ma_pcm_rb_init(ma_format_f32, channels, capacityFrames, nullptr,
+                             nullptr, &impl_->ring),
+              "stream ring buffer initialization");
+  impl_->ringInitialized = true;
+  ma_pcm_rb_set_sample_rate(&impl_->ring, sampleRate);
+
+  impl_->source.ring = &impl_->ring;
+  auto dataSourceConfig = ma_data_source_config_init();
+  dataSourceConfig.vtable = &gStreamDataSourceVtable;
+  checkResult(ma_data_source_init(&dataSourceConfig, &impl_->source.base),
+              "stream data source initialization");
+  impl_->source.initialized = true;
+
+  checkResult(ma_sound_init_from_data_source(
+                  &impl_->owner->engine,
+                  reinterpret_cast<ma_data_source*>(&impl_->source.base),
+                  MA_SOUND_FLAG_NO_SPATIALIZATION, &impl_->owner->sfxGroup,
+                  &impl_->sound),
+              "stream initialization");
+  impl_->soundInitialized = true;
+  checkResult(ma_sound_start(&impl_->sound), "stream playback start");
+}
+
+AudioStream::~AudioStream() = default;
+AudioStream::AudioStream(AudioStream&&) noexcept = default;
+AudioStream& AudioStream::operator=(AudioStream&&) noexcept = default;
+
+std::size_t AudioStream::write(std::span<const float> samples) {
+  if (!impl_ || !impl_->ringInitialized) {
+    throw std::logic_error("cannot write to an empty audio stream");
+  }
+  auto& ring = impl_->ring;
+  const auto channels = ma_pcm_rb_get_channels(&ring);
+  if (samples.size() % channels != 0) {
+    throw std::invalid_argument(
+        "audio stream writes must contain complete interleaved frames");
+  }
+  const auto inputFrames = samples.size() / channels;
+  const auto requestedFrames = static_cast<ma_uint32>(
+      std::min<std::size_t>(inputFrames, ma_pcm_rb_available_write(&ring)));
+
+  std::size_t acceptedFrames = 0;
+  while (acceptedFrames < requestedFrames) {
+    auto contiguousFrames =
+        static_cast<ma_uint32>(requestedFrames - acceptedFrames);
+    void* writeBuffer = nullptr;
+    checkResult(ma_pcm_rb_acquire_write(&ring, &contiguousFrames, &writeBuffer),
+                "stream write buffer acquisition");
+    if (contiguousFrames == 0) {
+      break;
+    }
+    const auto sampleCount =
+        static_cast<std::size_t>(contiguousFrames) * channels;
+    std::copy_n(samples.data() + acceptedFrames * channels, sampleCount,
+                static_cast<float*>(writeBuffer));
+    checkResult(ma_pcm_rb_commit_write(&ring, contiguousFrames),
+                "stream write commit");
+    acceptedFrames += contiguousFrames;
+  }
+  return acceptedFrames;
+}
+
+void AudioStream::play() {
+  if (!impl_ || !impl_->soundInitialized) {
+    throw std::logic_error("cannot play an empty audio stream");
+  }
+  checkResult(ma_sound_start(&impl_->sound), "stream playback start");
+}
+
+void AudioStream::pause() {
+  if (!impl_ || !impl_->soundInitialized) {
+    throw std::logic_error("cannot pause an empty audio stream");
+  }
+  checkResult(ma_sound_stop(&impl_->sound), "stream pause");
+}
+
+bool AudioStream::isPlaying() const {
+  return impl_ && impl_->soundInitialized &&
+         ma_sound_is_playing(&impl_->sound) == MA_TRUE;
+}
+
+void AudioStream::setPosition(glm::vec3 position) {
+  if (!impl_ || !impl_->soundInitialized) {
+    throw std::logic_error("cannot position an empty audio stream");
+  }
+  if (!finiteVector(position)) {
+    throw std::invalid_argument("audio source position must be finite");
+  }
+  ma_sound_set_position(&impl_->sound, position.x, position.y, position.z);
+  ma_sound_set_spatialization_enabled(&impl_->sound, MA_TRUE);
 }
 
 }  // namespace wyrm::audio

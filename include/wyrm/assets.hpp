@@ -9,6 +9,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace wyrm::assets {
@@ -46,6 +47,7 @@ struct MaterialData final {
   std::optional<std::uint32_t> normalImage;
   std::optional<std::uint32_t> emissiveImage;
   std::optional<std::uint32_t> occlusionImage;
+  std::string name;
 };
 
 // All resources and all source nodes are retained, including nodes outside the
@@ -69,6 +71,8 @@ class AssetLoadError final : public std::runtime_error {
 struct ObjectBinding final {
   std::uint32_t node = 0;
   std::uint32_t skin = kNoIndex;
+  // Source resource indices for the corresponding UploadedModel::objects entry.
+  std::uint32_t material = kNoIndex;
 };
 
 struct UploadedModel final {
@@ -77,6 +81,19 @@ struct UploadedModel final {
   render3d::Skeleton skeleton;
   std::vector<render3d::AnimationClip> animations;
   std::vector<ObjectBinding> bindings;
+  // Names and actor-local rest matrices use source node indices in skeleton.nodes.
+  std::vector<std::string> nodeNames;
+  std::vector<glm::mat4> restNodeWorldMatrices;
+  // Source material names, indexed by ObjectBinding::material.
+  std::vector<std::string> materialNames;
+
+  // glTF node names need not be unique; return the first source-order match.
+  [[nodiscard]] std::optional<std::uint32_t> findNode(std::string_view name) const {
+    for (std::size_t i = 0; i < nodeNames.size(); ++i) {
+      if (nodeNames[i] == name) return static_cast<std::uint32_t>(i);
+    }
+    return std::nullopt;
+  }
 };
 
 // Parses a binary glTF 2.0 file into CPU-only resources; no Renderer/Device or

@@ -57,9 +57,10 @@ constexpr std::array<std::string_view, kBuiltinLast - kBuiltinFirst + 1> kBuilti
 }};
 
 struct ShapeGlyph final {
-  std::uint32_t id;
-  float x;
-  float yOffset;
+  std::size_t face = 0;
+  std::uint32_t id = 0;
+  float x = 0.0f;
+  float yOffset = 0.0f;
 };
 
 struct ShapedLine final {
@@ -74,6 +75,13 @@ struct Glyph final {
   std::uint32_t height = 0;
   int bearingLeft = 0;
   int bearingTop = 0;
+};
+
+struct Cluster final {
+  std::size_t first = 0;
+  std::size_t last = 0;
+  hb_script_t script = HB_SCRIPT_UNKNOWN;
+  std::size_t face = 0;
 };
 
 std::vector<std::uint32_t> decodeUtf8(std::string_view text) {
@@ -136,6 +144,29 @@ bool isNeutralScript(hb_script_t script) {
   return script == HB_SCRIPT_COMMON || script == HB_SCRIPT_INHERITED || script == HB_SCRIPT_UNKNOWN;
 }
 
+bool isVariationSelector(std::uint32_t cp) {
+  const auto category =
+      hb_unicode_general_category(hb_unicode_funcs_get_default(), static_cast<hb_codepoint_t>(cp));
+  return category == HB_UNICODE_GENERAL_CATEGORY_NON_SPACING_MARK &&
+         ((cp >= 0x180BU && cp <= 0x180DU) || cp == 0x180FU ||
+          (cp >= 0xFE00U && cp <= 0xFE0FU) || (cp >= 0xE0100U && cp <= 0xE01EFU));
+}
+
+bool isFormat(std::uint32_t cp) {
+  return hb_unicode_general_category(hb_unicode_funcs_get_default(), static_cast<hb_codepoint_t>(cp)) ==
+         HB_UNICODE_GENERAL_CATEGORY_FORMAT;
+}
+
+bool isJoiner(std::uint32_t cp) { return cp == 0x200DU; }
+
+bool isMark(std::uint32_t cp) {
+  const auto category =
+      hb_unicode_general_category(hb_unicode_funcs_get_default(), static_cast<hb_codepoint_t>(cp));
+  return category == HB_UNICODE_GENERAL_CATEGORY_NON_SPACING_MARK ||
+         category == HB_UNICODE_GENERAL_CATEGORY_SPACING_MARK ||
+         category == HB_UNICODE_GENERAL_CATEGORY_ENCLOSING_MARK;
+}
+
 void validateScale(float scale) {
   if (!std::isfinite(scale) || scale <= 0.0f) {
     throw std::invalid_argument("font scale must be finite and positive");
@@ -158,107 +189,228 @@ struct Font::Impl final {
     std::uint32_t rowHeight = 0;
   };
 
-  explicit Impl(graphics::Device& renderDevice) : device(&renderDevice) {}
-
-  ~Impl() {
-    if (harfBuzzFont) {
-      hb_font_destroy(harfBuzzFont);
-    }
-    if (face) {
-      FT_Done_Face(face);
-    }
-    if (library) {
-      FT_Done_FreeType(library);
-    }
-  }
-
-  void initializeFace(const std::filesystem::path& path, float pixelHeight) {
-    validatePixelHeight(pixelHeight);
-    if (pixelHeight > static_cast<float>(std::numeric_limits<FT_UInt>::max())) {
-      throw std::invalid_argument("font pixel height is too large");
-    }
-    if (path.empty()) {
-      throw std::invalid_argument("font path must not be empty");
-    }
-    if (FT_Init_FreeType(&library) != 0) {
-      throw std::runtime_error("FreeType initialization failed");
-    }
-    const std::string nativePath = path.string();
-    if (FT_New_Face(library, nativePath.c_str(), 0, &face) != 0) {
-      throw std::runtime_error("FreeType could not open font file: " + nativePath);
-    }
-    if (FT_Set_Pixel_Sizes(face, 0, static_cast<FT_UInt>(std::ceil(pixelHeight))) != 0) {
-      throw std::runtime_error("FreeType could not set font pixel height");
-    }
-    harfBuzzFont = hb_ft_font_create_referenced(face);
-    if (!harfBuzzFont) {
-      throw std::runtime_error("HarfBuzz could not create a FreeType font");
-    }
-    ascender = static_cast<float>(face->size->metrics.ascender) / 64.0f;
-    lineHeightPixels = static_cast<float>(face->size->metrics.height) / 64.0f;
-    if (!(lineHeightPixels > 0.0f)) {
-      lineHeightPixels = pixelHeight;
-    }
-  }
-
-  void initializeBuiltin() {
-    lineHeightPixels = 8.0f;
-    ascender = 7.0f;
-    const core::Extent2D extent{kBuiltinColumns * 8U, kBuiltinRows * 8U};
-    std::vector<graphics::Pixel> pixels(static_cast<std::size_t>(extent.width) * extent.height,
-                                        graphics::Pixel{255, 255, 255, 0});
-    for (std::uint32_t codepoint = kBuiltinFirst; codepoint <= kBuiltinLast; ++codepoint) {
-      const std::size_t index = codepoint - kBuiltinFirst;
-      const std::uint32_t cellX = static_cast<std::uint32_t>(index % kBuiltinColumns) * 8U;
-      const std::uint32_t cellY = static_cast<std::uint32_t>(index / kBuiltinColumns) * 8U;
-      const std::string_view packedRows = kBuiltinGlyphs[index];
-      if (packedRows.size() != 14) {
-        throw std::logic_error("built-in font glyph table is malformed");
+  struct Face final {
+    ~Face() {
+      if (harfBuzzFont) {
+        hb_font_destroy(harfBuzzFont);
       }
-      for (std::uint32_t y = 0; y < 7U; ++y) {
-        const auto digit = [](char ch) -> std::uint8_t {
-          if (ch >= '0' && ch <= '9') {
-            return static_cast<std::uint8_t>(ch - '0');
-          }
-          return static_cast<std::uint8_t>(ch - 'A' + 10);
-        };
-        const std::uint8_t row = static_cast<std::uint8_t>((digit(packedRows[y * 2U]) << 4U) |
-                                                            digit(packedRows[y * 2U + 1U]));
-        for (std::uint32_t x = 0; x < 5U; ++x) {
-          if ((row & (1U << (4U - x))) != 0) {
-            const std::size_t pixelIndex = static_cast<std::size_t>(cellY + y) * extent.width + cellX + x + 1U;
-            pixels[pixelIndex].a = 255;
+      if (face) {
+        FT_Done_Face(face);
+      }
+      if (library) {
+        FT_Done_FreeType(library);
+      }
+    }
+
+    void initializeFreeType(const std::filesystem::path& path, float pixelHeight, long collectionIndex) {
+      if (collectionIndex < 0) {
+        throw std::invalid_argument("font collection index must not be negative");
+      }
+      const std::string nativePath = path.string();
+      if (path.empty()) {
+        throw std::invalid_argument("font path must not be empty");
+      }
+      if (FT_Init_FreeType(&library) != 0) {
+        throw std::runtime_error("FreeType initialization failed");
+      }
+      if (FT_New_Face(library, nativePath.c_str(), static_cast<FT_Long>(collectionIndex), &face) != 0) {
+        throw std::runtime_error("FreeType could not open font face " + std::to_string(collectionIndex) +
+                                 " in: " + nativePath);
+      }
+      if (FT_Set_Pixel_Sizes(face, 0, static_cast<FT_UInt>(std::ceil(pixelHeight))) != 0) {
+        throw std::runtime_error("FreeType could not set font pixel height for: " + nativePath);
+      }
+      harfBuzzFont = hb_ft_font_create_referenced(face);
+      if (!harfBuzzFont) {
+        throw std::runtime_error("HarfBuzz could not create a FreeType font for: " + nativePath);
+      }
+      ascender = static_cast<float>(face->size->metrics.ascender) / 64.0f;
+      lineHeightPixels = static_cast<float>(face->size->metrics.height) / 64.0f;
+      if (!(lineHeightPixels > 0.0f)) {
+        lineHeightPixels = pixelHeight;
+      }
+    }
+
+    void initializeBuiltin(graphics::Device& device) {
+      lineHeightPixels = 8.0f;
+      ascender = 7.0f;
+      const core::Extent2D extent{kBuiltinColumns * 8U, kBuiltinRows * 8U};
+      std::vector<graphics::Pixel> pixels(static_cast<std::size_t>(extent.width) * extent.height,
+                                          graphics::Pixel{255, 255, 255, 0});
+      for (std::uint32_t codepoint = kBuiltinFirst; codepoint <= kBuiltinLast; ++codepoint) {
+        const std::size_t index = codepoint - kBuiltinFirst;
+        const std::uint32_t cellX = static_cast<std::uint32_t>(index % kBuiltinColumns) * 8U;
+        const std::uint32_t cellY = static_cast<std::uint32_t>(index / kBuiltinColumns) * 8U;
+        const std::string_view packedRows = kBuiltinGlyphs[index];
+        if (packedRows.size() != 14) {
+          throw std::logic_error("built-in font glyph table is malformed");
+        }
+        for (std::uint32_t y = 0; y < 7U; ++y) {
+          const auto digit = [](char ch) -> std::uint8_t {
+            if (ch >= '0' && ch <= '9') {
+              return static_cast<std::uint8_t>(ch - '0');
+            }
+            return static_cast<std::uint8_t>(ch - 'A' + 10);
+          };
+          const std::uint8_t row = static_cast<std::uint8_t>((digit(packedRows[y * 2U]) << 4U) |
+                                                              digit(packedRows[y * 2U + 1U]));
+          for (std::uint32_t x = 0; x < 5U; ++x) {
+            if ((row & (1U << (4U - x))) != 0) {
+              const std::size_t pixelIndex = static_cast<std::size_t>(cellY + y) * extent.width + cellX + x + 1U;
+              pixels[pixelIndex].a = 255;
+            }
           }
         }
+        const Rect source{static_cast<float>(cellX), static_cast<float>(cellY), 8.0f, 8.0f};
+        glyphs.emplace(codepoint, Glyph{nullptr, source, 8U, 8U, 0, 7});
       }
-      const Rect source{static_cast<float>(cellX), static_cast<float>(cellY), 8.0f, 8.0f};
-      glyphs.emplace(codepoint, Glyph{nullptr, source, 8U, 8U, 0, 7});
+      AtlasPage page;
+      page.texture = std::make_unique<Texture>(device, extent, pixels, TextureFilter::Nearest);
+      pages.push_back(std::move(page));
+      for (auto& [codepoint, glyph] : glyphs) {
+        (void)codepoint;
+        glyph.texture = pages.front().texture.get();
+      }
     }
-    AtlasPage page;
-    page.texture = std::make_unique<Texture>(*device, extent, pixels, TextureFilter::Nearest);
-    pages.push_back(std::move(page));
-    for (auto& [codepoint, glyph] : glyphs) {
-      (void)codepoint;
-      glyph.texture = pages.front().texture.get();
+
+    [[nodiscard]] bool hasCodepoint(std::uint32_t codepoint) const noexcept {
+      if (!face) {
+        return codepoint >= kBuiltinFirst && codepoint <= kBuiltinLast;
+      }
+      return FT_Get_Char_Index(face, static_cast<FT_ULong>(codepoint)) != 0;
     }
+
+    void newAtlasPage(graphics::Device& device) {
+      const core::Extent2D extent{kAtlasExtent, kAtlasExtent};
+      const std::vector<graphics::Pixel> pixels(static_cast<std::size_t>(extent.width) * extent.height,
+                                                graphics::Pixel{255, 255, 255, 0});
+      AtlasPage page;
+      page.texture = std::make_unique<Texture>(device, extent, pixels, TextureFilter::Linear);
+      pages.push_back(std::move(page));
+    }
+
+    Glyph rasterize(graphics::Device& device, std::uint32_t glyphId) {
+      if (FT_Load_Glyph(face, static_cast<FT_UInt>(glyphId), FT_LOAD_DEFAULT | FT_LOAD_COLOR) != 0) {
+        throw std::runtime_error("FreeType could not load a shaped glyph");
+      }
+      if (FT_Render_Glyph(face->glyph, FT_RENDER_MODE_NORMAL) != 0) {
+        throw std::runtime_error("FreeType could not rasterize a shaped glyph");
+      }
+      const FT_Bitmap& bitmap = face->glyph->bitmap;
+      const std::uint32_t width = bitmap.width;
+      const std::uint32_t height = bitmap.rows;
+      Glyph glyph{nullptr, {}, width, height, face->glyph->bitmap_left, face->glyph->bitmap_top};
+      if (width == 0 || height == 0) {
+        return glyph;
+      }
+      if (width + 2U >= kAtlasExtent || height + 2U >= kAtlasExtent) {
+        throw std::runtime_error("font glyph is too large for the glyph atlas");
+      }
+
+      std::vector<graphics::Pixel> pixels(static_cast<std::size_t>(width) * height,
+                                          graphics::Pixel{255, 255, 255, 0});
+      const int pitch = bitmap.pitch;
+      const std::size_t rowPitch = static_cast<std::size_t>(pitch < 0 ? -pitch : pitch);
+      for (std::uint32_t y = 0; y < height; ++y) {
+        const std::uint8_t* row = bitmap.buffer +
+                                  (pitch >= 0 ? static_cast<std::size_t>(y) * rowPitch
+                                              : static_cast<std::size_t>(height - 1U - y) * rowPitch);
+        for (std::uint32_t x = 0; x < width; ++x) {
+          std::uint8_t coverage = 0;
+          switch (bitmap.pixel_mode) {
+            case FT_PIXEL_MODE_GRAY:
+              coverage = row[x];
+              if (bitmap.num_grays > 1 && bitmap.num_grays != 256) {
+                coverage = static_cast<std::uint8_t>(static_cast<unsigned int>(coverage) * 255U /
+                                                     static_cast<unsigned int>(bitmap.num_grays - 1));
+              }
+              break;
+            case FT_PIXEL_MODE_MONO:
+              coverage = (row[x >> 3U] & (0x80U >> (x & 7U))) != 0 ? 255 : 0;
+              break;
+            case FT_PIXEL_MODE_BGRA:
+              coverage = row[static_cast<std::size_t>(x) * 4U + 3U];
+              break;
+            default:
+              throw std::runtime_error("FreeType returned an unsupported glyph bitmap format");
+          }
+          pixels[static_cast<std::size_t>(y) * width + x].a = coverage;
+        }
+      }
+
+      AtlasPage* page = pages.empty() ? nullptr : &pages.back();
+      const std::uint32_t paddedWidth = width + 2U;
+      const std::uint32_t paddedHeight = height + 2U;
+      if (page && page->cursorX + paddedWidth > kAtlasExtent) {
+        page->cursorX = 1;
+        page->cursorY += page->rowHeight;
+        page->rowHeight = 0;
+      }
+      if (!page || page->cursorY + paddedHeight > kAtlasExtent) {
+        newAtlasPage(device);
+        page = &pages.back();
+      }
+      const std::uint32_t x = page->cursorX + 1U;
+      const std::uint32_t y = page->cursorY + 1U;
+      glyph.texture = page->texture.get();
+      glyph.source = {static_cast<float>(x), static_cast<float>(y), static_cast<float>(width),
+                      static_cast<float>(height)};
+      page->cursorX += paddedWidth;
+      page->rowHeight = std::max(page->rowHeight, paddedHeight);
+      page->texture->queueAtlasRegion({x, y}, {width, height}, pixels);
+      return glyph;
+    }
+
+    Glyph& glyph(graphics::Device& device, std::uint32_t glyphId) {
+      auto it = glyphs.find(glyphId);
+      if (it == glyphs.end()) {
+        Glyph info = face ? rasterize(device, glyphId) : glyphs.at('?');
+        it = glyphs.emplace(glyphId, info).first;
+      }
+      return it->second;
+    }
+
+    FT_Library library = nullptr;
+    FT_Face face = nullptr;
+    hb_font_t* harfBuzzFont = nullptr;
+    float ascender = 0.0f;
+    float lineHeightPixels = 0.0f;
+    std::unordered_map<std::uint32_t, Glyph> glyphs;
+    std::vector<AtlasPage> pages;
+  };
+
+  explicit Impl(graphics::Device& renderDevice) : device(&renderDevice) {}
+
+  [[nodiscard]] std::size_t selectFace(const std::vector<std::uint32_t>& codepoints,
+                                       std::size_t first, std::size_t last) const {
+    if (faces.size() == 1) {
+      return 0;
+    }
+    std::size_t bestFace = 0;
+    std::size_t bestCoverage = 0;
+    for (std::size_t faceIndex = 0; faceIndex < faces.size(); ++faceIndex) {
+      std::size_t covered = 0;
+      std::size_t required = 0;
+      for (std::size_t i = first; i < last; ++i) {
+        const std::uint32_t cp = codepoints[i];
+        if (isFormat(cp) || isVariationSelector(cp)) {
+          continue;
+        }
+        ++required;
+        covered += faces[faceIndex]->hasCodepoint(cp) ? 1U : 0U;
+      }
+      if (covered == required) {
+        return faceIndex;
+      }
+      if (covered > bestCoverage) {
+        bestCoverage = covered;
+        bestFace = faceIndex;
+      }
+    }
+    return bestFace;
   }
 
-  std::vector<std::uint32_t> decodeLine(std::string_view line) const { return decodeUtf8(line); }
-
-  ShapedLine shapeBuiltin(std::string_view line) const {
-    ShapedLine shaped;
-    const auto codepoints = decodeLine(line);
-    shaped.glyphs.reserve(codepoints.size());
-    for (const std::uint32_t codepoint : codepoints) {
-      const std::uint32_t glyphId =
-          codepoint >= kBuiltinFirst && codepoint <= kBuiltinLast ? codepoint : '?';
-      shaped.glyphs.push_back({glyphId, shaped.width, 0.0f});
-      shaped.width += 8.0f;
-    }
-    return shaped;
-  }
-
-  ShapedLine shapeFreeType(std::string_view line) const {
+  ShapedLine shapeLine(std::string_view line) const {
     ShapedLine shaped;
     if (line.empty()) {
       return shaped;
@@ -267,184 +419,119 @@ struct Font::Impl final {
       throw std::length_error("font text line is too long to shape");
     }
 
-    const auto codepoints = decodeLine(line);
-    std::vector<hb_script_t> scripts;
-    scripts.reserve(codepoints.size());
+    const std::vector<std::uint32_t> codepoints = decodeUtf8(line);
     hb_unicode_funcs_t* unicode = hb_unicode_funcs_get_default();
-    for (const std::uint32_t codepoint : codepoints) {
-      scripts.push_back(hb_unicode_script(unicode, codepoint));
+    std::vector<Cluster> clusters;
+    clusters.reserve(codepoints.size());
+    for (std::size_t first = 0; first < codepoints.size();) {
+      std::size_t last = first + 1;
+      while (last < codepoints.size()) {
+        const std::uint32_t previous = codepoints[last - 1];
+        const std::uint32_t current = codepoints[last];
+        if (!isMark(current) && !isVariationSelector(current) && !isJoiner(current) &&
+            !isJoiner(previous)) {
+          break;
+        }
+        ++last;
+      }
+
+      hb_script_t script = HB_SCRIPT_UNKNOWN;
+      for (std::size_t i = first; i < last; ++i) {
+        const hb_script_t candidate = hb_unicode_script(unicode, codepoints[i]);
+        if (!isNeutralScript(candidate)) {
+          script = candidate;
+          break;
+        }
+      }
+      clusters.push_back({first, last, script, selectFace(codepoints, first, last)});
+      first = last;
     }
-    for (std::size_t i = 0; i < scripts.size(); ++i) {
-      if (!isNeutralScript(scripts[i])) {
+
+    for (std::size_t i = 0; i < clusters.size(); ++i) {
+      if (!isNeutralScript(clusters[i].script)) {
         continue;
       }
       hb_script_t inherited = HB_SCRIPT_UNKNOWN;
       for (std::size_t j = i; j > 0; --j) {
-        if (!isNeutralScript(scripts[j - 1])) {
-          inherited = scripts[j - 1];
+        if (!isNeutralScript(clusters[j - 1].script)) {
+          inherited = clusters[j - 1].script;
           break;
         }
       }
       if (isNeutralScript(inherited)) {
-        for (std::size_t j = i + 1; j < scripts.size(); ++j) {
-          if (!isNeutralScript(scripts[j])) {
-            inherited = scripts[j];
+        for (std::size_t j = i + 1; j < clusters.size(); ++j) {
+          if (!isNeutralScript(clusters[j].script)) {
+            inherited = clusters[j].script;
             break;
           }
         }
       }
-      scripts[i] = isNeutralScript(inherited) ? HB_SCRIPT_LATIN : inherited;
+      clusters[i].script = isNeutralScript(inherited) ? HB_SCRIPT_LATIN : inherited;
     }
 
-    std::size_t first = 0;
     float linePen = 0.0f;
-    while (first < codepoints.size()) {
-      std::size_t last = first + 1;
-      while (last < codepoints.size() && scripts[last] == scripts[first]) {
-        ++last;
+    for (std::size_t firstCluster = 0; firstCluster < clusters.size();) {
+      std::size_t lastCluster = firstCluster + 1;
+      while (lastCluster < clusters.size() && clusters[lastCluster].script == clusters[firstCluster].script &&
+             clusters[lastCluster].face == clusters[firstCluster].face) {
+        ++lastCluster;
       }
-      std::unique_ptr<hb_buffer_t, decltype(&hb_buffer_destroy)> buffer{hb_buffer_create(), &hb_buffer_destroy};
-      if (!buffer) {
-        throw std::runtime_error("HarfBuzz could not allocate a shaping buffer");
-      }
-      hb_buffer_set_cluster_level(buffer.get(), HB_BUFFER_CLUSTER_LEVEL_MONOTONE_CHARACTERS);
-      hb_buffer_add_codepoints(buffer.get(), codepoints.data(), static_cast<int>(codepoints.size()),
-                               static_cast<unsigned int>(first), static_cast<int>(last - first));
-      hb_buffer_set_script(buffer.get(), scripts[first]);
-      hb_buffer_set_language(buffer.get(), hb_language_get_default());
-      hb_buffer_set_direction(buffer.get(), hb_script_get_horizontal_direction(scripts[first]));
-      hb_shape(harfBuzzFont, buffer.get(), nullptr, 0);
+      const std::size_t first = clusters[firstCluster].first;
+      const std::size_t last = clusters[lastCluster - 1].last;
+      const std::size_t faceIndex = clusters[firstCluster].face;
+      Face& face = *faces[faceIndex];
+      if (!face.harfBuzzFont) {
+        for (std::size_t i = first; i < last; ++i) {
+          const std::uint32_t cp = codepoints[i];
+          if (isFormat(cp) || isVariationSelector(cp)) {
+            continue;
+          }
+          const std::uint32_t glyphId = face.hasCodepoint(cp) ? cp : static_cast<std::uint32_t>('?');
+          shaped.glyphs.push_back({faceIndex, glyphId, linePen, 0.0f});
+          linePen += 8.0f;
+        }
+      } else {
+        std::unique_ptr<hb_buffer_t, decltype(&hb_buffer_destroy)> buffer{hb_buffer_create(), &hb_buffer_destroy};
+        if (!buffer) {
+          throw std::runtime_error("HarfBuzz could not allocate a shaping buffer");
+        }
+        hb_buffer_set_cluster_level(buffer.get(), HB_BUFFER_CLUSTER_LEVEL_MONOTONE_CHARACTERS);
+        hb_buffer_add_codepoints(buffer.get(), codepoints.data(), static_cast<int>(codepoints.size()),
+                                 static_cast<unsigned int>(first), static_cast<int>(last - first));
+        hb_buffer_set_script(buffer.get(), clusters[firstCluster].script);
+        hb_buffer_set_language(buffer.get(), hb_language_get_default());
+        hb_buffer_set_direction(buffer.get(), hb_script_get_horizontal_direction(clusters[firstCluster].script));
+        hb_shape(face.harfBuzzFont, buffer.get(), nullptr, 0);
 
-      unsigned int glyphCount = 0;
-      const hb_glyph_info_t* infos = hb_buffer_get_glyph_infos(buffer.get(), &glyphCount);
-      const hb_glyph_position_t* positions = hb_buffer_get_glyph_positions(buffer.get(), &glyphCount);
-      float runAdvance = 0.0f;
-      for (unsigned int i = 0; i < glyphCount; ++i) {
-        runAdvance += static_cast<float>(positions[i].x_advance) / 64.0f;
+        unsigned int glyphCount = 0;
+        const hb_glyph_info_t* infos = hb_buffer_get_glyph_infos(buffer.get(), &glyphCount);
+        const hb_glyph_position_t* positions = hb_buffer_get_glyph_positions(buffer.get(), &glyphCount);
+        float runAdvance = 0.0f;
+        for (unsigned int i = 0; i < glyphCount; ++i) {
+          runAdvance += static_cast<float>(positions[i].x_advance) / 64.0f;
+        }
+        const bool rightToLeft = hb_buffer_get_direction(buffer.get()) == HB_DIRECTION_RTL;
+        float runPen = 0.0f;
+        const float runOffset = rightToLeft && runAdvance < 0.0f ? -runAdvance : 0.0f;
+        const float runOrigin = linePen;
+        for (unsigned int i = 0; i < glyphCount; ++i) {
+          const hb_glyph_position_t& position = positions[i];
+          shaped.glyphs.push_back({faceIndex, infos[i].codepoint,
+                                   runOrigin + runOffset + runPen + static_cast<float>(position.x_offset) / 64.0f,
+                                   static_cast<float>(position.y_offset) / 64.0f});
+          runPen += static_cast<float>(position.x_advance) / 64.0f;
+        }
+        linePen += std::abs(runAdvance);
       }
-      const bool rightToLeft = hb_buffer_get_direction(buffer.get()) == HB_DIRECTION_RTL;
-      float runPen = 0.0f;
-      const float runOffset = rightToLeft && runAdvance < 0.0f ? -runAdvance : 0.0f;
-      const float runOrigin = linePen;
-      for (unsigned int i = 0; i < glyphCount; ++i) {
-        const hb_glyph_position_t& position = positions[i];
-        shaped.glyphs.push_back(
-            {infos[i].codepoint,
-             runOrigin + runOffset + runPen + static_cast<float>(position.x_offset) / 64.0f,
-             static_cast<float>(position.y_offset) / 64.0f});
-        runPen += static_cast<float>(position.x_advance) / 64.0f;
-      }
-      linePen += std::abs(runAdvance);
-      first = last;
+      firstCluster = lastCluster;
     }
     shaped.width = linePen;
     return shaped;
   }
 
-  ShapedLine shapeLine(std::string_view line) const {
-    return harfBuzzFont ? shapeFreeType(line) : shapeBuiltin(line);
-  }
-
-  Texture& newAtlasPage() {
-    const core::Extent2D extent{kAtlasExtent, kAtlasExtent};
-    const std::vector<graphics::Pixel> pixels(static_cast<std::size_t>(extent.width) * extent.height,
-                                              graphics::Pixel{255, 255, 255, 0});
-    AtlasPage page;
-    page.texture = std::make_unique<Texture>(*device, extent, pixels, TextureFilter::Linear);
-    page.cursorX = 1;
-    page.cursorY = 1;
-    pages.push_back(std::move(page));
-    return *pages.back().texture;
-  }
-
-  Glyph rasterize(std::uint32_t glyphId) {
-    if (FT_Load_Glyph(face, static_cast<FT_UInt>(glyphId), FT_LOAD_DEFAULT | FT_LOAD_COLOR) != 0) {
-      throw std::runtime_error("FreeType could not load a shaped glyph");
-    }
-    if (FT_Render_Glyph(face->glyph, FT_RENDER_MODE_NORMAL) != 0) {
-      throw std::runtime_error("FreeType could not rasterize a shaped glyph");
-    }
-    const FT_Bitmap& bitmap = face->glyph->bitmap;
-    const std::uint32_t width = bitmap.width;
-    const std::uint32_t height = bitmap.rows;
-    Glyph glyph{nullptr, {}, width, height, face->glyph->bitmap_left, face->glyph->bitmap_top};
-    if (width == 0 || height == 0) {
-      return glyph;
-    }
-    if (width + 2U >= kAtlasExtent || height + 2U >= kAtlasExtent) {
-      throw std::runtime_error("font glyph is too large for the glyph atlas");
-    }
-
-    std::vector<graphics::Pixel> pixels(static_cast<std::size_t>(width) * height,
-                                        graphics::Pixel{255, 255, 255, 0});
-    const int pitch = bitmap.pitch;
-    const std::size_t rowPitch = static_cast<std::size_t>(pitch < 0 ? -pitch : pitch);
-    for (std::uint32_t y = 0; y < height; ++y) {
-      const std::uint8_t* row = bitmap.buffer + (pitch >= 0 ? static_cast<std::size_t>(y) * rowPitch
-                                                            : static_cast<std::size_t>(height - 1U - y) * rowPitch);
-      for (std::uint32_t x = 0; x < width; ++x) {
-        std::uint8_t coverage = 0;
-        switch (bitmap.pixel_mode) {
-          case FT_PIXEL_MODE_GRAY:
-            coverage = row[x];
-            if (bitmap.num_grays > 1 && bitmap.num_grays != 256) {
-              coverage = static_cast<std::uint8_t>(static_cast<unsigned int>(coverage) * 255U /
-                                                   static_cast<unsigned int>(bitmap.num_grays - 1));
-            }
-            break;
-          case FT_PIXEL_MODE_MONO:
-            coverage = (row[x >> 3U] & (0x80U >> (x & 7U))) != 0 ? 255 : 0;
-            break;
-          case FT_PIXEL_MODE_BGRA:
-            coverage = row[static_cast<std::size_t>(x) * 4U + 3U];
-            break;
-          default:
-            throw std::runtime_error("FreeType returned an unsupported glyph bitmap format");
-        }
-        pixels[static_cast<std::size_t>(y) * width + x].a = coverage;
-      }
-    }
-
-    AtlasPage* page = pages.empty() ? nullptr : &pages.back();
-    const std::uint32_t paddedWidth = width + 2U;
-    const std::uint32_t paddedHeight = height + 2U;
-    if (page && page->cursorX + paddedWidth > kAtlasExtent) {
-      page->cursorX = 1;
-      page->cursorY += page->rowHeight;
-      page->rowHeight = 0;
-    }
-    if (!page || page->cursorY + paddedHeight > kAtlasExtent) {
-      newAtlasPage();
-      page = &pages.back();
-    }
-    const std::uint32_t x = page->cursorX + 1U;
-    const std::uint32_t y = page->cursorY + 1U;
-    glyph.texture = page->texture.get();
-    glyph.source = {static_cast<float>(x), static_cast<float>(y), static_cast<float>(width),
-                    static_cast<float>(height)};
-    page->cursorX += paddedWidth;
-    page->rowHeight = std::max(page->rowHeight, paddedHeight);
-    page->texture->queueAtlasRegion({x, y}, {width, height}, pixels);
-    return glyph;
-  }
-
-  Glyph& glyph(std::uint32_t glyphId) {
-    auto it = glyphs.find(glyphId);
-    if (it == glyphs.end()) {
-      Glyph glyphInfo = harfBuzzFont ? rasterize(glyphId) : glyphs.at('?');
-      it = glyphs.emplace(glyphId, glyphInfo).first;
-    }
-    return it->second;
-  }
-
   graphics::Device* device;
-  FT_Library library = nullptr;
-  FT_Face face = nullptr;
-  hb_font_t* harfBuzzFont = nullptr;
-  float ascender = 0.0f;
-  float lineHeightPixels = 0.0f;
-  std::unordered_map<std::uint32_t, Glyph> glyphs;
-  std::vector<AtlasPage> pages;
+  float pixelHeight = 0.0f;
+  std::vector<std::unique_ptr<Face>> faces;
 };
 
 Font::Font(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
@@ -454,14 +541,34 @@ Font& Font::operator=(Font&&) noexcept = default;
 
 Font Font::builtin(graphics::Device& device) {
   auto impl = std::make_unique<Impl>(device);
-  impl->initializeBuiltin();
+  impl->pixelHeight = 8.0f;
+  auto face = std::make_unique<Impl::Face>();
+  face->initializeBuiltin(device);
+  impl->faces.push_back(std::move(face));
   return Font(std::move(impl));
 }
 
-Font Font::load(graphics::Device& device, const std::filesystem::path& path, float pixelHeight) {
+Font Font::load(graphics::Device& device, const std::filesystem::path& path, float pixelHeight,
+                long collectionIndex) {
+  validatePixelHeight(pixelHeight);
+  if (pixelHeight > static_cast<float>(std::numeric_limits<FT_UInt>::max())) {
+    throw std::invalid_argument("font pixel height is too large");
+  }
   auto impl = std::make_unique<Impl>(device);
-  impl->initializeFace(path, pixelHeight);
+  impl->pixelHeight = pixelHeight;
+  auto face = std::make_unique<Impl::Face>();
+  face->initializeFreeType(path, pixelHeight, collectionIndex);
+  impl->faces.push_back(std::move(face));
   return Font(std::move(impl));
+}
+
+void Font::addFallback(const std::filesystem::path& path, long collectionIndex) {
+  if (!impl_) {
+    throw std::logic_error("cannot add a fallback to a moved-from font");
+  }
+  auto fallback = std::make_unique<Impl::Face>();
+  fallback->initializeFreeType(path, impl_->pixelHeight, collectionIndex);
+  impl_->faces.push_back(std::move(fallback));
 }
 
 glm::vec2 Font::measureText(std::string_view utf8, float scale) const {
@@ -486,19 +593,24 @@ glm::vec2 Font::measureText(std::string_view utf8, float scale) const {
   }
   maxWidth = std::max(maxWidth, impl_->shapeLine(utf8.substr(lineStart)).width);
   ++lineCount;
-  return {maxWidth * scale, static_cast<float>(lineCount) * impl_->lineHeightPixels * scale};
+  return {maxWidth * scale,
+          static_cast<float>(lineCount) * impl_->faces.front()->lineHeightPixels * scale};
 }
 
-float Font::lineHeight() const noexcept { return impl_ ? impl_->lineHeightPixels : 0.0f; }
+float Font::lineHeight() const noexcept {
+  return impl_ ? impl_->faces.front()->lineHeightPixels : 0.0f;
+}
 
 bool Font::hasGlyph(char32_t codepoint) const noexcept {
   if (!impl_ || codepoint > 0x10FFFF || (codepoint >= 0xD800 && codepoint <= 0xDFFF)) {
     return false;
   }
-  if (!impl_->face) {
-    return codepoint >= kBuiltinFirst && codepoint <= kBuiltinLast;
+  for (const auto& face : impl_->faces) {
+    if (face->hasCodepoint(static_cast<std::uint32_t>(codepoint))) {
+      return true;
+    }
   }
-  return FT_Get_Char_Index(impl_->face, static_cast<FT_ULong>(codepoint)) != 0;
+  return false;
 }
 
 void SpriteBatch::drawText(Font& font, std::string_view utf8, glm::vec2 position, float scale, Color tint) {
@@ -507,7 +619,7 @@ void SpriteBatch::drawText(Font& font, std::string_view utf8, glm::vec2 position
   }
   validateScale(scale);
 
-  const float baselineOffset = font.impl_->ascender * scale;
+  const float baselineOffset = font.impl_->faces.front()->ascender * scale;
   float lineOffset = 0.0f;
   std::size_t lineStart = 0;
   for (std::size_t i = 0; i <= utf8.size(); ++i) {
@@ -516,7 +628,8 @@ void SpriteBatch::drawText(Font& font, std::string_view utf8, glm::vec2 position
     }
     const ShapedLine line = font.impl_->shapeLine(utf8.substr(lineStart, i - lineStart));
     for (const ShapeGlyph& shapedGlyph : line.glyphs) {
-      Glyph& glyph = font.impl_->glyph(shapedGlyph.id);
+      auto& face = *font.impl_->faces[shapedGlyph.face];
+      Glyph& glyph = face.glyph(*font.impl_->device, shapedGlyph.id);
       if (!glyph.texture || glyph.width == 0 || glyph.height == 0) {
         continue;
       }
@@ -527,7 +640,7 @@ void SpriteBatch::drawText(Font& font, std::string_view utf8, glm::vec2 position
            {x, y, static_cast<float>(glyph.width) * scale, static_cast<float>(glyph.height) * scale},
            glyph.source, tint);
     }
-    lineOffset += font.impl_->lineHeightPixels * scale;
+    lineOffset += font.impl_->faces.front()->lineHeightPixels * scale;
     if (i == utf8.size()) {
       break;
     }

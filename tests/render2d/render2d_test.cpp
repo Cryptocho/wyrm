@@ -435,7 +435,66 @@ int main(int argc, char** argv) {
     require(hasChangedPixel(builtinPixels, extent, {3, 3, 94, 18}, textBackground),
             "built-in bitmap font must render printable ASCII");
 
+    const std::string asciiWithZeroWidthSpace = std::string("A") + "\xE2\x80\x8B";
+    requireNear(builtin.measureText(asciiWithZeroWidthSpace).x, builtin.measureText("A").x, 0.001f,
+                "a zero-width format control must not add a built-in replacement glyph or advance");
+    device.clear(textBackground);
+    batch.begin();
+    batch.drawText(builtin, "A", {4, 42}, 1.0f, {1, 1, 1, 1});
+    batch.flush();
+    const auto asciiPixels = device.pixels();
+    const std::vector<Pixel> asciiFrame(asciiPixels.begin(), asciiPixels.end());
+    device.clear(textBackground);
+    batch.begin();
+    batch.drawText(builtin, asciiWithZeroWidthSpace, {4, 42}, 1.0f, {1, 1, 1, 1});
+    batch.flush();
+    const auto formatPixels = device.pixels();
+    std::size_t formatControlDifferences = 0;
+    for (std::size_t i = 0; i < formatPixels.size(); ++i) {
+      formatControlDifferences += asciiFrame[i] != formatPixels[i] ? 1U : 0U;
+    }
+    require(formatControlDifferences == 0,
+            "a zero-width format control must not draw a visible built-in replacement glyph");
+
     if (fontPath) {
+      auto builtinWithCjkFallback = wyrm::render2d::Font::builtin(device);
+      require(!builtinWithCjkFallback.hasGlyph(U'中'),
+              "the built-in face must not claim a CJK glyph before fallback is added");
+      builtinWithCjkFallback.addFallback(*fontPath);
+      if (builtinWithCjkFallback.hasGlyph(U'中') && builtinWithCjkFallback.hasGlyph(U'文')) {
+        auto builtinWithoutFallback = wyrm::render2d::Font::builtin(device);
+        device.clear(textBackground);
+        batch.begin();
+        batch.drawText(builtinWithoutFallback, "中", {4, 42}, 1.0f, {1, 1, 1, 1});
+        batch.flush();
+        const auto missingGlyphPixels = device.pixels();
+        const std::vector<Pixel> missingGlyphFrame(missingGlyphPixels.begin(), missingGlyphPixels.end());
+
+        device.clear(textBackground);
+        batch.begin();
+        batch.drawText(builtinWithCjkFallback, "中", {4, 42}, 1.0f, {1, 1, 1, 1});
+        batch.flush();
+        const auto fallbackGlyphPixels = device.pixels();
+        std::size_t fallbackGlyphDifferences = 0;
+        for (std::uint32_t y = 40; y < 54; ++y) {
+          for (std::uint32_t x = 2; x < 22; ++x) {
+            fallbackGlyphDifferences += pixelAt(missingGlyphFrame, extent, x, y) !=
+                                                pixelAt(fallbackGlyphPixels, extent, x, y)
+                                            ? 1U
+                                            : 0U;
+          }
+        }
+        require(fallbackGlyphDifferences > 0,
+                "a CJK fallback face must render its glyph instead of the built-in missing-glyph marker");
+        const auto mixedFallbackSize = builtinWithCjkFallback.measureText("A中");
+        require(mixedFallbackSize.x > 0.0f && mixedFallbackSize.y > 0.0f,
+                "mixed built-in and CJK fallback text must have consistent shaped measurements");
+        const std::string mixedWithZeroWidthSpace = std::string("A") + "\xE2\x80\x8B" + "中";
+        requireNear(builtinWithCjkFallback.measureText(mixedWithZeroWidthSpace).x,
+                    mixedFallbackSize.x, 0.001f,
+                    "a format control must not merge adjacent primary and CJK fallback clusters");
+      }
+
       // CJK coverage is conditional because configured fallback faces may only support
       // Latin; texture, primitive, and embedded-font coverage above needs no font file.
       auto freetypeFont = wyrm::render2d::Font::load(device, *fontPath, 22.0f);

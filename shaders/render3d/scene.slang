@@ -110,8 +110,7 @@ TransformedVertex transformVertex(FrameData frame, ObjectData object, VertexInpu
 float materialAlpha(FrameData frame, ObjectData object, float2 texCoord) {
     float alpha = object.baseColor.a;
     if (object.textureIds.x != 0xffffffffu) {
-        alpha *= kTextures2D[NonUniformResourceIndex(object.textureIds.x)].Sample(
-            kSamplers[NonUniformResourceIndex(frame.linearSampler)], texCoord).a;
+        alpha *= sampleMaterialTexture(frame, object.textureIds.x, texCoord).a;
     }
     return alpha;
 }
@@ -140,8 +139,7 @@ VertexOutput scene_vertex(VertexInput input) {
 
 float3 applyNormalMap(FrameData frame, ObjectData object, VertexOutput input, float3 geometricNormal) {
     if (object.textureIds.z == 0xffffffffu) return geometricNormal;
-    float3 tangentNormal = kTextures2D[NonUniformResourceIndex(object.textureIds.z)].Sample(
-        kSamplers[NonUniformResourceIndex(frame.linearSampler)], input.texCoord).xyz * 2.0 - 1.0;
+    float3 tangentNormal = sampleMaterialTexture(frame, object.textureIds.z, input.texCoord).xyz * 2.0 - 1.0;
     tangentNormal.xy *= object.materialFactors.z;
     tangentNormal = normalize(tangentNormal);
 
@@ -224,8 +222,7 @@ float4 scene_fragment(VertexOutput input, bool frontFace : SV_IsFrontFace) : SV_
     ObjectData object = *pc.object;
     float4 base = object.baseColor;
     if (object.textureIds.x != 0xffffffffu) {
-        base *= kTextures2D[NonUniformResourceIndex(object.textureIds.x)].Sample(
-            kSamplers[NonUniformResourceIndex(frame.linearSampler)], input.texCoord);
+        base *= sampleMaterialTexture(frame, object.textureIds.x, input.texCoord);
     }
     uint alphaMode = materialAlphaMode(object);
     if (alphaMode == 1u && base.a < object.emissive.w) discard;
@@ -233,8 +230,7 @@ float4 scene_fragment(VertexOutput input, bool frontFace : SV_IsFrontFace) : SV_
     float metallic = saturate(object.materialFactors.x);
     float roughness = clamp(object.materialFactors.y, 0.045, 1.0);
     if (object.textureIds.y != 0xffffffffu) {
-        float4 mr = kTextures2D[NonUniformResourceIndex(object.textureIds.y)].Sample(
-            kSamplers[NonUniformResourceIndex(frame.linearSampler)], input.texCoord);
+        float4 mr = sampleMaterialTexture(frame, object.textureIds.y, input.texCoord);
         roughness = clamp(roughness * mr.g, 0.045, 1.0);
         metallic = saturate(metallic * mr.b);
     }
@@ -268,8 +264,7 @@ float4 scene_fragment(VertexOutput input, bool frontFace : SV_IsFrontFace) : SV_
     float globalAo = sampleFullResolutionAo(frame, input.position.xy);
     float materialAo = 1.0;
     if (object.extraTextureIds.x != 0xffffffffu) {
-        float mapAo = kTextures2D[NonUniformResourceIndex(object.extraTextureIds.x)].Sample(
-            kSamplers[NonUniformResourceIndex(frame.linearSampler)], input.texCoord).r;
+        float mapAo = sampleMaterialTexture(frame, object.extraTextureIds.x, input.texCoord).r;
         materialAo = lerp(1.0, saturate(mapAo), saturate(object.materialFactors.w));
     }
     float3 indirectLighting = evaluateIndirectIbl(frame, normal, viewDirection, albedo, metallic, roughness);
@@ -278,8 +273,7 @@ float4 scene_fragment(VertexOutput input, bool frontFace : SV_IsFrontFace) : SV_
 
     float3 emission = max(object.emissive.rgb, 0.0);
     if (object.textureIds.w != 0xffffffffu) {
-        emission *= kTextures2D[NonUniformResourceIndex(object.textureIds.w)].Sample(
-            kSamplers[NonUniformResourceIndex(frame.linearSampler)], input.texCoord).rgb;
+        emission *= sampleMaterialTexture(frame, object.textureIds.w, input.texCoord).rgb;
     }
     float3 color = directLighting + indirectLighting + emission + pointGlow(frame, input.worldPosition);
     if (frame.renderFlags.z != 0) {
@@ -324,8 +318,7 @@ float4 prepass_fragment(PrepassOutput input, bool frontFace : SV_IsFrontFace) : 
     if (discardMaterial(frame, object, input.texCoord)) discard;
     float roughness = clamp(object.materialFactors.y, 0.045, 1.0);
     if (object.textureIds.y != 0xffffffffu) {
-        float4 mr = kTextures2D[NonUniformResourceIndex(object.textureIds.y)].Sample(
-            kSamplers[NonUniformResourceIndex(frame.linearSampler)], input.texCoord);
+        float4 mr = sampleMaterialTexture(frame, object.textureIds.y, input.texCoord);
         roughness = clamp(roughness * mr.g, 0.045, 1.0);
     }
     VertexOutput surface;

@@ -1,5 +1,6 @@
 #include <wyrm/audio.hpp>
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -122,6 +123,7 @@ void testHeadlessPlayback() {
                device.isPlaying(third),
            "voice limit did not steal the oldest voice");
     device.setListener({0.0f, 0.0f, 0.0f});
+    device.setPosition(third, {3.0f, 0.0f, 0.0f});
     device.update(0.02);
     expect(device.isPlaying(third),
            "headless simulation advanced an active sound too early");
@@ -181,6 +183,58 @@ void testHeadlessPlayback() {
 
     device.stopAll();
     expect(!device.isPlaying(right), "stopAll left a sound voice playing");
+
+    const auto staleVoice = device.play(sound);
+    const auto retainedVoice = device.play(sound);
+    const auto currentVoice = device.play(sound);
+    expect(staleVoice != currentVoice && !device.isPlaying(staleVoice) &&
+               device.isPlaying(retainedVoice) &&
+               device.isPlaying(currentVoice),
+           "voice stealing reused an earlier voice identifier");
+    device.setPosition(staleVoice, {1.0f, 0.0f, 0.0f});
+    device.setPosition(currentVoice, {2.0f, 0.0f, 0.0f});
+    expect(device.isPlaying(currentVoice),
+           "moving a stale voice identifier affected a current voice");
+
+    AudioStream stream(device, 48'000, 2, 4);
+    expect(stream.isPlaying(), "PCM stream did not start");
+    stream.setPosition({1.0f, 0.0f, 0.0f});
+    const std::array<float, 10> pcm = {
+        0.1f, -0.1f, 0.2f, -0.2f, 0.3f,
+        -0.3f, 0.4f, -0.4f, 0.5f, -0.5f};
+    expect(stream.write(pcm) == 4 && stream.write(pcm) == 0,
+           "PCM stream did not enforce its bounded frame capacity");
+    bool partialFrameWasRejected = false;
+    try {
+      const std::array<float, 3> partialFrame = {0.1f, -0.1f, 0.2f};
+      (void)stream.write(partialFrame);
+    } catch (const std::invalid_argument&) {
+      partialFrameWasRejected = true;
+    }
+    expect(partialFrameWasRejected,
+           "PCM stream accepted an incomplete interleaved frame");
+
+    device.update(0.002);
+    expect(stream.isPlaying(),
+           "PCM stream stopped when its input buffer underflowed");
+    expect(stream.write(pcm) == 4,
+           "PCM stream did not accept samples after an underflow");
+    stream.setPosition({2.0f, 0.0f, 0.0f});
+    device.update(0.002);
+    stream.pause();
+    expect(!stream.isPlaying(), "PCM stream pause did not stop playback");
+    stream.play();
+    expect(stream.isPlaying(), "PCM stream could not resume playback");
+
+    AudioStream survivingStream = [&] {
+      AudioDevice temporaryDevice({.headless = true});
+      return AudioStream(temporaryDevice, 48'000, 1, 8);
+    }();
+    survivingStream.setPosition({0.0f, 1.0f, 0.0f});
+    expect(survivingStream.isPlaying(),
+           "PCM stream did not retain its audio device owner");
+    survivingStream.pause();
+    survivingStream.play();
 
     bool missingPathWasReported = false;
     const auto missingPath = fixturePath.string() + ".missing";

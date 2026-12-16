@@ -116,6 +116,19 @@ std::uint32_t decodeUtf8(std::string_view text, std::size_t offset, std::size_t&
   return codepoint;
 }
 
+std::size_t utf8BoundaryAtOrBefore(std::string_view text, std::size_t byteOffset) noexcept {
+  const std::size_t target = std::min(byteOffset, text.size());
+  for (std::size_t offset = 0; offset < text.size();) {
+    std::size_t next = offset;
+    decodeUtf8(text, offset, next);
+    if (next >= target) {
+      return next == target ? target : offset;
+    }
+    offset = next > offset ? next : offset + 1;
+  }
+  return text.size();
+}
+
 bool isCjk(std::uint32_t codepoint) noexcept {
   return (codepoint >= 0x2e80 && codepoint <= 0x2fff) || (codepoint >= 0x3000 && codepoint <= 0x30ff) ||
          (codepoint >= 0x31f0 && codepoint <= 0x31ff) || (codepoint >= 0x3400 && codepoint <= 0x9fff) ||
@@ -132,6 +145,37 @@ bool hasCjk(std::string_view text) noexcept {
     offset = next;
   }
   return false;
+}
+
+void appendSingleLine(std::string& destination, std::string_view text) {
+  for (std::size_t offset = 0; offset < text.size();) {
+    std::size_t next = offset;
+    const std::uint32_t codepoint = decodeUtf8(text, offset, next);
+    if (next == offset) {
+      ++offset;
+      continue;
+    }
+    if (codepoint >= 0x20 && codepoint != 0x7f && codepoint != 0x85 && codepoint != 0x2028 &&
+        codepoint != 0x2029) {
+      const std::size_t count = next - offset;
+      destination.append(text.substr(offset, count));
+    }
+    offset = next;
+  }
+}
+
+void eraseLastUtf8Codepoint(std::string& text) noexcept {
+  if (text.empty()) {
+    return;
+  }
+  std::size_t lastStart = 0;
+  for (std::size_t offset = 0; offset < text.size();) {
+    lastStart = offset;
+    std::size_t next = offset;
+    decodeUtf8(text, offset, next);
+    offset = next > offset ? next : offset + 1;
+  }
+  text.erase(lastStart);
 }
 
 bool isClosingPunctuation(std::uint32_t codepoint) noexcept {
@@ -254,7 +298,7 @@ std::string wrapAtGlyphs(std::string_view text, float maxWidth, float scale, con
 }  // namespace
 
 struct Context::Impl final {
-  enum class Kind { Root, Panel, Text, Button, Image };
+  enum class Kind { Root, Panel, Text, Button, TextField, Image };
 
   struct Node final {
     explicit Node(Kind nodeKind, std::string nodeId) : kind(nodeKind), id(std::move(nodeId)) {}
@@ -263,14 +307,23 @@ struct Context::Impl final {
     std::string id;
     std::string text;
     std::string wrappedText;
+    std::string preeditText;
+    std::size_t preeditCaret = 0;
+    std::size_t displayStart = 0;
+    std::size_t displayEnd = 0;
+    std::size_t displayCaret = 0;
     PanelStyle panelStyle{};
     TextStyle textStyle{};
     ButtonStyle buttonStyle{};
+    TextFieldStyle textFieldStyle{};
     ImageStyle imageStyle{};
     render2d::Texture* texture = nullptr;
+    Node* clipOwner = nullptr;
+    render2d::Rect clipRect{};
     std::vector<std::unique_ptr<Node>> children;
     Clay_ElementId clayId{};
     bool hasPublicId = false;
+    bool submitted = false;
     Interaction interaction{};
   };
 
@@ -376,6 +429,7 @@ struct Context::Impl final {
       Clay_TextElementConfig config{};
       config.textColor = clayColor(node.textStyle.color);
       config.fontSize = pixels(std::max(node.textStyle.fontSize, 1.0f));
+      config.userData = node.clipOwner;
       config.textAlignment = node.textStyle.align == Align::Center
                                  ? CLAY_TEXT_ALIGN_CENTER
                                  : node.textStyle.align == Align::End ? CLAY_TEXT_ALIGN_RIGHT : CLAY_TEXT_ALIGN_LEFT;
@@ -398,6 +452,10 @@ struct Context::Impl final {
       case Kind::Button:
         layout = clayLayout(node.buttonStyle.size, node.buttonStyle.padding, 0.0f, Direction::Column,
                             Align::Center, Align::Center);
+        break;
+      case Kind::TextField:
+        layout = clayLayout(node.textFieldStyle.size, node.textFieldStyle.padding, 0.0f, Direction::Column,
+                            Align::Start, Align::Center);
         break;
       case Kind::Image: {
         Size imageSize = node.imageStyle.size;
@@ -432,6 +490,15 @@ struct Context::Impl final {
         if (element.backgroundColor.a <= 0.0f) {
           element.backgroundColor.a = 1.0f;
         }
+        element.userData = &node;
+        element.border = {clayColor(style.borderColor),
+                          {pixels(style.borderWidth.left), pixels(style.borderWidth.right),
+                           pixels(style.borderWidth.top), pixels(style.borderWidth.bottom), 0}};
+        break;
+      }
+      case Kind::TextField: {
+        const auto& style = node.textFieldStyle;
+        element.backgroundColor = clayColor(style.background);
         element.userData = &node;
         element.border = {clayColor(style.borderColor),
                           {pixels(style.borderWidth.left), pixels(style.borderWidth.right),
@@ -474,10 +541,13 @@ struct Context::Impl final {
 
   void gatherNodes(Node& node, std::vector<std::pair<Node*, float>>& nodes, float ancestorWidth) {
     float childWidth = ancestorWidth;
-    if (node.kind == Kind::Root || node.kind == Kind::Panel || node.kind == Kind::Button) {
+    if (node.kind == Kind::Root || node.kind == Kind::Panel || node.kind == Kind::Button ||
+        node.kind == Kind::TextField) {
       const Clay_ElementData data = Clay_GetElementData(node.clayId);
       if (data.found) {
-        const Insets padding = node.kind == Kind::Button ? node.buttonStyle.padding : node.panelStyle.padding;
+        const Insets padding = node.kind == Kind::Button      ? node.buttonStyle.padding
+                               : node.kind == Kind::TextField ? node.textFieldStyle.padding
+                                                             : node.panelStyle.padding;
         childWidth = std::min(childWidth, std::max(data.boundingBox.width - padding.left - padding.right, 0.0f));
       }
     }
@@ -490,8 +560,14 @@ struct Context::Impl final {
   }
 
   void gatherResults(Node& node) {
+    const Clay_ElementData data =
+        node.kind == Kind::TextField || (node.kind != Kind::Text && node.kind != Kind::Root && node.hasPublicId)
+            ? Clay_GetElementData(node.clayId)
+            : Clay_ElementData{};
+    if (node.kind == Kind::TextField && data.found) {
+      node.clipRect = {data.boundingBox.x, data.boundingBox.y, data.boundingBox.width, data.boundingBox.height};
+    }
     if (node.kind != Kind::Text && node.kind != Kind::Root && node.hasPublicId) {
-      const Clay_ElementData data = Clay_GetElementData(node.clayId);
       Result result{};
       result.id = node.id;
       result.clayId = node.clayId.id;
@@ -506,6 +582,95 @@ struct Context::Impl final {
     for (auto& child : node.children) {
       gatherResults(*child);
     }
+  }
+
+  bool updateTextFieldDisplays() {
+    bool changed = false;
+    for (const auto& result : results) {
+      Node* const node = result.node;
+      if (node == nullptr || node->kind != Kind::TextField || node->children.empty()) {
+        continue;
+      }
+      const bool focused = node->id == focusedFieldId;
+      std::string visible = node->text;
+      node->displayStart = 0;
+      node->displayEnd = node->text.size();
+      node->displayCaret = node->text.size();
+      if (focused) {
+        const std::string fullText = node->text + node->preeditText;
+        const std::size_t caret = utf8BoundaryAtOrBefore(fullText, node->text.size() + node->preeditCaret);
+        std::size_t start = 0;
+        std::size_t end = fullText.size();
+        const Clay_ElementData fieldData = Clay_GetElementData(node->clayId);
+        if (node->textFieldStyle.size.width.sizing != Sizing::Fit && fieldData.found) {
+          const float availableWidth = std::max(
+              fieldData.boundingBox.width - node->textFieldStyle.padding.left - node->textFieldStyle.padding.right,
+              0.0f);
+          const float fontSize = static_cast<float>(pixels(std::max(node->textFieldStyle.fontSize, 1.0f)));
+          const float scale = fontSize / std::max(font.lineHeight(), 1.0f);
+          std::vector<std::size_t> boundaries{0};
+          for (std::size_t offset = 0; offset < fullText.size();) {
+            std::size_t next = offset;
+            decodeUtf8(fullText, offset, next);
+            offset = next > offset ? next : offset + 1;
+            boundaries.push_back(offset);
+          }
+          const auto caretBoundary = std::lower_bound(boundaries.begin(), boundaries.end(), caret);
+          const std::size_t caretIndex = static_cast<std::size_t>(caretBoundary - boundaries.begin());
+          const auto prefixFits = [&](std::size_t index) {
+            std::string candidate(fullText.substr(boundaries[index], caret - boundaries[index]));
+            candidate.push_back('|');
+            return font.measureText(candidate, scale).x <= availableWidth;
+          };
+          std::size_t startIndex = 0;
+          if (!prefixFits(startIndex)) {
+            std::size_t low = 0;
+            std::size_t high = caretIndex;
+            while (low < high) {
+              const std::size_t middle = low + (high - low) / 2;
+              if (prefixFits(middle)) {
+                high = middle;
+              } else {
+                low = middle + 1;
+              }
+            }
+            startIndex = low;
+          }
+          start = boundaries[startIndex];
+          const std::string prefix(fullText.substr(start, caret - start));
+          const auto suffixFits = [&](std::size_t index) {
+            std::string candidate = prefix + "|";
+            candidate.append(fullText.substr(caret, boundaries[index] - caret));
+            return font.measureText(candidate, scale).x <= availableWidth;
+          };
+          std::size_t low = caretIndex;
+          std::size_t high = boundaries.size() - 1;
+          while (low < high) {
+            const std::size_t middle = low + (high - low + 1) / 2;
+            if (suffixFits(middle)) {
+              low = middle;
+            } else {
+              high = middle - 1;
+            }
+          }
+          end = boundaries[low];
+        }
+        node->displayStart = start;
+        node->displayEnd = end;
+        node->displayCaret = caret;
+        visible = fullText.substr(start, caret - start);
+        visible.push_back('|');
+        visible.append(fullText.substr(caret, end - caret));
+      } else {
+        node->preeditText.clear();
+        node->preeditCaret = 0;
+      }
+      if (node->children.front()->text != visible) {
+        node->children.front()->text = std::move(visible);
+        changed = true;
+      }
+    }
+    return changed;
   }
 
   void drawBorder(render2d::SpriteBatch& batch, const Clay_RenderCommand& command) const {
@@ -556,6 +721,11 @@ struct Context::Impl final {
                 color = clayColor(node->interaction.pressed ? style.pressedBackground
                                                             : node->interaction.hovered ? style.hoverBackground
                                                                                        : style.background);
+              } else if (node->kind == Kind::TextField) {
+                const auto& style = node->textFieldStyle;
+                color = clayColor(node->interaction.focused ? style.focusedBackground
+                                                            : node->interaction.hovered ? style.hoverBackground
+                                                                                       : style.background);
               }
             }
             batch.drawRect(rect, renderColor(color));
@@ -567,10 +737,38 @@ struct Context::Impl final {
         case CLAY_RENDER_COMMAND_TYPE_TEXT: {
           const auto& textData = command->renderData.text;
           const float scale = static_cast<float>(textData.fontSize) / std::max(font.lineHeight(), 1.0f);
+          const auto* clipOwner = static_cast<const Node*>(command->userData);
+          if (clipOwner != nullptr) {
+            batch.pushClipRect(clipOwner->clipRect);
+          }
           batch.drawText(font,
                          std::string_view(textData.stringContents.chars,
                                           static_cast<std::size_t>(textData.stringContents.length)),
                          {box.x, box.y}, scale, renderColor(textData.textColor));
+          if (clipOwner != nullptr && !clipOwner->preeditText.empty()) {
+            const std::string fullText = clipOwner->text + clipOwner->preeditText;
+            const std::size_t compositionStart = std::max(clipOwner->displayStart, clipOwner->text.size());
+            const std::size_t compositionEnd =
+                std::min(clipOwner->displayEnd, clipOwner->text.size() + clipOwner->preeditText.size());
+            if (compositionStart < compositionEnd) {
+              const auto prefix = std::string_view(fullText).substr(clipOwner->displayStart,
+                                                                    compositionStart - clipOwner->displayStart);
+              std::string composition(fullText.substr(compositionStart, compositionEnd - compositionStart));
+              if (clipOwner->displayCaret >= compositionStart && clipOwner->displayCaret <= compositionEnd) {
+                const std::size_t caretInComposition = clipOwner->displayCaret - compositionStart;
+                composition.insert(caretInComposition, "|");
+              }
+              const float underlineX = box.x + font.measureText(prefix, scale).x;
+              const float underlineWidth = font.measureText(composition, scale).x;
+              if (underlineWidth > 0.0f) {
+                batch.drawRect({underlineX, box.y + std::max(box.height - 1.0f, 0.0f), underlineWidth, 1.0f},
+                               renderColor(textData.textColor));
+              }
+            }
+          }
+          if (clipOwner != nullptr) {
+            batch.popClipRect();
+          }
           break;
         }
         case CLAY_RENDER_COMMAND_TYPE_IMAGE: {
@@ -616,8 +814,26 @@ struct Context::Impl final {
   bool inputDown = false;
   bool inputPressed = false;
   bool inputReleased = false;
+  bool inputCancelled = false;
+  bool inputBackspace = false;
+  bool inputEnter = false;
+  bool inputEscape = false;
+  bool inputPaste = false;
+  bool preeditActive = false;
+  bool suppressCompositionKeys = false;
+  bool keyboardCaptureThisStep = false;
+  bool pointerCaptureThisStep = false;
+  bool focusedFieldDeclared = false;
+  std::string inputText;
+  std::string preeditText;
+  std::size_t preeditCaret = 0;
+  std::optional<core::Rect2D> textInputArea;
+  std::string focusedFieldId;
+  std::string originalFieldValue;
+  std::function<std::string()> clipboardReader;
   bool hasLayout = false;
   std::uint32_t capturedId = 0;
+  bool capturedPointerControl = false;
   std::uint32_t nextGeneratedId = 0;
   std::string layoutError;
 
@@ -629,12 +845,38 @@ Context::~Context() = default;
 
 void Context::begin(const core::InputState& input, glm::vec2 viewport, float deltaTime, PanelStyle rootStyle) {
   impl_->setCurrent();
+  const bool previousPreeditActive = impl_->preeditActive;
   impl_->pointer = input.mousePosition();
   impl_->scroll = input.scrollDelta();
   impl_->deltaTime = std::max(deltaTime, 0.0f);
+  impl_->inputCancelled = input.cancelled();
+  impl_->preeditText = input.preeditText();
+  impl_->preeditCaret = input.preeditCaret();
+  impl_->preeditActive = !impl_->preeditText.empty();
+  impl_->suppressCompositionKeys =
+      impl_->preeditActive || (input.preeditChanged() && previousPreeditActive);
   impl_->inputDown = input.mouseDown(core::MouseButton::Left);
   impl_->inputPressed = input.mousePressed(core::MouseButton::Left);
   impl_->inputReleased = input.mouseReleased(core::MouseButton::Left);
+  impl_->inputBackspace = input.keyPressed(core::Key::Backspace);
+  impl_->inputEnter = input.keyPressed(core::Key::Enter);
+  impl_->inputEscape = input.keyPressed(core::Key::Escape);
+  impl_->inputPaste = input.keyPressed(core::Key::V, core::Modifier::Control);
+  impl_->inputText = input.textInput();
+  impl_->keyboardCaptureThisStep = false;
+  impl_->pointerCaptureThisStep = false;
+  impl_->focusedFieldDeclared = false;
+  impl_->textInputArea.reset();
+  if (impl_->inputCancelled) {
+    impl_->capturedId = 0;
+    impl_->capturedPointerControl = false;
+    impl_->focusedFieldId.clear();
+    impl_->originalFieldValue.clear();
+    impl_->preeditText.clear();
+    impl_->preeditCaret = 0;
+    impl_->preeditActive = false;
+    impl_->suppressCompositionKeys = false;
+  }
   Clay_SetLayoutDimensions({std::max(viewport.x, 0.0f), std::max(viewport.y, 0.0f)});
   Clay_SetPointerState({impl_->pointer.x, impl_->pointer.y}, impl_->inputDown);
   Clay_UpdateScrollContainers(false, {impl_->scroll.x, impl_->scroll.y}, impl_->deltaTime);
@@ -689,6 +931,54 @@ void Context::button(std::string_view id, std::string_view label, ButtonStyle st
   labelNode.textStyle.align = Align::Center;
 }
 
+void Context::textField(std::string_view id, std::string& value, TextFieldStyle style) {
+  if (impl_->panelStack.empty()) {
+    throw std::logic_error("ui::Context::begin must precede textField");
+  }
+  Impl::Node& node = impl_->append(*impl_->panelStack.back(), Impl::Kind::TextField, id);
+  node.textFieldStyle = style;
+  node.text = value;
+
+  if (node.hasPublicId && impl_->focusedFieldId == node.id) {
+    impl_->focusedFieldDeclared = true;
+    impl_->keyboardCaptureThisStep = true;
+    node.preeditText = impl_->preeditText;
+    node.preeditCaret = utf8BoundaryAtOrBefore(node.preeditText, impl_->preeditCaret);
+    if (impl_->inputEscape && !impl_->suppressCompositionKeys) {
+      node.text = impl_->originalFieldValue;
+      impl_->focusedFieldId.clear();
+      impl_->originalFieldValue.clear();
+    } else {
+      if (impl_->inputBackspace && !impl_->suppressCompositionKeys) {
+        eraseLastUtf8Codepoint(node.text);
+      }
+      appendSingleLine(node.text, impl_->inputText);
+      if (impl_->inputPaste && impl_->clipboardReader) {
+        appendSingleLine(node.text, impl_->clipboardReader());
+      }
+      if (impl_->inputEnter && !impl_->suppressCompositionKeys) {
+        node.submitted = true;
+        impl_->focusedFieldId.clear();
+        impl_->originalFieldValue.clear();
+      }
+    }
+  }
+  value = node.text;
+
+  Impl::Node& labelNode = impl_->append(node, Impl::Kind::Text, {});
+  labelNode.text = node.text;
+  if (node.hasPublicId && impl_->focusedFieldId == node.id) {
+    const std::size_t caret = node.text.size() + node.preeditCaret;
+    labelNode.text += node.preeditText;
+    labelNode.text.insert(caret, "|");
+  }
+  labelNode.clipOwner = &node;
+  labelNode.textStyle.size = {Axis::grow(), Axis::fit()};
+  labelNode.textStyle.color = style.textColor;
+  labelNode.textStyle.fontSize = style.fontSize;
+  labelNode.textStyle.wrap = false;
+}
+
 void Context::image(std::string_view id, render2d::Texture& texture, ImageStyle style) {
   if (impl_->panelStack.empty()) {
     throw std::logic_error("ui::Context::begin must precede image");
@@ -735,13 +1025,18 @@ void Context::finish() {
   impl_->results.clear();
   impl_->gatherResults(impl_->root);
   std::uint32_t hoveredId = 0;
+  Impl::Node* hoveredNode = nullptr;
   for (const auto& result : impl_->results) {
     if (result.node->interaction.hovered) {
       hoveredId = result.clayId;
+      hoveredNode = result.node;
     }
   }
   const std::uint32_t previousCapturedId = impl_->capturedId;
+  const bool previousCapturedControl = impl_->capturedPointerControl;
   std::uint32_t clickedId = 0;
+  const bool capturedThroughStep =
+      previousCapturedControl && (impl_->inputDown || impl_->inputReleased);
   if (impl_->inputReleased) {
     if (previousCapturedId != 0) {
       for (const auto& result : impl_->results) {
@@ -754,17 +1049,103 @@ void Context::finish() {
       clickedId = hoveredId;
     }
     impl_->capturedId = 0;
+    impl_->capturedPointerControl = false;
   }
   if (impl_->inputPressed && impl_->inputDown) {
     impl_->capturedId = hoveredId;
+    impl_->capturedPointerControl = false;
+    impl_->capturedPointerControl =
+        hoveredNode != nullptr &&
+        (hoveredNode->kind == Impl::Kind::Button || hoveredNode->kind == Impl::Kind::TextField);
+  }
+  if (impl_->inputPressed) {
+    if (hoveredNode != nullptr && hoveredNode->kind == Impl::Kind::TextField) {
+      if (impl_->focusedFieldId != hoveredNode->id) {
+        impl_->focusedFieldId = hoveredNode->id;
+        impl_->originalFieldValue = hoveredNode->text;
+      }
+      hoveredNode->preeditText = impl_->preeditText;
+      hoveredNode->preeditCaret = utf8BoundaryAtOrBefore(hoveredNode->preeditText, impl_->preeditCaret);
+      impl_->focusedFieldDeclared = true;
+      impl_->keyboardCaptureThisStep = true;
+    } else {
+      impl_->focusedFieldId.clear();
+      impl_->originalFieldValue.clear();
+    }
+  }
+  if (!impl_->focusedFieldId.empty() && !impl_->focusedFieldDeclared) {
+    impl_->focusedFieldId.clear();
+    impl_->originalFieldValue.clear();
+  }
+  if (impl_->focusedFieldId.empty()) {
+    impl_->preeditText.clear();
+    impl_->preeditCaret = 0;
+    impl_->preeditActive = false;
+  }
+  if (impl_->updateTextFieldDisplays()) {
+    impl_->buildRoot(hasWrappedText);
+    if (!impl_->layoutError.empty()) {
+      throw std::runtime_error("Clay layout failed: " + impl_->layoutError);
+    }
+    Clay_SetPointerState({impl_->pointer.x, impl_->pointer.y}, impl_->inputDown);
+    impl_->results.clear();
+    impl_->gatherResults(impl_->root);
   }
   for (auto& result : impl_->results) {
     const std::uint32_t id = result.clayId;
     result.node->interaction.pressed = id == impl_->capturedId && impl_->inputDown;
     result.node->interaction.clicked = id == clickedId;
+    result.node->interaction.focused =
+        result.node->kind == Impl::Kind::TextField && result.node->id == impl_->focusedFieldId;
+    result.node->interaction.submitted = result.node->submitted;
+  }
+  const bool clickedControl =
+      std::any_of(impl_->results.begin(), impl_->results.end(), [clickedId](const auto& result) {
+        return result.clayId == clickedId &&
+               (result.node->kind == Impl::Kind::Button || result.node->kind == Impl::Kind::TextField);
+      });
+  impl_->pointerCaptureThisStep =
+      capturedThroughStep || (impl_->capturedPointerControl && impl_->inputDown) || clickedControl;
+  impl_->textInputArea.reset();
+  if (!impl_->focusedFieldId.empty()) {
+    for (const auto& result : impl_->results) {
+      const Impl::Node* const node = result.node;
+      if (node == nullptr || node->kind != Impl::Kind::TextField || node->id != impl_->focusedFieldId ||
+          node->children.empty()) {
+        continue;
+      }
+      const Clay_ElementData textData = Clay_GetElementData(node->children.front()->clayId);
+      if (!textData.found) {
+        break;
+      }
+      const std::string fullText = node->text + node->preeditText;
+      const std::string_view caretPrefix =
+          std::string_view(fullText).substr(node->displayStart, node->displayCaret - node->displayStart);
+      const float fontSize = static_cast<float>(pixels(std::max(node->textFieldStyle.fontSize, 1.0f)));
+      const float scale = fontSize / std::max(impl_->font.lineHeight(), 1.0f);
+      impl_->textInputArea = core::Rect2D{textData.boundingBox.x + impl_->font.measureText(caretPrefix, scale).x,
+                                         textData.boundingBox.y, 1.0f, textData.boundingBox.height};
+      break;
+    }
   }
   impl_->hasLayout = true;
   impl_->panelStack.clear();
+}
+
+void Context::setClipboardReader(std::function<std::string()> reader) {
+  impl_->clipboardReader = std::move(reader);
+}
+
+bool Context::capturesPointer() const noexcept {
+  return impl_->pointerCaptureThisStep;
+}
+
+bool Context::capturesKeyboard() const noexcept {
+  return impl_->keyboardCaptureThisStep;
+}
+
+std::optional<core::Rect2D> Context::textInputArea() const noexcept {
+  return impl_->textInputArea;
 }
 
 Interaction Context::interaction(std::string_view id) const noexcept {

@@ -161,6 +161,94 @@ void testInputState() {
   expect(!input.keyDown(static_cast<Key>(Key::Count)) &&
              !input.mouseDown(static_cast<MouseButton>(MouseButton::Count)),
          "invalid input enum values were accepted");
+
+  InputState chords;
+  chords.setKey(Key::LeftControl, true);
+  chords.setKey(Key::V, true);
+  chords.setKey(Key::LeftControl, false);
+  chords.setKey(Key::V, false);
+  chords.setKey(Key::RightShift, true);
+  chords.setKey(Key::LeftAlt, true);
+  chords.setKey(Key::RightSuper, true);
+  chords.setKey(Key::V, true);
+  chords.setKey(Key::RightShift, false);
+  chords.setKey(Key::LeftAlt, false);
+  chords.setKey(Key::RightSuper, false);
+  chords.setKey(Key::V, false);
+  chords.setKey(Key::V, true, Modifier::Control | Modifier::Alt);
+  chords.setKey(Key::V, false, Modifier::None);
+  chords.beginStep();
+  expect(chords.keyPressed(Key::V) &&
+             chords.keyPressed(Key::V, Modifier::Control) &&
+             chords.keyPressed(Key::V, Modifier::Shift | Modifier::Alt | Modifier::Super) &&
+             chords.keyPressed(Key::V, Modifier::Control | Modifier::Alt) &&
+             !chords.keyPressed(Key::V, Modifier::None) &&
+             !chords.keyPressed(Key::V, Modifier::Alt),
+         "key presses did not preserve exact modifier combinations across same-step taps");
+  chords.beginStep();
+  expect(!chords.keyPressed(Key::V, Modifier::Control) &&
+             !chords.keyPressed(Key::V, Modifier::Shift | Modifier::Alt | Modifier::Super),
+         "modifier-aware key presses repeated on the next step");
+
+  InputState releasedControl;
+  releasedControl.setKey(Key::LeftControl, true);
+  releasedControl.setKey(Key::LeftControl, false);
+  releasedControl.setKey(Key::V, true);
+  releasedControl.beginStep();
+  expect(releasedControl.keyPressed(Key::V, Modifier::None) &&
+             !releasedControl.keyPressed(Key::V, Modifier::Control),
+         "releasing Ctrl before V incorrectly registered Ctrl+V");
+
+  InputState cancelled;
+  cancelled.setKey(Key::A, true);
+  cancelled.setMouseButton(MouseButton::Left, true);
+  cancelled.beginStep();
+  cancelled.addMouseDelta({4.0f, 2.0f});
+  cancelled.pushText("stale");
+  cancelled.cancel();
+  cancelled.setKey(Key::B, true);
+  cancelled.setMouseButton(MouseButton::Right, true);
+  cancelled.addMouseDelta({1.0f, 3.0f});
+  cancelled.pushText("new");
+  cancelled.beginStep();
+  expect(cancelled.cancelled() && !cancelled.keyDown(Key::A) && !cancelled.keyPressed(Key::A) &&
+             !cancelled.keyReleased(Key::A) && !cancelled.mouseDown(MouseButton::Left) &&
+             !cancelled.mousePressed(MouseButton::Left) && cancelled.keyDown(Key::B) &&
+             cancelled.keyPressed(Key::B) && cancelled.mouseDown(MouseButton::Right) &&
+             near(cancelled.mouseDelta(), {1.0f, 3.0f}) && cancelled.textInput() == "new",
+         "cancellation did not clear prior held input while preserving subsequent input");
+  cancelled.beginStep();
+  expect(!cancelled.cancelled() && cancelled.keyDown(Key::B),
+         "cancellation was not delivered for exactly one simulation step");
+  cancelled.cancel();
+  cancelled.reset();
+  cancelled.beginStep();
+  expect(!cancelled.cancelled(), "reset did not clear a queued cancellation");
+
+  InputState composition;
+  composition.setPreedit(U"A你B", 2);
+  expect(composition.preeditText().empty() && !composition.preeditChanged(),
+         "scripted preedit changed before the next simulation step");
+  composition.beginStep();
+  expect(composition.preeditText() == "A\xe4\xbd\xa0" "B" && composition.preeditCaret() == 4 &&
+             composition.preeditChanged(),
+         "preedit text or codepoint-to-UTF-8 caret conversion was incorrect");
+  composition.beginStep();
+  expect(composition.preeditText() == "A\xe4\xbd\xa0" "B" && composition.preeditCaret() == 4 &&
+             !composition.preeditChanged(),
+         "preedit composition did not persist independently of its changed pulse");
+  composition.setPreedit({}, 0);
+  composition.beginStep();
+  expect(composition.preeditText().empty() && composition.preeditCaret() == 0 &&
+             composition.preeditChanged(),
+         "empty preedit update did not clear the composition");
+  composition.setPreedit(U"候補", 2);
+  composition.beginStep();
+  composition.cancel();
+  composition.beginStep();
+  expect(composition.cancelled() && composition.preeditText().empty() &&
+             composition.preeditCaret() == 0 && composition.preeditChanged(),
+         "input cancellation did not clear preedit composition");
 }
 
 }  // namespace

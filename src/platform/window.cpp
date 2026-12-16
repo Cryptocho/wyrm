@@ -3,6 +3,9 @@
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <exception>
@@ -132,11 +135,37 @@ std::optional<core::MouseButton> coreMouseButton(int button) noexcept {
   return std::nullopt;
 }
 
+core::Modifier coreModifiers(int mods) noexcept {
+  core::Modifier result = core::Modifier::None;
+  if ((mods & GLFW_MOD_SHIFT) != 0) result |= core::Modifier::Shift;
+  if ((mods & GLFW_MOD_CONTROL) != 0) result |= core::Modifier::Control;
+  if ((mods & GLFW_MOD_ALT) != 0) result |= core::Modifier::Alt;
+  if ((mods & GLFW_MOD_SUPER) != 0) result |= core::Modifier::Super;
+  return result;
+}
+
 void requireExtent(core::Extent2D extent) {
   if (extent.empty() || extent.width > std::numeric_limits<int>::max() || extent.height > std::numeric_limits<int>::max()) {
     throw std::invalid_argument("window dimensions must be positive and fit in int");
   }
 }
+
+#ifdef GLFW_IME
+int windowCoordinate(float value, float framebufferScale) noexcept {
+  if (!std::isfinite(value) || !std::isfinite(framebufferScale) || framebufferScale <= 0.0f) {
+    return 0;
+  }
+  const double scaled = std::round(static_cast<double>(value) / framebufferScale);
+  return static_cast<int>(std::clamp(scaled,
+                                     static_cast<double>(std::numeric_limits<int>::min()),
+                                     static_cast<double>(std::numeric_limits<int>::max())));
+}
+
+int windowDimension(float value, float framebufferScale) noexcept {
+  const int dimension = windowCoordinate(value, framebufferScale);
+  return value > 0.0f ? std::max(dimension, 1) : 0;
+}
+#endif
 
 }  // namespace
 
@@ -144,6 +173,7 @@ struct Window::Impl final {
   struct KeyChange final {
     core::Key key;
     bool down;
+    core::Modifier modifiers;
   };
   struct ButtonChange final {
     core::MouseButton button;
@@ -154,14 +184,23 @@ struct Window::Impl final {
   bool ownsGlfwLease = false;
   std::vector<KeyChange> pendingKeys;
   std::vector<ButtonChange> pendingButtons;
+  std::optional<core::Rect2D> textInputArea;
   glm::vec2 pendingCursorPosition{0.0f};
   glm::vec2 pendingCursorDelta{0.0f};
   glm::vec2 pendingScrollDelta{0.0f};
   std::u32string pendingText;
+  std::u32string pendingPreedit;
+  std::size_t pendingPreeditCaret = 0;
   std::exception_ptr callbackError;
   bool pendingCursorPositionValid = false;
-  bool resetInputPending = false;
+  bool cancelInputPending = false;
+  bool preeditPending = false;
   bool focused = false;
+  bool textInputAreaConfigured = false;
+  bool textInputAreaNeedsRefresh = false;
+  std::optional<bool> textInputFocused;
+  std::array<int, 4> preeditCursorRectangle{};
+  bool preeditCursorRectangleValid = false;
   glm::vec2 lastCursorPosition{0.0f};
   glm::vec2 lastCursorScale{1.0f};
   bool hasCursorPosition = false;
@@ -172,6 +211,11 @@ struct Window::Impl final {
   static void scrollCallback(GLFWwindow* window, double x, double y);
   static void characterCallback(GLFWwindow* window, unsigned int codepoint);
   static void focusCallback(GLFWwindow* window, int focused);
+#ifdef GLFW_IME
+  static void preeditCallback(GLFWwindow* window, int count, unsigned int* text,
+                              int blockCount, int* blockSizes, int focusedBlock, int caret);
+#endif
+  void synchronizeTextInput() noexcept;
 };
 
 namespace {
@@ -187,13 +231,37 @@ void captureCallbackError(auto& state, Callback&& callback) noexcept {
 
 }  // namespace
 
-void Window::Impl::keyCallback(GLFWwindow* window, int key, int, int action, int) {
+void Window::Impl::synchronizeTextInput() noexcept {
+#ifdef GLFW_IME
+  if (!textInputAreaConfigured) return;
+  const bool shouldFocus = focused && !textInputAreaNeedsRefresh && textInputArea.has_value();
+  const bool focusChanged = !textInputFocused || shouldFocus != *textInputFocused;
+  if (focusChanged) {
+    glfwSetTextInputFocus(window, shouldFocus ? GLFW_TRUE : GLFW_FALSE);
+    textInputFocused = shouldFocus;
+  }
+  if (!shouldFocus) return;
+
+  const auto scale = windowFramebufferScale(window);
+  const auto& area = *textInputArea;
+  const std::array<int, 4> rectangle{
+      windowCoordinate(area.x, scale.x), windowCoordinate(area.y, scale.y),
+      windowDimension(area.width, scale.x), windowDimension(area.height, scale.y)};
+  if (focusChanged || !preeditCursorRectangleValid || rectangle != preeditCursorRectangle) {
+    glfwSetPreeditCursorRectangle(window, rectangle[0], rectangle[1], rectangle[2], rectangle[3]);
+    preeditCursorRectangle = rectangle;
+    preeditCursorRectangleValid = true;
+  }
+#endif
+}
+
+void Window::Impl::keyCallback(GLFWwindow* window, int key, int, int action, int mods) {
   auto* impl = static_cast<Impl*>(glfwGetWindowUserPointer(window));
   if (!impl || (action != GLFW_PRESS && action != GLFW_RELEASE)) return;
   const auto mapped = coreKey(key);
   if (!mapped) return;
   captureCallbackError(*impl, [&] {
-    impl->pendingKeys.push_back({*mapped, action == GLFW_PRESS});
+    impl->pendingKeys.push_back({*mapped, action == GLFW_PRESS, coreModifiers(mods)});
   });
 }
 
@@ -246,17 +314,41 @@ void Window::Impl::focusCallback(GLFWwindow* window, int focused) {
   if (!impl) return;
   impl->focused = focused == GLFW_TRUE;
   impl->hasCursorPosition = false;
-  if (impl->focused) {
-    return;
+  if (!impl->focused) {
+    impl->pendingKeys.clear();
+    impl->pendingButtons.clear();
+    impl->pendingCursorPositionValid = false;
+    impl->pendingCursorDelta = {};
+    impl->pendingScrollDelta = {};
+    impl->pendingText.clear();
+    impl->pendingPreedit.clear();
+    impl->preeditPending = false;
+    impl->cancelInputPending = true;
+    if (impl->textInputAreaConfigured) impl->textInputAreaNeedsRefresh = true;
   }
-  impl->pendingKeys.clear();
-  impl->pendingButtons.clear();
-  impl->pendingCursorPositionValid = false;
-  impl->pendingCursorDelta = {};
-  impl->pendingScrollDelta = {};
-  impl->pendingText.clear();
-  impl->resetInputPending = true;
+  impl->synchronizeTextInput();
 }
+
+#ifdef GLFW_IME
+void Window::Impl::preeditCallback(GLFWwindow* window, int count, unsigned int* text,
+                                   int, int*, int, int caret) {
+  auto* impl = static_cast<Impl*>(glfwGetWindowUserPointer(window));
+  if (!impl || !impl->focused || !impl->textInputArea) return;
+  captureCallbackError(*impl, [&] {
+    impl->preeditPending = false;
+    impl->pendingPreedit.clear();
+    if (text) {
+      for (int index = 0; index < count; ++index) {
+        impl->pendingPreedit.push_back(static_cast<char32_t>(text[index]));
+      }
+    }
+    const auto textCount = impl->pendingPreedit.size();
+    impl->pendingPreeditCaret =
+        caret > 0 ? std::min(static_cast<std::size_t>(caret), textCount) : 0;
+    impl->preeditPending = true;
+  });
+}
+#endif
 
 Window::Window(WindowConfig config) : impl_(std::make_unique<Impl>()) {
   requireExtent(config.extent);
@@ -288,6 +380,9 @@ Window::Window(WindowConfig config) : impl_(std::make_unique<Impl>()) {
   glfwSetScrollCallback(impl_->window, Impl::scrollCallback);
   glfwSetCharCallback(impl_->window, Impl::characterCallback);
   glfwSetWindowFocusCallback(impl_->window, Impl::focusCallback);
+#ifdef GLFW_IME
+  glfwSetPreeditCallback(impl_->window, Impl::preeditCallback);
+#endif
   impl_->focused = glfwGetWindowAttrib(impl_->window, GLFW_FOCUSED) == GLFW_TRUE;
 }
 
@@ -313,11 +408,13 @@ void Window::pollEvents(core::InputState& input) const {
     Impl::cursorPositionCallback(impl_->window, cursorX, cursorY);
   }
 
-  if (impl_->resetInputPending) {
-    input.reset();
-    impl_->resetInputPending = false;
+  if (impl_->cancelInputPending) {
+    input.cancel();
+    impl_->cancelInputPending = false;
   }
-  for (const auto& change : impl_->pendingKeys) input.setKey(change.key, change.down);
+  for (const auto& change : impl_->pendingKeys) {
+    input.setKey(change.key, change.down, change.modifiers);
+  }
   impl_->pendingKeys.clear();
   for (const auto& change : impl_->pendingButtons) {
     input.setMouseButton(change.button, change.down);
@@ -331,8 +428,27 @@ void Window::pollEvents(core::InputState& input) const {
   impl_->pendingScrollDelta = {};
   for (const char32_t codepoint : impl_->pendingText) input.pushText(codepoint);
   impl_->pendingText.clear();
+  if (impl_->preeditPending) {
+    input.setPreedit(impl_->pendingPreedit, impl_->pendingPreeditCaret);
+  }
+  impl_->pendingPreedit.clear();
+  impl_->preeditPending = false;
   const auto callbackError = std::exchange(impl_->callbackError, nullptr);
   if (callbackError) std::rethrow_exception(callbackError);
+}
+
+void Window::setTextInputArea(std::optional<core::Rect2D> area) {
+#ifdef GLFW_IME
+  if (impl_->textInputArea && !area) {
+    impl_->pendingPreedit.clear();
+    impl_->pendingPreeditCaret = 0;
+    impl_->preeditPending = true;
+  }
+#endif
+  impl_->textInputArea = area;
+  impl_->textInputAreaConfigured = true;
+  if (impl_->focused) impl_->textInputAreaNeedsRefresh = false;
+  impl_->synchronizeTextInput();
 }
 
 bool Window::shouldClose() const noexcept {
@@ -404,6 +520,16 @@ void Window::setCursorMode(CursorMode mode) noexcept {
 
 void Window::setTitle(const std::string& title) {
   glfwSetWindowTitle(impl_->window, title.c_str());
+}
+
+std::string Window::clipboardText() const {
+  const char* text = glfwGetClipboardString(impl_->window);
+  return text ? std::string{text} : std::string{};
+}
+
+void Window::setClipboardText(std::string_view utf8) {
+  const std::string text{utf8};
+  glfwSetClipboardString(impl_->window, text.c_str());
 }
 
 std::vector<const char*> Window::requiredVulkanInstanceExtensions() const {

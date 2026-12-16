@@ -51,6 +51,37 @@ void checkColorSpace(ImageColorSpace colorSpace) {
   }
 }
 
+void checkTextureOptions(const TextureOptions& options) {
+  if (options.filter != TextureFilter::Nearest && options.filter != TextureFilter::Linear) {
+    throw std::invalid_argument("render3d texture filter must be Nearest or Linear");
+  }
+  if (options.addressMode != TextureAddressMode::ClampToEdge &&
+      options.addressMode != TextureAddressMode::Repeat) {
+    throw std::invalid_argument("render3d texture address mode must be ClampToEdge or Repeat");
+  }
+}
+
+std::uint32_t textureBinding(const TextureHandle& texture) {
+  if (!texture) return gpu::kNoTexture;
+  if (!texture->gpu || !texture->gpu->texture.valid()) {
+    throw std::invalid_argument("render3d material references an invalid texture");
+  }
+  // The high two bits select the per-texture filter/addressing sampler.
+  constexpr std::uint32_t kTextureIndexMask = (1U << 30U) - 1U;
+  const std::uint32_t textureIndex = texture->gpu->texture.index();
+  if (textureIndex > kTextureIndexMask) {
+    throw std::runtime_error("render3d texture index exceeds the supported descriptor range");
+  }
+  const std::uint32_t samplerOptions =
+      (texture->options.filter == TextureFilter::Nearest ? 1U : 0U) |
+      (texture->options.addressMode == TextureAddressMode::ClampToEdge ? 2U : 0U);
+  const std::uint32_t binding = textureIndex | (samplerOptions << 30U);
+  if (binding == gpu::kNoTexture) {
+    throw std::runtime_error("render3d texture binding collides with the no-texture sentinel");
+  }
+  return binding;
+}
+
 void checkOwnedContext(lvk::IContext& context, graphics::Device& device) {
   if (&graphics::context(device) != &context) {
     throw std::invalid_argument("render3d resource upload context does not belong to its Device");
@@ -63,7 +94,7 @@ void checkTexture(const TextureHandle& texture, const graphics::Device& device,
   if (texture->device != &device) {
     throw std::invalid_argument(std::string("render3d material texture belongs to another Device: ") + field);
   }
-  if (!texture->texture.valid()) {
+  if (!texture->gpu || !texture->gpu->texture.valid()) {
     throw std::invalid_argument(std::string("render3d material references an invalid texture: ") + field);
   }
 }
@@ -251,9 +282,56 @@ MeshHandle createMesh(lvk::IContext& context, graphics::Device& device, const Me
   return mesh;
 }
 
-TextureHandle createTexture(lvk::IContext& context, graphics::Device& device, const ImageData& data) {
+namespace {
+
+std::shared_ptr<TextureGpu> uploadTextureVersion(lvk::IContext& context, std::uint32_t width,
+    std::uint32_t height, ImageColorSpace colorSpace, bool generateMipmaps,
+    std::span<const std::uint8_t> rgba8) {
+  const lvk::Format format = colorSpace == ImageColorSpace::SRGB
+                                 ? lvk::Format_RGBA_SRGB8
+                                 : lvk::Format_RGBA_UN8;
+  const std::uint32_t mipLevels = generateMipmaps ? lvk::calcNumMipLevels(width, height) : 1U;
+  lvk::Result result;
+  auto texture = context.createTexture({
+      .type = lvk::TextureType_2D,
+      .format = format,
+      .dimensions = {width, height, 1},
+      .usage = lvk::TextureUsageBits_Sampled,
+      .numMipLevels = mipLevels,
+      .data = rgba8.data(),
+      .dataNumMipLevels = 1,
+      .generateMipmaps = mipLevels > 1,
+      .debugName = "wyrm-render3d-texture"}, "wyrm-render3d-texture", &result);
+  requireResult(result, "LVK create render3d texture");
+  if (!texture.valid() || context.getFormat(texture) != format) {
+    throw std::runtime_error("LVK created an invalid or incompatible render3d texture");
+  }
+  auto uploaded = std::make_shared<TextureGpu>();
+  uploaded->texture = std::move(texture);
+  return uploaded;
+}
+
+void uploadTexturePixels(lvk::IContext& context, TextureGpu& texture, core::Extent2D extent,
+                         const TextureOptions& options, std::span<const std::uint8_t> rgba8) {
+  const lvk::TextureRangeDesc range{
+      .offset = {0, 0, 0},
+      .dimensions = {extent.width, extent.height, 1}};
+  requireResult(context.upload(texture.texture, range, rgba8.data()),
+                "LVK update render3d texture");
+  if (options.generateMipmaps && lvk::calcNumMipLevels(extent.width, extent.height) > 1U) {
+    lvk::ICommandBuffer& commands = context.acquireCommandBuffer();
+    commands.cmdGenerateMipmap(texture.texture);
+    (void)context.submit(commands);
+  }
+}
+
+}  // namespace
+
+TextureHandle createTexture(lvk::IContext& context, graphics::Device& device, const ImageData& data,
+                            TextureOptions options) {
   checkOwnedContext(context, device);
   checkColorSpace(data.colorSpace);
+  checkTextureOptions(options);
   graphics::checkTransferExtent({data.width, data.height});
   const std::uint64_t pixelCount = static_cast<std::uint64_t>(data.width) * data.height;
   if (pixelCount > std::numeric_limits<std::uint64_t>::max() / 4U) {
@@ -265,46 +343,69 @@ TextureHandle createTexture(lvk::IContext& context, graphics::Device& device, co
     throw std::invalid_argument("render3d texture must contain exactly width*height RGBA8 bytes");
   }
 
-  const lvk::Format format = data.colorSpace == ImageColorSpace::SRGB
-                                 ? lvk::Format_RGBA_SRGB8
-                                 : lvk::Format_RGBA_UN8;
-  const std::uint32_t mipLevels = lvk::calcNumMipLevels(data.width, data.height);
-  lvk::Result result;
-  auto texture = context.createTexture({
-      .type = lvk::TextureType_2D,
-      .format = format,
-      .dimensions = {data.width, data.height, 1},
-      .usage = lvk::TextureUsageBits_Sampled,
-      .numMipLevels = mipLevels,
-      .data = data.rgba8.data(),
-      .dataNumMipLevels = 1,
-      .generateMipmaps = mipLevels > 1,
-      .debugName = "wyrm-render3d-texture"}, "wyrm-render3d-texture", &result);
-  requireResult(result, "LVK create render3d texture");
-  if (!texture.valid() || context.getFormat(texture) != format) {
-    throw std::runtime_error("LVK created an invalid or incompatible render3d texture");
-  }
-
   auto uploaded = std::make_shared<Texture>();
   uploaded->device = &device;
-  uploaded->texture = std::move(texture);
+  uploaded->gpu = uploadTextureVersion(context, data.width, data.height, data.colorSpace,
+      options.generateMipmaps, std::span<const std::uint8_t>(data.rgba8));
   uploaded->extent = {data.width, data.height};
   uploaded->colorSpace = data.colorSpace;
+  uploaded->options = options;
   return uploaded;
 }
 
 TextureHandle createTexture(lvk::IContext& context, graphics::Device& device,
-                            const std::filesystem::path& path, ImageColorSpace colorSpace) {
+                            const std::filesystem::path& path, ImageColorSpace colorSpace,
+                            TextureOptions options) {
   if (path.empty()) throw std::invalid_argument("render3d texture path must not be empty");
   checkOwnedContext(context, device);
   checkColorSpace(colorSpace);
+  checkTextureOptions(options);
   graphics::detail::RgbaImage decoded = graphics::detail::loadRgbaImage(path);
   ImageData image;
   image.width = decoded.width;
   image.height = decoded.height;
   image.rgba8 = std::move(decoded.pixels);
   image.colorSpace = colorSpace;
-  return createTexture(context, device, image);
+  return createTexture(context, device, image, options);
+}
+
+void updateTexture(lvk::IContext& context, graphics::Device& device, const TextureHandle& texture,
+                   std::span<const std::uint8_t> rgba8) {
+  checkOwnedContext(context, device);
+  if (!texture) throw std::invalid_argument("render3d texture update requires a valid texture handle");
+  if (texture->device != &device) {
+    throw std::invalid_argument("render3d texture update handle belongs to another Device");
+  }
+  if (!texture->gpu || !texture->gpu->texture.valid()) {
+    throw std::invalid_argument("render3d texture update handle contains an invalid GPU texture");
+  }
+  const std::uint64_t pixelCount = static_cast<std::uint64_t>(texture->extent.width) * texture->extent.height;
+  if (pixelCount > std::numeric_limits<std::uint64_t>::max() / 4U ||
+      pixelCount * 4U > std::numeric_limits<std::size_t>::max() ||
+      rgba8.size() != static_cast<std::size_t>(pixelCount * 4U)) {
+    throw std::invalid_argument("render3d texture update must contain exactly width*height RGBA8 bytes");
+  }
+  if (texture->gpu.use_count() == 1) {
+    uploadTexturePixels(context, *texture->gpu, texture->extent, texture->options, rgba8);
+    return;
+  }
+  std::shared_ptr<TextureGpu>* emptyRetired = nullptr;
+  for (auto& retired : texture->retiredGpu) {
+    if (!retired) {
+      if (emptyRetired == nullptr) emptyRetired = &retired;
+      continue;
+    }
+    if (retired.use_count() == 1) {
+      uploadTexturePixels(context, *retired, texture->extent, texture->options, rgba8);
+      std::swap(texture->gpu, retired);
+      return;
+    }
+  }
+  auto replacement = uploadTextureVersion(context, texture->extent.width, texture->extent.height,
+      texture->colorSpace, texture->options.generateMipmaps, rgba8);
+  auto previous = std::move(texture->gpu);
+  texture->gpu = std::move(replacement);
+  if (emptyRetired != nullptr) *emptyRetired = std::move(previous);
 }
 
 MaterialHandle createMaterial(graphics::Device& device, const MaterialDesc& desc) {
@@ -317,25 +418,11 @@ MaterialHandle createMaterial(graphics::Device& device, const MaterialDesc& desc
   auto material = std::make_shared<Material>();
   material->device = &device;
   material->desc = desc;
-  const auto handle = [](const TextureHandle& texture) -> lvk::TextureHandle {
-    if (!texture) return {};
-    return texture->texture;
-  };
-  const auto id = [&handle](const TextureHandle& texture) {
-    const lvk::TextureHandle value = handle(texture);
-    return texture ? value.index() : gpu::kNoTexture;
-  };
-  material->textures = {handle(desc.baseColorTexture), handle(desc.metallicRoughnessTexture),
-                        handle(desc.normalTexture), handle(desc.emissiveTexture),
-                        handle(desc.occlusionTexture)};
   material->packed.baseColor = desc.baseColor;
   material->packed.materialFactors = glm::vec4(desc.metallic, desc.roughness,
                                                 desc.normalScale, desc.occlusionStrength);
   material->packed.emissive = glm::vec4(desc.emissive * desc.emissiveStrength, desc.alphaCutoff);
-  material->packed.textureIds = glm::uvec4(id(desc.baseColorTexture), id(desc.metallicRoughnessTexture),
-                                            id(desc.normalTexture), id(desc.emissiveTexture));
-  material->packed.extraTextureIds = glm::uvec4(id(desc.occlusionTexture), 0U, 0U,
-                                                 static_cast<std::uint32_t>(desc.alphaMode));
+  material->packed.extraTextureIds.w = static_cast<std::uint32_t>(desc.alphaMode);
   return material;
 }
 
@@ -389,6 +476,10 @@ void prepareDraws(const Scene& scene, const graphics::Device& device,
     if (mesh.device != &device || material.device != &device) {
       throw std::invalid_argument("renderable scene handles must belong to the Renderer Device");
     }
+    if (!finite(object.emissiveMultiplier) ||
+        glm::any(glm::lessThan(object.emissiveMultiplier, glm::vec3(0.0f)))) {
+      throw std::invalid_argument("scene object emissiveMultiplier must be finite and non-negative");
+    }
     if (!finite(object.transform)) {
       throw std::invalid_argument("scene object transform must be finite and invertible");
     }
@@ -434,6 +525,15 @@ void prepareDraws(const Scene& scene, const graphics::Device& device,
 
     const std::uint32_t objectIndex = static_cast<std::uint32_t>(prepared.objectData.size());
     gpu::ObjectData objectGpu = material.packed;
+    objectGpu.textureIds = glm::uvec4(textureBinding(material.desc.baseColorTexture),
+        textureBinding(material.desc.metallicRoughnessTexture),
+        textureBinding(material.desc.normalTexture), textureBinding(material.desc.emissiveTexture));
+    objectGpu.extraTextureIds.x = textureBinding(material.desc.occlusionTexture);
+    objectGpu.emissive = glm::vec4(
+        glm::vec3(objectGpu.emissive) * object.emissiveMultiplier, objectGpu.emissive.w);
+    if (!finite(objectGpu.emissive)) {
+      throw std::invalid_argument("scene object emissive multiplier produces non-finite emission");
+    }
     objectGpu.model = object.transform;
     objectGpu.normalMatrix = glm::transpose(glm::inverse(object.transform));
     if (!finite(objectGpu.normalMatrix)) {
@@ -453,7 +553,9 @@ void prepareDraws(const Scene& scene, const graphics::Device& device,
     if (!std::isfinite(draw.cameraDepth)) {
       throw std::invalid_argument("scene object transparent sort distance is non-finite");
     }
-    if (material.desc.alphaMode != AlphaMode::Blend) prepared.all.push_back(draw);
+    if (object.castShadow && material.desc.alphaMode != AlphaMode::Blend) {
+      prepared.all.push_back(draw);
+    }
     // A skinned pose can extend beyond the bind-pose sphere. Until animated
     // bounds are available, keep skinned instances rather than falsely culling them.
     if (!object.joints.empty() || sphereVisible(worldBounds, planes)) {

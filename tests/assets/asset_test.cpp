@@ -161,6 +161,8 @@ void assertPngJpegAndChannels(const ModelData& model) {
 
   const auto& png = nodeMaterial(model, node, 0);
   const auto& jpeg = nodeMaterial(model, node, 1);
+  require(png.name == "png-tbn" && jpeg.name == "jpeg-derived-tbn",
+          "GLB material names must remain available in CPU material data");
   require(close(png.baseColor.r, 0.9f) && close(png.baseColor.g, 0.8f) &&
               close(png.baseColor.b, 0.7f) && close(png.metallic, 0.8f) &&
               close(png.roughness, 0.6f) && close(png.normalScale, 0.5f) &&
@@ -226,7 +228,7 @@ void checkInstancedParent(const std::filesystem::path& path) {
   const std::uint32_t first = nodeIndex(model, "first-instance");
   const std::uint32_t second = nodeIndex(model, "second-instance");
   const std::uint32_t parent = nodeIndex(model, "instance-parent");
-  require(model.nodes.size() == 3 && model.sceneRoots.size() == 1,
+  require(model.nodes.size() == 4 && model.sceneRoots.size() == 1,
           "selected scene must preserve its root and both parent-transformed nodes");
   require(model.nodes[first].primitives.size() == 2 && model.nodes[second].primitives.size() == 2 &&
               model.nodes[first].primitives[0].primitive == model.nodes[second].primitives[0].primitive &&
@@ -243,6 +245,46 @@ void checkInstancedParent(const std::filesystem::path& path) {
                            -3.0f + local.z};
   require(glm::length(world - expected) < 1.0e-4f,
           "child transform must accumulate through mirrored/nonuniform parent exactly once");
+}
+
+void checkUploadedBindingsAndAttachments(Renderer& renderer, const std::filesystem::path& path) {
+  auto uploaded = [&] {
+    const ModelData model = wyrm::assets::loadGlb(path);
+    return wyrm::assets::uploadModel(renderer, model);
+  }();
+
+  const auto cable = uploaded.findNode("cable_out");
+  const auto first = uploaded.findNode("first-instance");
+  require(cable && first && !uploaded.findNode("missing-node"),
+          "uploaded node lookup must include named meshless nodes after ModelData is destroyed");
+  const glm::vec3 cablePosition =
+      glm::vec3(uploaded.restNodeWorldMatrices[*cable] * glm::vec4(0, 0, 0, 1));
+  require(glm::length(cablePosition - glm::vec3(-0.425f, 0.0875f, -3.0f)) < 1.0e-4f,
+          "uploaded attachment rest transform must include its complete parent chain");
+
+  require(uploaded.bindings.size() == uploaded.objects.size(),
+          "shared nodes must each retain both independently bound primitive draws");
+  std::size_t labelDraw = uploaded.objects.size();
+  std::size_t shellDraw = uploaded.objects.size();
+  for (std::size_t i = 0; i < uploaded.bindings.size(); ++i) {
+    const auto& binding = uploaded.bindings[i];
+    if (binding.node == *first) {
+      const auto& name = uploaded.materialNames.at(binding.material);
+      if (name == "png-tbn") labelDraw = i;
+      if (name == "jpeg-derived-tbn") shellDraw = i;
+    }
+  }
+  require(labelDraw < uploaded.objects.size() && shellDraw < uploaded.objects.size(),
+          "material names and bindings must select both primitive draws on a shared node");
+
+  const auto originalShellMaterial = uploaded.objects[shellDraw].material;
+  wyrm::render3d::MaterialDesc replacementDesc;
+  replacementDesc.baseColor = glm::vec4(0.2f, 0.8f, 0.3f, 1.0f);
+  const auto replacement = renderer.createMaterial(replacementDesc);
+  uploaded.objects[labelDraw].material = replacement;
+  require(uploaded.objects[labelDraw].material == replacement &&
+              uploaded.objects[shellDraw].material == originalShellMaterial,
+          "a primitive material can be replaced without changing a sibling on the same node");
 }
 
 void checkNormalizedShortRotation(const std::filesystem::path& path) {
@@ -451,6 +493,7 @@ void run() {
 
     Device device({.extent = {192, 128}, .enableValidation = kEnableValidation});
     Renderer renderer(device);
+    checkUploadedBindingsAndAttachments(renderer, instances);
     checkTextureRender(renderer, device, model);
     checkMirroredUvTangentRender(renderer, device, mirroredUv);
     checkAlphaModes(renderer, device, alphaModes);

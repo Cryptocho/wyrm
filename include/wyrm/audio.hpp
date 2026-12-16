@@ -1,8 +1,10 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <span>
 
 #include <glm/vec3.hpp>
 
@@ -36,6 +38,7 @@ using VoiceId = std::uint64_t;
 
 class Sound;
 class Music;
+class AudioStream;
 
 class AudioDevice final {
  public:
@@ -67,6 +70,8 @@ class AudioDevice final {
   void stop(VoiceId voice);
   void stopAll();
   [[nodiscard]] bool isPlaying(VoiceId voice) const;
+  // Moves a live voice and enables spatialization; unknown IDs are ignored.
+  void setPosition(VoiceId voice, glm::vec3 position);
 
  private:
   struct Impl;
@@ -74,6 +79,7 @@ class AudioDevice final {
 
   friend class Sound;
   friend class Music;
+  friend class AudioStream;
 };
 
 class Sound final {
@@ -123,6 +129,33 @@ class Music final {
   [[nodiscard]] double position() const;
   [[nodiscard]] double duration() const;
   [[nodiscard]] const std::filesystem::path& path() const noexcept;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+class AudioStream final {
+ public:
+  // Starts immediately, mixing interleaved float32 PCM with the declared
+  // channel count and sample rate. The bounded ring holds capacityFrames.
+  AudioStream(AudioDevice& device, std::uint32_t sampleRate,
+              std::uint32_t channels, std::uint32_t capacityFrames = 8'192);
+  ~AudioStream();
+
+  AudioStream(AudioStream&&) noexcept;
+  AudioStream& operator=(AudioStream&&) noexcept;
+  AudioStream(const AudioStream&) = delete;
+  AudioStream& operator=(const AudioStream&) = delete;
+
+  // Single-producer writes return the number of complete frames accepted.
+  [[nodiscard]] std::size_t write(std::span<const float> samples);
+
+  void play();
+  void pause();
+  [[nodiscard]] bool isPlaying() const;
+  // Enables spatialization; position can be changed during playback.
+  void setPosition(glm::vec3 position);
 
  private:
   struct Impl;
