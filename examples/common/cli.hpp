@@ -104,7 +104,8 @@ inline CommandLine parseCommandLine(int argc, char** argv, std::string_view defa
   if (options.scene.empty()) throw std::invalid_argument("scene name must not be empty");
 #ifndef WYRM_WITH_ASSETS
   if (!options.assets.empty())
-    throw std::invalid_argument("GLB assets require a build configured with WYRM_BUILD_ASSETS=ON");
+    throw std::invalid_argument(
+        "GLB assets require WYRM_MODULES=assets (or legacy WYRM_BUILD_ASSETS=ON)");
 #endif
   return options;
 }

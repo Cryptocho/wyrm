@@ -213,7 +213,7 @@ if(TARGET wyrm::assets)
   target_link_libraries(wyrm_animation_glb_test PRIVATE wyrm::assets wyrm::render3d)
   wyrm_add_render_test(wyrm_animation_glb_test)
   wyrm_add_test(asset_animation "$<TARGET_FILE:wyrm_animation_glb_test>"
-    "${_WYRM_SOURCE_DIR}/examples/data/bell/runner.glb" ${_wyrm_validation_argument})
+    "${_WYRM_SOURCE_DIR}/examples/bellrunner/data/bell/runner.glb" ${_wyrm_validation_argument})
 endif()
 
 option(WYRM_TEST_DESKTOP_WSI "Run the desktop WSI test in an isolated session" OFF)

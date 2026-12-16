@@ -1,7 +1,7 @@
 include_guard(GLOBAL)
 
 if(NOT TARGET wyrm::graphics OR NOT TARGET wyrm::platform)
-  message(FATAL_ERROR "WYRM_BUILD_IMGUI requires the Wyrm desktop platform module")
+  message(FATAL_ERROR "WYRM_MODULES=imgui requires the graphics and platform modules")
 endif()
 
 find_package(PkgConfig REQUIRED)

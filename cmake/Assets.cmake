@@ -1,7 +1,7 @@
 include_guard(GLOBAL)
 
 if(NOT TARGET wyrm::render3d)
-  message(FATAL_ERROR "WYRM_BUILD_ASSETS requires the Wyrm Render3D target")
+  message(FATAL_ERROR "WYRM_MODULES=assets requires the Wyrm Render3D target")
 endif()
 include("${CMAKE_CURRENT_LIST_DIR}/WyrmFastgltf.cmake")
 

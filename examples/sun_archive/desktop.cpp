@@ -5,17 +5,13 @@
 #include "scene_assets.hpp"
 #endif
 
-#include <wyrm/graphics/device.hpp>
-#include <wyrm/platform/window.hpp>
-#include <wyrm/platform/vulkan_presenter.hpp>
+#include <wyrm/platform/desktop.hpp>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
-#include <thread>
 
 namespace {
 using wyrm::core::InputState;
@@ -55,22 +51,13 @@ int main(int argc, char** argv) try {
 
   const wyrm::core::Extent2D initialExtent{options.width ? options.width : 1600,
                                            options.height ? options.height : 900};
-  auto window = wyrm::platform::Window(
-      {.extent = initialExtent, .title = "Wyrm — The Sun Archive"});
+  wyrm::platform::Desktop desktop({
+      .window = {.extent = initialExtent, .title = "Wyrm — The Sun Archive"},
+      .enableValidation = options.validation,
+      .framesInFlight = 2,
+  });
   InputState input;
-  auto framebufferExtent = window.framebufferExtent();
-  while (framebufferExtent.empty() && !window.shouldClose()) {
-    window.pollEvents(input);
-    input.beginStep();
-    std::this_thread::sleep_for(std::chrono::milliseconds(16));
-    framebufferExtent = window.framebufferExtent();
-  }
-  if (window.shouldClose()) return 0;
-
-  const auto extensions = window.requiredVulkanInstanceExtensions();
-  wyrm::graphics::Device device({.extent = framebufferExtent, .enableValidation = options.validation,
-                                 .instanceExtensions = extensions, .framesInFlight = 2});
-  wyrm::platform::VulkanPresenter presenter(window, device);
+  auto& device = desktop.device();
   wyrm::render3d::Renderer renderer(device);
   auto scene = observatory::makeScene(renderer, !options.assets.empty());
 #ifdef WYRM_WITH_ASSETS
@@ -79,32 +66,17 @@ int main(int argc, char** argv) try {
   wyrm::examples::applyRenderSettings(renderer, scene);
 
   std::cout << "WASD move, Q/E raise or lower, arrow keys look around, hold Shift to move faster, Esc quits.\n";
-  auto last = std::chrono::steady_clock::now();
   std::uint32_t presentedFrames = 0;
-  while (!window.shouldClose() && (!options.framesSpecified || presentedFrames < options.frames)) {
-    window.pollEvents(input);
-    input.beginStep();
+  while ((!options.framesSpecified || presentedFrames < options.frames) && desktop.nextFrame(input)) {
     if (input.keyDown(Key::Escape)) break;
 
-    const auto now = std::chrono::steady_clock::now();
-    const float seconds = std::min(0.1f, std::chrono::duration<float>(now - last).count());
-    last = now;
-    navigate(input, scene.camera, seconds);
+    navigate(input, scene.camera, desktop.deltaSeconds());
 
-    const auto size = window.framebufferExtent();
-    if (size.empty()) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(16));
-      continue;
-    }
-    if (size.width != device.extent().width || size.height != device.extent().height) {
-      device.resize(size);
-      presenter.resize(size);
-    }
     renderer.renderFrame(scene);
-    if (presenter.present()) ++presentedFrames;
+    if (desktop.present()) ++presentedFrames;
   }
 
-  presenter.drain();
+  desktop.drain();
   if (!options.screenshot.empty()) device.savePng(options.screenshot);
   return 0;
 } catch (const std::exception& error) {

@@ -7,8 +7,7 @@
 #include <wyrm/render2d/font.hpp>
 
 #ifdef WYRM_GAME_DESKTOP
-#include <wyrm/platform/vulkan_presenter.hpp>
-#include <wyrm/platform/window.hpp>
+#include <wyrm/platform/desktop.hpp>
 #endif
 
 #include <charconv>
@@ -25,7 +24,6 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
-#include <vector>
 
 namespace demo {
 namespace detail {
@@ -124,11 +122,7 @@ inline std::filesystem::path executablePath(const char* argv0) {
 inline std::filesystem::path dataDirectory(const Options& options, const char* argv0) {
   std::error_code error;
   if (!options.data.empty()) return std::filesystem::absolute(options.data, error);
-  const auto alongsideBinary = executablePath(argv0).parent_path() / "data";
-  if (std::filesystem::is_directory(alongsideBinary, error)) return alongsideBinary;
-  const auto repositoryData = std::filesystem::current_path(error) / "examples" / "data";
-  if (std::filesystem::is_directory(repositoryData, error)) return repositoryData;
-  return alongsideBinary;
+  return executablePath(argv0).parent_path() / "data";
 }
 
 inline std::optional<std::filesystem::path> configuredFont(const Options& options) {
@@ -164,9 +158,10 @@ inline constexpr std::uint32_t maxCatchupSteps = 8;
 
 #ifdef WYRM_GAME_DESKTOP
 template <class Game>
-int runDesktop(Game& game, wyrm::graphics::Device& device, wyrm::audio::AudioDevice& audio,
-               const Options& options, wyrm::platform::Window& window,
-               wyrm::platform::VulkanPresenter& presenter) {
+int runDesktop(Game& game, wyrm::audio::AudioDevice& audio, const Options& options,
+               wyrm::platform::Desktop& desktop) {
+  auto& device = desktop.device();
+  auto& window = desktop.window();
   wyrm::core::InputState input;
   wyrm::core::FixedStepClock clock(fixedStep);
   auto previousTime = std::chrono::steady_clock::now();
@@ -201,14 +196,9 @@ int runDesktop(Game& game, wyrm::graphics::Device& device, wyrm::audio::AudioDev
       if (input.keyPressed(wyrm::core::Key::Escape)) window.requestClose();
     }
 
-    const auto extent = window.framebufferExtent();
-    if (steps != 0 && extent.width != 0 && extent.height != 0) {
-      if (device.extent().width != extent.width || device.extent().height != extent.height) {
-        device.resize(extent);
-        presenter.resize(extent);
-      }
+    if (steps != 0 && desktop.beginFrame()) {
       game.draw();
-      (void)presenter.present();
+      desktop.present();
       rendered = true;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -220,7 +210,7 @@ int runDesktop(Game& game, wyrm::graphics::Device& device, wyrm::audio::AudioDev
     }
     device.savePng(options.screenshot);
   }
-  presenter.drain();
+  desktop.drain();
   std::cout << game.summary() << '\n';
   return 0;
 }
@@ -250,34 +240,33 @@ int run(int argc, char** argv, const char* title, float fontPixelHeight = 24.0f)
     const auto scriptedFrames = options.scriptedFrames.value_or(defaultScriptedFrames);
     const auto dataDir = detail::dataDirectory(options, argv[0]);
 
-    std::unique_ptr<wyrm::graphics::Device> device;
+    std::unique_ptr<wyrm::graphics::Device> offscreenDevice;
 #ifdef WYRM_GAME_DESKTOP
-    std::unique_ptr<wyrm::platform::Window> window;
-    std::unique_ptr<wyrm::platform::VulkanPresenter> presenter;
-    std::vector<const char*> extensions;
+    std::unique_ptr<wyrm::platform::Desktop> desktop;
     if (interactive) {
-      window = std::make_unique<wyrm::platform::Window>(wyrm::platform::WindowConfig{
-          .extent = {options.width, options.height}, .title = title});
-      extensions = window->requiredVulkanInstanceExtensions();
-      auto extent = window->framebufferExtent();
-      if (extent.width == 0 || extent.height == 0) extent = {options.width, options.height};
-      device = std::make_unique<wyrm::graphics::Device>(wyrm::graphics::DeviceConfig{
-          .extent = extent, .enableValidation = options.validation, .instanceExtensions = extensions,
-          .framesInFlight = 2});
-      presenter = std::make_unique<wyrm::platform::VulkanPresenter>(*window, *device);
+      desktop = std::make_unique<wyrm::platform::Desktop>(wyrm::platform::DesktopConfig{
+          .window = {.extent = {options.width, options.height}, .title = title},
+          .enableValidation = options.validation,
+          .framesInFlight = 2,
+      });
     }
 #endif
-    if (!device) {
-      device = std::make_unique<wyrm::graphics::Device>(wyrm::graphics::DeviceConfig{
+    if (!interactive) {
+      offscreenDevice = std::make_unique<wyrm::graphics::Device>(wyrm::graphics::DeviceConfig{
           .extent = {options.width, options.height}, .enableValidation = options.validation});
     }
+#ifdef WYRM_GAME_DESKTOP
+    auto& device = desktop ? desktop->device() : *offscreenDevice;
+#else
+    auto& device = *offscreenDevice;
+#endif
 
     wyrm::audio::AudioDevice audio({.headless = !interactive});
     std::optional<wyrm::render2d::Font> font;
     const auto fontPath = detail::configuredFont(options);
     if (fontPath) {
       try {
-        font.emplace(wyrm::render2d::Font::load(*device, *fontPath, fontPixelHeight));
+        font.emplace(wyrm::render2d::Font::load(device, *fontPath, fontPixelHeight));
       } catch (const std::exception& error) {
         if (!options.font.empty())
           throw std::runtime_error("could not load requested font '" + fontPath->string() +
@@ -288,12 +277,12 @@ int run(int argc, char** argv, const char* title, float fontPixelHeight = 24.0f)
     } else {
       std::cerr << "No CJK font configured (set WYRM_FONT or use --font); using the built-in ASCII font.\n";
     }
-    if (!font) font.emplace(wyrm::render2d::Font::builtin(*device));
+    if (!font) font.emplace(wyrm::render2d::Font::builtin(device));
 
-    Game game(*device, audio, dataDir, *font);
+    Game game(device, audio, dataDir, *font);
     if (interactive) {
 #ifdef WYRM_GAME_DESKTOP
-      return detail::runDesktop(game, *device, audio, options, *window, *presenter);
+      return detail::runDesktop(game, audio, options, *desktop);
 #endif
     }
 
@@ -302,7 +291,7 @@ int run(int argc, char** argv, const char* title, float fontPixelHeight = 24.0f)
     for (std::uint64_t tick = 0; tick < scriptedFrames; ++tick)
       detail::tick(game, audio, input, clock, true);
     game.draw();
-    if (!options.screenshot.empty()) device->savePng(options.screenshot);
+    if (!options.screenshot.empty()) device.savePng(options.screenshot);
     std::cout << game.summary() << '\n';
     return 0;
   } catch (const std::exception& error) {

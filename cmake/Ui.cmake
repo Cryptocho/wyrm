@@ -1,7 +1,7 @@
 include_guard(GLOBAL)
 
 if(NOT TARGET wyrm::render2d)
-  message(FATAL_ERROR "WYRM_BUILD_UI requires the Wyrm 2D rendering module")
+  message(FATAL_ERROR "WYRM_MODULES=ui requires the render2d module")
 endif()
 
 find_path(WYRM_CLAY_INCLUDE_DIR NAMES clay.h REQUIRED)

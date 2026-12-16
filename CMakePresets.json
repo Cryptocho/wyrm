@@ -6,14 +6,19 @@
       "name": "core",
       "displayName": "Wyrm Core",
       "binaryDir": "${sourceDir}/build/core",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
     },
     {
       "name": "headless",
       "displayName": "Wyrm headless Vulkan",
       "inherits": "core",
       "binaryDir": "${sourceDir}/build/headless",
-      "cacheVariables": { "WYRM_BUILD_HEADLESS": "ON" }
+      "cacheVariables": {
+        "WYRM_MODULES": "graphics",
+        "WYRM_EXAMPLES": "triangle"
+      }
     },
     {
       "name": "validation",
@@ -27,21 +32,29 @@
       "displayName": "Wyrm 2D rendering",
       "inherits": "core",
       "binaryDir": "${sourceDir}/build/2d",
-      "cacheVariables": { "WYRM_BUILD_2D": "ON" }
+      "cacheVariables": {
+        "WYRM_MODULES": "ui",
+        "WYRM_EXAMPLES": "skyline"
+      }
     },
     {
       "name": "3d",
       "displayName": "Wyrm 3D rendering",
       "inherits": "core",
       "binaryDir": "${sourceDir}/build/3d",
-      "cacheVariables": { "WYRM_BUILD_3D": "ON" }
+      "cacheVariables": {
+        "WYRM_EXAMPLES": "sun_archive"
+      }
     },
     {
       "name": "mixed",
       "displayName": "Wyrm mixed 2D/3D rendering",
       "inherits": "core",
       "binaryDir": "${sourceDir}/build/mixed",
-      "cacheVariables": { "WYRM_BUILD_MIXED": "ON" }
+      "cacheVariables": {
+        "WYRM_MODULES": "ui",
+        "WYRM_EXAMPLES": "mixed"
+      }
     },
     {
       "name": "desktop",
@@ -49,8 +62,7 @@
       "inherits": "core",
       "binaryDir": "${sourceDir}/build/desktop",
       "cacheVariables": {
-        "WYRM_BUILD_DESKTOP": "ON",
-        "WYRM_BUILD_3D": "ON"
+        "WYRM_EXAMPLES": "desktop"
       }
     },
     {
@@ -59,13 +71,8 @@
       "inherits": "core",
       "binaryDir": "${sourceDir}/build/game-2d",
       "cacheVariables": {
-        "WYRM_BUILD_EXAMPLES": "ON",
-        "WYRM_BUILD_2D": "ON",
-        "WYRM_BUILD_UI": "ON",
-        "WYRM_BUILD_AUDIO": "ON",
-        "WYRM_BUILD_PHYSICS2D": "ON",
-        "WYRM_BUILD_DESKTOP": "ON",
-        "WYRM_BUILD_GAME_2D": "ON"
+        "WYRM_MODULES": "platform",
+        "WYRM_EXAMPLES": "moonwake"
       }
     },
     {
@@ -74,15 +81,18 @@
       "inherits": "core",
       "binaryDir": "${sourceDir}/build/game-3d",
       "cacheVariables": {
-        "WYRM_BUILD_EXAMPLES": "ON",
-        "WYRM_BUILD_2D": "ON",
-        "WYRM_BUILD_3D": "ON",
-        "WYRM_BUILD_UI": "ON",
-        "WYRM_BUILD_ASSETS": "ON",
-        "WYRM_BUILD_AUDIO": "ON",
-        "WYRM_BUILD_PHYSICS3D": "ON",
-        "WYRM_BUILD_DESKTOP": "ON",
-        "WYRM_BUILD_GAME_3D": "ON"
+        "WYRM_MODULES": "platform",
+        "WYRM_EXAMPLES": "bellrunner"
+      }
+    },
+    {
+      "name": "hello",
+      "displayName": "Wyrm Hello World",
+      "inherits": "core",
+      "binaryDir": "${sourceDir}/build/hello",
+      "cacheVariables": {
+        "BUILD_TESTING": "OFF",
+        "WYRM_EXAMPLES": "hello_world"
       }
     }
   ],
@@ -95,7 +105,8 @@
     { "name": "mixed", "configurePreset": "mixed" },
     { "name": "desktop", "configurePreset": "desktop" },
     { "name": "game-2d", "configurePreset": "game-2d" },
-    { "name": "game-3d", "configurePreset": "game-3d" }
+    { "name": "game-3d", "configurePreset": "game-3d" },
+    { "name": "hello", "configurePreset": "hello" }
   ],
   "testPresets": [
     { "name": "core", "configurePreset": "core", "output": { "outputOnFailure": true } },

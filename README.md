@@ -1,149 +1,139 @@
 # Wyrm
 
-Wyrm 是 C++20 的模块化 2D/3D 游戏库。先玩两款使用同一套模拟与输入循环的完整游戏：
+## What is Wyrm
 
-- **夜渡（Moonwake，2D）**：用有限冲刺点亮五盏河灯，并借助池岸与荷叶反弹。Enter 开始，鼠标左键瞄准冲刺，WASD 或方向键转向，Space 使用一次减速；R 重开。
-- **钟鸣谷（Bellrunner，3D）**：在 32 秒内敲响三口钟并抵达山门；避开红色回声，守住三颗心。Enter 开始，WASD 移动，Space 跳跃，鼠标左键冲刺；Tab 锁定/释放光标，G 显示或隐藏钟、山门和瞄准方向的调试辅助线，R 重开。
+Wyrm 是一个 C++20 游戏库，你可以按需组合窗口、2D/3D 渲染、音频和物理模块，自己掌控游戏循环。
 
-## 构建与游玩
+<table>
+<tr>
+<td align="center"><a href="docs/images/sun-archive.jpg"><img src="docs/images/sun-archive.jpg" width="460" alt="Sun Archive 3D 场景"></a><br>Sun Archive · 3D 渲染</td>
+<td align="center"><a href="docs/images/skyline.jpg"><img src="docs/images/skyline.jpg" width="460" alt="Skyline 2D 夜景"></a><br>Skyline · 2D 渲染</td>
+</tr>
+</table>
 
-需要 CMake 3.27+、C++20 编译器和 GLM。游戏预设编译可交互桌面版本；无显示器时可运行同一游戏逻辑的脚本模式：
+## Quick Start
 
-```sh
-cmake --preset game-2d
-cmake --build --preset game-2d
-build/game-2d/wyrm_game_2d                 # 桌面交互：Moonwake
-build/game-2d/wyrm_game_2d --headless --scripted-frames 150 --screenshot build/moonwake.png
+开始前请准备 Linux 桌面开发环境：
 
-cmake --preset game-3d
-cmake --build --preset game-3d
-build/game-3d/wyrm_game_3d                 # 桌面交互：Bellrunner
-build/game-3d/wyrm_game_3d --headless --scripted-frames 180 --screenshot build/bellrunner.png
-```
+- **工具：** Git、CMake 3.27+、C/C++20 编译器和 Ninja、Make 等构建工具。
+- **系统依赖：** Vulkan SDK 与可用驱动、GLM、glslang、GLFW 3.4+、pkg-config、FreeType 2、HarfBuzz、`spirv-val`；渲染着色器需要 [`slangc`](https://github.com/shader-slang/slang/releases)。
+- **自动获取：** CMake 会下载并校验固定版本的 LightweightVK、ldrutils、Volk、Vulkan Memory Allocator、SPIRV-Reflect 和 stb。
 
-游戏命令也支持 `--width W --height H`、`--validation` 和 `--data DIR`。默认从可执行文件旁的 `data/` 读取游戏素材；`--data DIR` 可指定其他素材目录。脚本帧数固定，游戏结束后会输出状态摘要；PNG 路径相对于当前目录。交互模式必须在可用的桌面显示会话运行。`--headless` 不需要显示器，但**仍需要可用的 Vulkan 驱动/设备**，不是纯 CPU 渲染。
-
-## 字体与中文
-
-游戏优先使用 `--font PATH`，其次读取环境变量 `WYRM_FONT`；配置 CMake 时也会尝试用可选的 fontconfig `fc-match` 查找 CJK 字体。建议将 `WYRM_FONT` 指向支持中文的 TTF/OTF 字体。若找不到 CJK 字形，游戏会改用英文 HUD；内置字体支持 ASCII。例：
+然后克隆并运行 Hello World：
 
 ```sh
-export WYRM_FONT=path/to/NotoSansCJK-Regular.ttc
-cmake --preset game-2d
-build/game-2d/wyrm_game_2d --font "$WYRM_FONT"
+git clone https://github.com/Cryptocho/wyrm.git
+cd wyrm
+cmake --preset hello
+cmake --build --preset hello
+./build/hello/wyrm_hello
 ```
 
-环境变量在配置阶段用于嵌入示例默认字体路径；运行时 `--font` 可覆盖。fontconfig 仅用于自动发现字体，不是必需依赖。
+运行后会看到深色背景上的青色方块；用 **W/A/S/D** 移动，按 **Esc** 退出。
 
-## 可选模块与依赖
+## Hello World
 
-按需启用 CMake 选项，不需要的游戏/依赖无需构建：
+`desktop.nextFrame(input)` 会轮询窗口事件并更新输入；`keyDown` 检查按键是否按住，`keyPressed` 检查本帧是否刚按下。用 `desktop.deltaSeconds()` 缩放移动量；改 `240.0f` 调整速度，改 `40.0f` 调整方块边长。
 
-| 模块 | 选项 / 目标 | 依赖 |
-| --- | --- | --- |
-| 核心 | `wyrm::core`（默认） | GLM；固定步长时钟、输入、几何与变换 |
-| Vulkan 图形与渲染 | `WYRM_BUILD_HEADLESS`、`WYRM_BUILD_2D`、`WYRM_BUILD_3D`、`WYRM_BUILD_MIXED` | Vulkan 开发文件/驱动、glslang、`slangc`、`spirv-val`；2D 另需 FreeType 2 与 HarfBuzz |
-| Clay UI | `WYRM_BUILD_UI` / `wyrm::ui` | Clay (`clay.h`)，依赖 render2d |
-| 桌面窗口 | `WYRM_BUILD_DESKTOP` / `wyrm::platform` | GLFW 3.4+，依赖 Vulkan 图形模块 |
-| 音频 | `WYRM_BUILD_AUDIO` / `wyrm::audio` | miniaudio 头文件（含 `extras/miniaudio_libvorbis.h`）、线程库及 `libvorbisfile`（OGG 解码） |
-| 2D / 3D 物理 | `WYRM_BUILD_PHYSICS2D` / `wyrm::physics2d`；`WYRM_BUILD_PHYSICS3D` / `wyrm::physics3d` | Box2D 3.x；Jolt Physics |
-| GLB 导入 | `WYRM_BUILD_ASSETS` / `wyrm::assets` | fastgltf 1.0.2、simdjson 5.0.3+、simdutf 9.3.3+ |
-| 可选调试 UI | `WYRM_BUILD_IMGUI=ON` / `wyrm::imgui` | Dear ImGui 1.92（pkg-config `imgui`，含 Vulkan backend）及 GLFW 3.4+ |
+```cpp
+#include <wyrm/core/input.hpp>
+#include <wyrm/platform/desktop.hpp>
+#include <wyrm/render2d.hpp>
 
-Vulkan 构建使用 CMake 下载并校验固定版本的 LightweightVK 等源码依赖；离线时可通过 `WYRM_SOURCE_CACHE_DIR` 指定归档缓存。各模块保持独立；作为子项目时只打开所需选项并仅链接相应 `wyrm::` 目标。现成的独立配置预设包括 `core`、`headless`、`validation`、`2d`、`3d`、`mixed`、`desktop`、`game-2d` 和 `game-3d`。
+int main() {
+  using wyrm::core::Key;
+  wyrm::platform::Desktop desktop({.window = {.extent = {800, 480}, .title = "Wyrm — Hello World"}});
+  wyrm::core::InputState input;
+  wyrm::render2d::SpriteBatch sprites(desktop.device());
+  float x = 380.0f;
+  float y = 220.0f;
 
-例如，核心无需 Vulkan；单独配置 2D/3D 渲染可用 `cmake --preset 2d` 或 `cmake --preset 3d`。`WYRM_BUILD_UI` 默认随 `WYRM_BUILD_2D` 或 `WYRM_BUILD_MIXED` 启用，也可显式设为 `OFF`。2D 游戏由 `game-2d` 预设启用 UI、Box2D、音频和桌面支持；3D 游戏由 `game-3d` 预设启用对应的 3D 组件。启用 `WYRM_BUILD_IMGUI` 会自动包含平台模块，不必另设 `WYRM_BUILD_DESKTOP=ON`。独立开启音频时也需安装 miniaudio 的 Vorbis 扩展与 `libvorbisfile`。
+  while (desktop.nextFrame(input)) {
+    if (input.keyPressed(Key::Escape)) break;
+    const float step = 240.0f * desktop.deltaSeconds();
+    if (input.keyDown(Key::W)) y -= step;
+    if (input.keyDown(Key::S)) y += step;
+    if (input.keyDown(Key::A)) x -= step;
+    if (input.keyDown(Key::D)) x += step;
 
-## Sun Archive 资产
+    desktop.device().clear({18, 24, 40, 255});
+    sprites.begin();
+    sprites.drawRect({x, y, 40.0f, 40.0f}, {0.25f, 0.78f, 1.0f, 1.0f});
+    sprites.flush();
+    desktop.present();
+  }
+}
+```
 
-桌面 3D 示例（Sun Archive）可选加载 Blender 导出的五个组件 GLB。启用资产导入后构建，再导出到自选目录并传给 `--assets`：
+也可以从自己的空项目接入 Wyrm。先在项目目录中克隆仓库到 `wyrm/`，并复制 [Hello World 源码](examples/hello_world/main.cpp)：
 
 ```sh
-cmake --preset desktop -DWYRM_BUILD_ASSETS=ON
-cmake --build --preset desktop
-python3 tools/build_assets.py --output build/assets
-build/desktop/wyrm_desktop --assets build/assets
+mkdir my-game && cd my-game
+git clone https://github.com/Cryptocho/wyrm.git wyrm
+cp wyrm/examples/hello_world/main.cpp .
 ```
 
-导出器需要 Blender（默认从 `PATH` 查找），也可用 `--blender PATH` 指定。`--output DIR` 是必需参数；示例程序只接受导出目录形式的 `--assets DIR`。生成的组件名为 `meridian.glb`、`orbits.glb`、`shrine.glb`、`arcade.glb` 和 `dressing.glb`。
-
-## 测试与显示环境
-
-纯 CPU 核心测试无需 Vulkan 或显示器：
-
-```sh
-cmake --preset core
-cmake --build --preset core
-ctest --preset core
-```
-
-图形/游戏测试需 Vulkan 驱动，可在无 `DISPLAY`/`WAYLAND_DISPLAY` 的环境运行，不会因此打开窗口：
-
-```sh
-ctest --preset game-2d --output-on-failure
-ctest --preset game-3d --output-on-failure
-```
-
-桌面 WSI 测试默认关闭。只有在真实且隔离的桌面显示会话中，才配置、构建并运行：
-
-```sh
-cmake --preset desktop -DWYRM_TEST_DESKTOP_WSI=ON
-cmake --build --preset desktop
-ctest --preset desktop -R '^desktop_wsi$'
-```
-
-不要在无显示环境启动 WSI 测试。测试所需的 Vulkan 设备/驱动与窗口显示是两项独立条件。
-
-## 公共 API 快速示例
-
-外部项目通过 `include/wyrm/` 公共头文件和 `wyrm::` 目标使用库；例如将 Wyrm 作为子目录并只链接 3D 渲染模块：
+将下列内容保存为 `CMakeLists.txt`。`core` 会自动启用；这里只需选择 `platform` 与 `render2d` 并链接对应目标。
 
 ```cmake
 cmake_minimum_required(VERSION 3.27)
 project(MyGame LANGUAGES CXX)
-set(WYRM_BUILD_3D ON)
-add_subdirectory(path/to/wyrm wyrm)
+
+set(WYRM_MODULES platform render2d)
+add_subdirectory(wyrm)
+
 add_executable(my_game main.cpp)
-target_link_libraries(my_game PRIVATE wyrm::render3d)
+target_link_libraries(my_game PRIVATE wyrm::platform wyrm::render2d)
 ```
 
-可直接构建并运行仓库中的完整 public consumer（含 GLB 导入与 UI）：
+配置、构建并运行：
 
 ```sh
-cmake -S tests/consumer -B build/consumer
-cmake --build build/consumer
-build/consumer/wyrm_external_consumer examples/data/bell/runner.glb build/consumer/preview.png
+cmake -S . -B build
+cmake --build build
+./build/my_game
 ```
 
-创建 GPU 资源后保存在 `Scene` 中，在固定步长循环中消费输入，最后绘制并保存图像：
+## Modules
 
-```cpp
-#include <chrono>
-#include <wyrm/core/fixed_step_clock.hpp>
-#include <wyrm/core/input.hpp>
-#include <wyrm/graphics/device.hpp>
-#include <wyrm/render3d.hpp>
+在调用 `add_subdirectory(wyrm)` 前用 `WYRM_MODULES` 列表选择功能模块；`core` 总会启用，模块之间的 Wyrm 依赖会自动加入。模块通过 `wyrm::<模块名>` 目标链接；依赖列列出模块与需预先提供的外部库。`render2d` 是绘图 API，不是 UI；同时使用 2D 与 3D 时显式选择两者。`platform` 仅在需要桌面窗口、输入事件和呈现时启用。
 
-int main() {
-  wyrm::graphics::Device device({.extent = {960, 540}});
-  wyrm::render3d::Renderer renderer(device);
-  auto mesh = renderer.createMesh(wyrm::render3d::primitives::box({1, 1, 1}));
-  auto material = renderer.createMaterial({.baseColor = {0.8f, 0.5f, 0.2f, 1.0f}});
+| 模块 | 用途 | 依赖 |
+| --- | --- | --- |
+| `core` | 固定步长时钟、输入状态、几何与变换 | GLM |
+| `graphics` | Vulkan 设备与资源 | Vulkan SDK、glslang |
+| `render2d` | 纹理、精灵批次、2D 相机、形状与文字绘制 | `graphics`、FreeType 2、HarfBuzz、`slangc`、`spirv-val` |
+| `render3d` | 3D 场景、网格、材质、动画与渲染 | `graphics`、`slangc`、`spirv-val` |
+| `platform` | 桌面窗口、输入事件及 Vulkan 呈现 | `graphics`、GLFW 3.4+ |
+| `ui` | Clay 即时布局 UI | `render2d`、Clay 头文件 |
+| `physics2d` | 2D 物理模拟 | `core`、Box2D 3.x |
+| `physics3d` | 3D 物理模拟 | `core`、Jolt Physics |
+| `audio` | 音频播放 | `core`、miniaudio（含 `extras/miniaudio_libvorbis.h`）、libvorbisfile、Threads |
+| `assets` | GLB 模型导入 | `render3d`、fastgltf 1.0.2（缺失时可自动下载）、simdjson 5.0.3+、simdutf 9.3.3+ |
+| `imgui` | 可选 Dear ImGui 调试界面 | `platform`、Dear ImGui 1.92（含 Vulkan backend） |
 
-  wyrm::Scene scene;
-  scene.camera.target = {0.0f, 0.0f, 0.0f};
-  scene.objects.push_back({mesh, material, glm::mat4{1.0f}});
-  wyrm::core::InputState input;
-  wyrm::core::FixedStepClock clock;
-  input.setKey(wyrm::core::Key::D, true);  // 桌面输入由 Window::pollEvents 填入同一状态
-  for (int i = 0; i < 10; ++i) {
-    input.beginStep();                    // 每个模拟步调用一次，再读取按键状态
-    const float dt = std::chrono::duration<float>(clock.advance().delta).count();
-    if (input.keyDown(wyrm::core::Key::D)) scene.objects[0].transform[3].x += dt;
-  }
-  renderer.renderFrame(scene);            // 绘制在更新循环外
-  device.savePng("consumer-preview.png");
-}  // Scene/资源与 Renderer 都先于 Device 销毁
-```
+## Examples
 
-库还提供 `SpriteBatch`、内置/FreeType 字体、`Camera2D`、Clay UI、`DebugDraw3D`、显式共享 GPU 资源句柄及独立物理/音频模块。物理世界的 `step(dt)` 只前进一步；固定步长累积由游戏循环负责。
+<table>
+<tr>
+<td align="center"><a href="examples/moonwake/README.md"><img src="docs/images/moonwake.jpg" width="460" alt="夜渡 Moonwake 游戏画面"></a><br><a href="examples/moonwake/README.md"><strong>夜渡 Moonwake</strong></a><br>用四次冲刺点亮五盏河灯，借荷叶与池岸反弹并避开红刺。</td>
+<td align="center"><a href="examples/bellrunner/README.md"><img src="docs/images/bellrunner.jpg" width="460" alt="钟鸣谷 Bellrunner 游戏画面"></a><br><a href="examples/bellrunner/README.md"><strong>钟鸣谷 Bellrunner</strong></a><br>在时限内敲响三口钟、躲避红色回声并抵达山门。</td>
+</tr>
+</table>
+
+- [Hello World](examples/hello_world/README.md)：在窗口中移动方块，了解最小游戏循环。
+- [Skyline](examples/skyline/README.md)：用 2D 绘制构成繁星下的像素风城市夜景。
+- [Sun Archive](examples/sun_archive/README.md)：展示黄铜天文仪与建筑构成的 3D 场景。
+- [Triangle](examples/triangle/README.md)：从最小图形示例入门。
+
+## Documentation
+
+公共 C++ API 位于 [`include/wyrm/`](include/wyrm/)；从模块入口浏览实际头文件：
+
+- [Core](include/wyrm/core/)：[`input.hpp`](include/wyrm/core/input.hpp)、[`fixed_step_clock.hpp`](include/wyrm/core/fixed_step_clock.hpp)、[`geometry.hpp`](include/wyrm/core/geometry.hpp)、[`transform.hpp`](include/wyrm/core/transform.hpp)。
+- [Graphics](include/wyrm/graphics/device.hpp)。
+- [Platform](include/wyrm/platform/desktop.hpp)、[`window.hpp`](include/wyrm/platform/window.hpp)、[`vulkan_presenter.hpp`](include/wyrm/platform/vulkan_presenter.hpp)。
+- [Render2D](include/wyrm/render2d.hpp) 与 [字体 API](include/wyrm/render2d/font.hpp)；[Render3D](include/wyrm/render3d.hpp) 与 [基础网格](include/wyrm/render3d/primitives.hpp)。
+- [UI](include/wyrm/ui.hpp)、[2D Physics](include/wyrm/physics2d.hpp)、[3D Physics](include/wyrm/physics3d.hpp)、[Audio](include/wyrm/audio.hpp)、[GLB Assets](include/wyrm/assets.hpp)、[ImGui](include/wyrm/imgui.hpp)。
+
+更多内容：[仓库工具说明](tools/README.md)、[贡献指南](CONTRIBUTING.md)。
