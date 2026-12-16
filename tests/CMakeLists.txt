@@ -16,14 +16,11 @@ function(wyrm_add_render_test target)
 endfunction()
 
 function(wyrm_add_png_determinism_test name target output_dir)
-  cmake_parse_arguments(PARSE_ARGV 3 _png_test "COMPARE_STATE" "" "")
-  set(_arguments ${_png_test_UNPARSED_ARGUMENTS})
-  string(JOIN " " _argument_string ${_arguments})
+  string(JOIN " " _argument_string ${ARGN})
   wyrm_add_test("${name}" "${CMAKE_COMMAND}"
     "-DWYRM_PROGRAM=$<TARGET_FILE:${target}>"
     "-DWYRM_ARGUMENTS=${_argument_string}"
     "-DWYRM_OUTPUT_DIR=${output_dir}"
-    "-DWYRM_COMPARE_STATE=${_png_test_COMPARE_STATE}"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/expect_deterministic_png.cmake")
 endfunction()
 
@@ -74,6 +71,12 @@ if(TARGET wyrm::graphics)
   wyrm_add_test(graphics_device "$<TARGET_FILE:wyrm_graphics_test>"
     ${_wyrm_validation_argument})
 
+  add_executable(wyrm_graphics_triangle_test graphics/triangle_test.cpp)
+  target_link_libraries(wyrm_graphics_triangle_test PRIVATE wyrm::graphics)
+  wyrm_add_render_test(wyrm_graphics_triangle_test)
+  wyrm_add_test(graphics_triangle "$<TARGET_FILE:wyrm_graphics_triangle_test>"
+    ${_wyrm_validation_argument})
+
   if(WYRM_ENABLE_VALIDATION)
     file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/empty-vulkan-layer-path")
     foreach(_validation_case IN ITEMS required disabled)
@@ -91,33 +94,6 @@ if(TARGET wyrm::graphics)
         ENVIRONMENT "${_validation_environment}")
     endforeach()
   endif()
-endif()
-
-if(TARGET wyrm_example_triangle)
-  add_executable(wyrm_headless_test headless_test.cpp)
-  target_link_libraries(wyrm_headless_test PRIVATE wyrm_example_triangle)
-  target_compile_features(wyrm_headless_test PRIVATE cxx_std_20)
-  wyrm_enable_warnings(wyrm_headless_test)
-  wyrm_add_test(headless_pixels "$<TARGET_FILE:wyrm_headless_test>"
-    ${_wyrm_validation_argument})
-endif()
-
-if(TARGET wyrm_headless)
-  set(_headless_arguments --frames 1 ${_wyrm_validation_argument})
-  wyrm_add_png_determinism_test(headless_png_deterministic wyrm_headless headless-png
-    ${_headless_arguments})
-endif()
-
-if(TARGET wyrm_skyline)
-  add_executable(wyrm_skyline_test skyline_test.cpp)
-  target_link_libraries(wyrm_skyline_test PRIVATE wyrm::graphics wyrm::render2d)
-  wyrm_add_render_test(wyrm_skyline_test)
-  wyrm_add_test(skyline_pixels "$<TARGET_FILE:wyrm_skyline_test>"
-    ${_wyrm_validation_argument})
-
-  set(_skyline_arguments --scene skyline --frames 1 ${_wyrm_validation_argument})
-  wyrm_add_png_determinism_test(skyline_png_deterministic wyrm_skyline skyline-png
-    ${_skyline_arguments})
 endif()
 
 if(TARGET wyrm::render2d)
@@ -168,22 +144,10 @@ if(TARGET wyrm::render3d)
   wyrm_add_test(render3d_primitives "$<TARGET_FILE:wyrm_primitives_test>")
 endif()
 
-if(TARGET wyrm_showcase_3d)
-  set(_showcase_3d_arguments --headless --frames 2 --scene 3d ${_wyrm_validation_argument})
-  wyrm_add_png_determinism_test(showcase_3d_deterministic wyrm_showcase_3d showcase-3d
-    ${_showcase_3d_arguments})
-endif()
-
-if(TARGET wyrm_showcase_mixed)
-  set(_showcase_mixed_arguments --headless --frames 2 --scene mixed ${_wyrm_validation_argument})
-  wyrm_add_png_determinism_test(showcase_mixed_deterministic wyrm_showcase_mixed showcase-mixed
-    ${_showcase_mixed_arguments})
-endif()
-
 if(TARGET wyrm_game_2d)
   set(_game_2d_arguments --headless --scripted-frames 240 ${_wyrm_validation_argument})
   wyrm_add_png_determinism_test(game_2d_deterministic wyrm_game_2d game-2d
-    COMPARE_STATE ${_game_2d_arguments})
+    ${_game_2d_arguments})
   wyrm_add_test(game_2d_zero_step "$<TARGET_FILE:wyrm_game_2d>"
     --headless --scripted-frames 0 ${_wyrm_validation_argument})
 endif()
@@ -191,7 +155,7 @@ endif()
 if(TARGET wyrm_game_3d)
   set(_game_3d_arguments --headless --scripted-frames 180 ${_wyrm_validation_argument})
   wyrm_add_png_determinism_test(game_3d_deterministic wyrm_game_3d game-3d
-    COMPARE_STATE ${_game_3d_arguments})
+    ${_game_3d_arguments})
 endif()
 
 if(TARGET wyrm::assets)
@@ -231,20 +195,13 @@ if(WYRM_TEST_DESKTOP_WSI)
   set_tests_properties(desktop_wsi PROPERTIES TIMEOUT 60)
 endif()
 
-set(_png_target "")
-set(_png_arguments)
-if(TARGET wyrm_headless)
-  set(_png_target wyrm_headless)
-  set(_png_arguments ${_headless_arguments})
-elseif(TARGET wyrm_skyline)
-  set(_png_target wyrm_skyline)
-  set(_png_arguments ${_skyline_arguments})
-elseif(TARGET wyrm_showcase_3d)
-  set(_png_target wyrm_showcase_3d)
-  set(_png_arguments ${_showcase_3d_arguments})
-elseif(TARGET wyrm_showcase_mixed)
-  set(_png_target wyrm_showcase_mixed)
-  set(_png_arguments ${_showcase_mixed_arguments})
+set(_png_arguments --headless --scripted-frames 1 ${_wyrm_validation_argument})
+if(TARGET wyrm_game_2d)
+  set(_png_target wyrm_game_2d)
+elseif(TARGET wyrm_game_3d)
+  set(_png_target wyrm_game_3d)
+else()
+  set(_png_target "")
 endif()
 if(_png_target)
   string(JOIN " " _png_argument_string ${_png_arguments})

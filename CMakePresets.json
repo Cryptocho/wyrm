@@ -15,24 +15,6 @@
       "cacheVariables": { "WYRM_EXAMPLES": "hello_world", "BUILD_TESTING": "OFF" }
     },
     {
-      "name": "triangle",
-      "displayName": "Triangle",
-      "inherits": "core",
-      "cacheVariables": { "WYRM_EXAMPLES": "triangle" }
-    },
-    {
-      "name": "skyline",
-      "displayName": "Skyline",
-      "inherits": "core",
-      "cacheVariables": { "WYRM_EXAMPLES": "skyline" }
-    },
-    {
-      "name": "sun-archive",
-      "displayName": "Sun Archive",
-      "inherits": "core",
-      "cacheVariables": { "WYRM_EXAMPLES": "desktop" }
-    },
-    {
       "name": "moonwake",
       "displayName": "Moonwake",
       "inherits": "core",
@@ -48,17 +30,11 @@
   "buildPresets": [
     { "name": "core", "configurePreset": "core" },
     { "name": "hello", "configurePreset": "hello" },
-    { "name": "triangle", "configurePreset": "triangle" },
-    { "name": "skyline", "configurePreset": "skyline" },
-    { "name": "sun-archive", "configurePreset": "sun-archive" },
     { "name": "moonwake", "configurePreset": "moonwake" },
     { "name": "bellrunner", "configurePreset": "bellrunner" }
   ],
   "testPresets": [
     { "name": "core", "configurePreset": "core", "output": { "outputOnFailure": true } },
-    { "name": "triangle", "configurePreset": "triangle", "output": { "outputOnFailure": true } },
-    { "name": "skyline", "configurePreset": "skyline", "output": { "outputOnFailure": true } },
-    { "name": "sun-archive", "configurePreset": "sun-archive", "output": { "outputOnFailure": true } },
     { "name": "moonwake", "configurePreset": "moonwake", "output": { "outputOnFailure": true } },
     { "name": "bellrunner", "configurePreset": "bellrunner", "output": { "outputOnFailure": true } }
   ]

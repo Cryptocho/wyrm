@@ -1,8 +1,3 @@
-if("triangle" IN_LIST _WYRM_SELECTED_EXAMPLES OR
-   (_WYRM_STANDALONE AND BUILD_TESTING AND "graphics" IN_LIST _WYRM_MODULES AND
-     "triangle" IN_LIST _WYRM_REQUESTED_EXAMPLES))
-  add_subdirectory(triangle)
-endif()
 if("hello_world" IN_LIST _WYRM_SELECTED_EXAMPLES)
   add_subdirectory(hello_world)
 endif()
@@ -12,14 +7,6 @@ endif()
 if("bellrunner" IN_LIST _WYRM_SELECTED_EXAMPLES)
   add_subdirectory(bellrunner)
 endif()
-if("skyline" IN_LIST _WYRM_SELECTED_EXAMPLES)
-  add_subdirectory(skyline)
-endif()
-if("sun_archive" IN_LIST _WYRM_SELECTED_EXAMPLES OR
-   "mixed" IN_LIST _WYRM_SELECTED_EXAMPLES OR "desktop" IN_LIST _WYRM_SELECTED_EXAMPLES)
-  add_subdirectory(sun_archive)
-endif()
-
 set(_WYRM_CJK_FONT "")
 if("moonwake" IN_LIST _WYRM_SELECTED_EXAMPLES OR "bellrunner" IN_LIST _WYRM_SELECTED_EXAMPLES OR
    (_WYRM_STANDALONE AND BUILD_TESTING AND
@@ -94,8 +81,7 @@ if(TARGET wyrm_game_2d OR TARGET wyrm_game_3d)
 endif()
 
 foreach(_target IN ITEMS
-    wyrm_hello wyrm_headless wyrm_game_2d wyrm_game_3d wyrm_skyline
-    wyrm_showcase_3d wyrm_showcase_mixed wyrm_desktop)
+    wyrm_hello wyrm_game_2d wyrm_game_3d)
   if(TARGET ${_target})
     target_compile_features(${_target} PRIVATE cxx_std_20)
     wyrm_enable_warnings(${_target})

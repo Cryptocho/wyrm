@@ -4,9 +4,9 @@
 
 Wyrm is a modular C++20 game library for Linux with Vulkan 2D and 3D rendering, input, audio, and physics.
 
-| [Sun Archive · 3D](examples/sun_archive/README.md) | [Skyline · 2D](examples/skyline/README.md) |
+| [Moonwake · 2D](examples/moonwake/README.md) | [Bellrunner · 3D](examples/bellrunner/README.md) |
 | --- | --- |
-| ![Sun Archive](docs/images/sun-archive.jpg) | ![Skyline](docs/images/skyline.jpg) |
+| ![Moonwake](docs/images/moonwake.jpg) | ![Bellrunner](docs/images/bellrunner.jpg) |
 
 ## Quick Start
 
@@ -85,14 +85,12 @@ Set `WYRM_MODULES` before `add_subdirectory`. Link `wyrm::<name>` for each modul
 
 ## Examples
 
-Use `cmake --preset <name>` then `cmake --build --preset <name>`. [Example presets](CMakePresets.json): `hello`, `triangle`, `skyline`, `sun-archive`, `moonwake`, `bellrunner`.
+Use `cmake --preset <name>` then `cmake --build --preset <name>`. Example presets: `hello`, `moonwake`, `bellrunner`.
 
-| [Moonwake](examples/moonwake/README.md) | [Bellrunner](examples/bellrunner/README.md) |
-| --- | --- |
-| ![Moonwake](docs/images/moonwake.jpg) | ![Bellrunner](docs/images/bellrunner.jpg) |
-| [2D gameplay](examples/moonwake/main.cpp) | [3D gameplay](examples/bellrunner/main.cpp) |
+- `moonwake` · [Moonwake](examples/moonwake/README.md) · 2D · [source](examples/moonwake/main.cpp)
+- `bellrunner` · [Bellrunner](examples/bellrunner/README.md) · 3D · [source](examples/bellrunner/main.cpp)
 
 ## Documentation
 
-- [Public headers](include/wyrm/) · [Standalone project](examples/hello_world/CMakeLists.txt) · [Fixed-step game loop](examples/common/game_loop.hpp) · [Offscreen triangle](examples/triangle/README.md)
-- [Agent instructions](AGENTS.md) · [Build and test guide](CONTRIBUTING.md) · [Asset tools](tools/README.md)
+- [Public headers](include/wyrm/) · [Standalone project](examples/hello_world/CMakeLists.txt) · [Fixed-step game loop](examples/common/game_loop.hpp)
+- [Agent instructions](AGENTS.md) · [Build and test guide](CONTRIBUTING.md)

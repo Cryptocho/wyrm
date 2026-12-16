@@ -3,32 +3,16 @@ set(_WYRM_REQUESTED_EXAMPLES ${WYRM_EXAMPLES})
 set(_WYRM_DISABLE_EXAMPLES OFF)
 
 if(NOT DEFINED WYRM_MODULES AND NOT DEFINED WYRM_EXAMPLES)
-  foreach(_example_option IN ITEMS
-      "WYRM_BUILD_HEADLESS;triangle"
-      "WYRM_BUILD_2D;skyline"
-      "WYRM_BUILD_3D;sun_archive"
-      "WYRM_BUILD_MIXED;mixed"
-      "WYRM_BUILD_GAME_2D;moonwake"
-      "WYRM_BUILD_GAME_3D;bellrunner")
-    list(GET _example_option 0 _option)
-    list(GET _example_option 1 _example)
-    if(${_option})
-      list(APPEND _WYRM_REQUESTED_EXAMPLES "${_example}")
-    endif()
-  endforeach()
-
-  if(WYRM_BUILD_UI)
-    list(APPEND _WYRM_REQUESTED_MODULES ui)
-  elseif(NOT DEFINED WYRM_BUILD_UI AND (WYRM_BUILD_2D OR WYRM_BUILD_MIXED))
-    list(APPEND _WYRM_REQUESTED_MODULES ui)
+  if(WYRM_BUILD_GAME_2D)
+    list(APPEND _WYRM_REQUESTED_EXAMPLES moonwake)
+  endif()
+  if(WYRM_BUILD_GAME_3D)
+    list(APPEND _WYRM_REQUESTED_EXAMPLES bellrunner)
   endif()
   if(WYRM_BUILD_DESKTOP)
     list(APPEND _WYRM_REQUESTED_MODULES platform)
-    if(WYRM_BUILD_3D)
-      list(APPEND _WYRM_REQUESTED_EXAMPLES desktop)
-    endif()
   endif()
-  foreach(_suffix IN ITEMS AUDIO PHYSICS2D PHYSICS3D IMGUI)
+  foreach(_suffix IN ITEMS UI AUDIO PHYSICS2D PHYSICS3D IMGUI)
     if(WYRM_BUILD_${_suffix})
       string(TOLOWER "${_suffix}" _module)
       list(APPEND _WYRM_REQUESTED_MODULES "${_module}")

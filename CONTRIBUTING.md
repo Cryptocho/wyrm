@@ -4,16 +4,14 @@
 
 ## 选择模块与程序
 
-预设提供常用的构建组合；需要自选时，可分别用 `WYRM_MODULES` 选择库模块、`WYRM_EXAMPLES` 选择程序：
+当前预设为 `core`、`hello`、`moonwake` 和 `bellrunner`。需要自选时，可用 `WYRM_MODULES` 选择库模块、`WYRM_EXAMPLES` 选择程序：
 
 ```sh
-cmake -S . -B build/custom \
-  -DWYRM_MODULES='render2d;render3d' \
-  -DWYRM_EXAMPLES='moonwake;bellrunner'
-cmake --build build/custom
+cmake -S . -B build/offscreen -DWYRM_EXAMPLES='moonwake;bellrunner'
+cmake --build build/offscreen
 ```
 
-预设决定配置和构建哪些目标；`--headless` 则是部分可执行程序的运行时选项，用于不创建窗口的离屏运行。它不替代 CMake 配置，也不免除 Vulkan 驱动/设备要求。
+该配置不启用 `platform`，两个游戏会以离屏方式运行；仍需要可用的 Vulkan 驱动和设备。若构建包含 `platform`，游戏可用 `--headless` 在运行时选择离屏模式。
 
 ## 配置、构建与测试
 
@@ -25,27 +23,27 @@ cmake --build --preset core
 ctest --preset core
 ```
 
-在 `triangle` 上开启 Vulkan 验证层，需要可用的 Vulkan 设备和 validation layer：
-
-```sh
-cmake --preset triangle -DWYRM_ENABLE_VALIDATION=ON
-cmake --build --preset triangle
-ctest --preset triangle
-```
-
 测试按启用的模块注册。图形和游戏测试通过离屏 Vulkan 渲染，不需要 `DISPLAY` 或 `WAYLAND_DISPLAY`，但仍需要 Vulkan 驱动。
 
-确定性测试会用相同参数运行示例两次，检查输出 PNG 字节完全一致；游戏测试还会比较状态摘要。构建对应游戏后，运行 `ctest --preset moonwake` 或 `ctest --preset bellrunner`。
+确定性测试会用相同参数运行游戏两次，检查输出 PNG 字节完全一致；游戏测试还会比较状态摘要。分别通过 `cmake --preset moonwake` 或 `cmake --preset bellrunner` 配置、构建后，可运行对应的 `ctest --preset moonwake` 或 `ctest --preset bellrunner`。
+
+启用 Vulkan 验证层需要可用的 Vulkan 设备和 validation layer：
+
+```sh
+cmake --preset bellrunner -DWYRM_ENABLE_VALIDATION=ON
+cmake --build --preset bellrunner
+ctest --preset bellrunner
+```
 
 桌面 WSI 测试与普通离屏测试刻意分开，默认关闭。仅在**真实、隔离且可用的桌面显示会话**中开启并运行：
 
 ```sh
-cmake --preset sun-archive -DWYRM_TEST_DESKTOP_WSI=ON
-cmake --build --preset sun-archive
-ctest --preset sun-archive -R '^desktop_wsi$'
+cmake --preset bellrunner -B build/wsi -DWYRM_TEST_DESKTOP_WSI=ON
+cmake --build build/wsi --target desktop_test
+ctest --test-dir build/wsi -R '^desktop_wsi$'
 ```
 
-不要在无显示器的 CI 或共享桌面会话中运行 WSI 测试。WSI 还需要 Vulkan 设备；显示会话和 Vulkan 是两项独立条件。
+不要在无显示器的 CI 或共享桌面会话中运行 WSI 测试。该测试需要 `platform` 与 Render3D 模块，也需要 Vulkan 设备；显示会话和 Vulkan 是两项独立条件。
 
 ## 可选：Linux IME 实验支持
 
@@ -92,4 +90,4 @@ build/consumer/wyrm_external_consumer examples/bellrunner/data/bell/runner.glb b
 
 ## 示例与资源
 
-示例各自的 `README.md` 说明启动方式、控制、命令行参数和素材位置；可从 [examples](examples/) 目录浏览。Blender 资产生成器的用法见 [`tools/README.md`](tools/README.md)。
+游戏各自的 `README.md` 说明启动方式、控制、命令行参数和素材位置；可从 [examples](examples/) 目录浏览。
