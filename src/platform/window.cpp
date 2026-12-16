@@ -184,7 +184,7 @@ struct Window::Impl final {
   bool ownsGlfwLease = false;
   std::vector<KeyChange> pendingKeys;
   std::vector<ButtonChange> pendingButtons;
-  std::optional<core::Rect2D> textInputArea;
+  std::optional<core::TextInputArea> textInputArea;
   glm::vec2 pendingCursorPosition{0.0f};
   glm::vec2 pendingCursorDelta{0.0f};
   glm::vec2 pendingScrollDelta{0.0f};
@@ -195,6 +195,7 @@ struct Window::Impl final {
   bool pendingCursorPositionValid = false;
   bool cancelInputPending = false;
   bool preeditPending = false;
+  bool resettingTextInput = false;
   bool focused = false;
   bool textInputAreaConfigured = false;
   bool textInputAreaNeedsRefresh = false;
@@ -303,7 +304,8 @@ void Window::Impl::scrollCallback(GLFWwindow* window, double x, double y) {
 
 void Window::Impl::characterCallback(GLFWwindow* window, unsigned int codepoint) {
   auto* impl = static_cast<Impl*>(glfwGetWindowUserPointer(window));
-  if (!impl) return;
+  // Some platforms report a discarded composition as committed text while focus resets.
+  if (!impl || impl->resettingTextInput) return;
   captureCallbackError(*impl, [&] {
     impl->pendingText.push_back(static_cast<char32_t>(codepoint));
   });
@@ -437,12 +439,22 @@ void Window::pollEvents(core::InputState& input) const {
   if (callbackError) std::rethrow_exception(callbackError);
 }
 
-void Window::setTextInputArea(std::optional<core::Rect2D> area) {
-#ifdef GLFW_IME
-  if (impl_->textInputArea && !area) {
+void Window::setTextInputArea(std::optional<core::TextInputArea> area) {
+  const bool resetTextInput =
+      impl_->textInputArea && (!area || impl_->textInputArea->focusId != area->focusId);
+  if (resetTextInput) {
     impl_->pendingPreedit.clear();
     impl_->pendingPreeditCaret = 0;
     impl_->preeditPending = true;
+  }
+#ifdef GLFW_IME
+  if (resetTextInput && impl_->textInputFocused.value_or(false)) {
+    // A geometry update only moves the candidate rectangle. Ending or changing
+    // fields needs a fresh IME session so old composition cannot leak forward.
+    impl_->resettingTextInput = true;
+    glfwSetTextInputFocus(impl_->window, GLFW_FALSE);
+    impl_->resettingTextInput = false;
+    impl_->textInputFocused = false;
   }
 #endif
   impl_->textInputArea = area;

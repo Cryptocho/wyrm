@@ -205,6 +205,19 @@ void declareTextField(Context& ui, const wyrm::core::InputState& input, std::str
   ui.finish();
 }
 
+void declareTwoTextFields(Context& ui, const wyrm::core::InputState& input, std::string& first,
+                          std::string& second) {
+  PanelStyle root;
+  root.direction = wyrm::ui::Direction::Row;
+  root.gap = 4.0f;
+  ui.begin(input, {128.0f, 48.0f}, 1.0f / 60.0f, root);
+  wyrm::ui::TextFieldStyle style;
+  style.size = {Axis::fixed(48.0f), Axis::fixed(28.0f)};
+  ui.textField("first", first, style);
+  ui.textField("second", second, style);
+  ui.finish();
+}
+
 void declareScrollableTextField(Context& ui, const wyrm::core::InputState& input, std::string& value) {
   ui.begin(input, {128.0f, 64.0f});
   PanelStyle scroll;
@@ -472,6 +485,126 @@ void runTextFieldChecks(wyrm::render2d::Font& font) {
     declareTextField(editUi, editInput, editValue);
     require(editValue == "外成",
             "Composition preview must target selection start and commit only the replacement, despite ending-step shortcuts");
+  }
+
+  {
+    Context focusUi(font);
+    wyrm::core::InputState focusInput;
+    std::string firstValue;
+    std::string secondValue = "BC";
+    focusInput.beginStep();
+    declareTwoTextFields(focusUi, focusInput, firstValue, secondValue);
+    const auto firstBounds = focusUi.bounds("first").rect;
+    const auto secondBounds = focusUi.bounds("second").rect;
+
+    focusInput.setMousePosition({firstBounds.x + firstBounds.width * 0.5f,
+                                 firstBounds.y + firstBounds.height * 0.5f});
+    focusInput.setMouseButton(wyrm::core::MouseButton::Left, true);
+    focusInput.setMouseButton(wyrm::core::MouseButton::Left, false);
+    focusInput.beginStep();
+    declareTwoTextFields(focusUi, focusInput, firstValue, secondValue);
+    focusInput.setPreedit(U"候補", 2);
+    focusInput.beginStep();
+    declareTwoTextFields(focusUi, focusInput, firstValue, secondValue);
+    require(focusUi.textInputArea().has_value() && focusUi.textInputArea()->focusId != 0,
+            "A focused text field must expose its own stable IME focus identity");
+    const auto firstFocusId = focusUi.textInputArea()->focusId;
+
+    const float editScale = 16.0f / std::max(font.lineHeight(), 1.0f);
+    const float expectedSecondCaret =
+        secondBounds.x + 8.0f + font.measureText("B", editScale).x;
+    focusInput.setMousePosition(
+        {expectedSecondCaret, secondBounds.y + secondBounds.height * 0.5f});
+    focusInput.setMouseButton(wyrm::core::MouseButton::Left, true);
+    focusInput.setMouseButton(wyrm::core::MouseButton::Left, false);
+    focusInput.beginStep();
+    declareTwoTextFields(focusUi, focusInput, firstValue, secondValue);
+    require(focusUi.textInputArea().has_value() &&
+                focusUi.textInputArea()->focusId != 0 &&
+                focusUi.textInputArea()->focusId != firstFocusId &&
+                std::abs(focusUi.textInputArea()->x - expectedSecondCaret) < 0.5f &&
+                secondValue == "BC",
+            "Switching fields must cancel the old preview and restore click-based caret placement");
+
+    focusInput.beginStep();
+    declareTwoTextFields(focusUi, focusInput, firstValue, secondValue);
+    require(focusUi.textInputArea().has_value() &&
+                std::abs(focusUi.textInputArea()->x - expectedSecondCaret) < 0.5f,
+            "A stale preedit retained by InputState must not reappear on later steps");
+    focusInput.setPreedit(U"新", 1);
+    focusInput.beginStep();
+    declareTwoTextFields(focusUi, focusInput, firstValue, secondValue);
+    require(secondValue == "BC" && focusUi.textInputArea().has_value() &&
+                std::abs(focusUi.textInputArea()->x -
+                         (expectedSecondCaret + font.measureText("新", editScale).x)) < 0.5f,
+            "The new field must accept its own composition at the click-position caret");
+    focusInput.setPreedit(U"", 0);
+    focusInput.pushText("新");
+    focusInput.beginStep();
+    declareTwoTextFields(focusUi, focusInput, firstValue, secondValue);
+    require(secondValue == "B新C" && firstValue.empty() && focusUi.textInputArea().has_value() &&
+                std::abs(focusUi.textInputArea()->x -
+                         (expectedSecondCaret + font.measureText("新", editScale).x)) < 0.5f,
+            "The new field must commit its IME text at the click position without altering the old field");
+    focusInput.pushText("x");
+    focusInput.beginStep();
+    declareTwoTextFields(focusUi, focusInput, firstValue, secondValue);
+    require(secondValue == "B新xC",
+            "Normal text must remain available immediately after switching fields");
+    focusInput.setKey(wyrm::core::Key::Home, true);
+    focusInput.beginStep();
+    declareTwoTextFields(focusUi, focusInput, firstValue, secondValue);
+    focusInput.setKey(wyrm::core::Key::Home, false);
+    focusInput.setPreedit(U"候補", 2);
+    focusInput.beginStep();
+    declareTwoTextFields(focusUi, focusInput, firstValue, secondValue);
+    const float resetCaretX = secondBounds.x + 8.0f;
+    require(focusUi.textInputArea().has_value() &&
+                focusUi.textInputArea()->x > resetCaretX,
+            "The reset regression must begin with an active preview");
+    focusInput.reset();
+    focusInput.beginStep();
+    declareTwoTextFields(focusUi, focusInput, firstValue, secondValue);
+    require(secondValue == "B新xC" && focusUi.textInputArea().has_value() &&
+                std::abs(focusUi.textInputArea()->x - resetCaretX) < 0.5f,
+            "Resetting InputState must clear its preedit from the focused field without moving the caret");
+  }
+
+  {
+    Context borderedUi(font);
+    wyrm::core::InputState borderedInput;
+    std::string value;
+    wyrm::ui::TextFieldStyle style;
+    style.size = {Axis::fixed(112.0f), Axis::fixed(28.0f)};
+    style.padding = {7.0f, 3.0f, 11.0f, 6.0f};
+    style.borderWidth = {4.0f, 2.0f, 5.0f, 8.0f};
+    const auto declareBorderedField = [&] {
+      borderedUi.begin(borderedInput, {128.0f, 48.0f});
+      borderedUi.textField("bordered", value, style);
+      borderedUi.finish();
+    };
+    borderedInput.setMousePosition({20.0f, 14.0f});
+    borderedInput.setMouseButton(wyrm::core::MouseButton::Left, true);
+    borderedInput.setMouseButton(wyrm::core::MouseButton::Left, false);
+    borderedInput.beginStep();
+    declareBorderedField();
+    const auto bounds = borderedUi.bounds("bordered").rect;
+    const auto emptyCaret = borderedUi.textInputArea();
+    require(emptyCaret.has_value() &&
+                std::abs(emptyCaret->x - (bounds.x + style.padding.left)) < 0.5f,
+            "An empty field's caret must start at its text origin, excluding asymmetric borders");
+
+    borderedInput.pushText("x");
+    borderedInput.beginStep();
+    declareBorderedField();
+    borderedInput.setKey(wyrm::core::Key::Home, true);
+    borderedInput.beginStep();
+    declareBorderedField();
+    const auto textCaret = borderedUi.textInputArea();
+    require(emptyCaret.has_value() && textCaret.has_value() &&
+                std::abs(emptyCaret->x - textCaret->x) < 0.5f &&
+                std::abs(emptyCaret->y - textCaret->y) < 0.5f,
+            "The empty caret must align with the text node after input, including vertically");
   }
 
   Context scrollUi(font);

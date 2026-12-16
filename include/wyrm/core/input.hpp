@@ -2,6 +2,8 @@
 
 #include <glm/glm.hpp>
 
+#include <wyrm/core/geometry.hpp>
+
 #include <array>
 #include <bitset>
 #include <cstddef>
@@ -11,6 +13,15 @@
 #include <string_view>
 
 namespace wyrm::core {
+
+// An IME candidate area tied to the text field that owns the composition.
+// A zero focusId is reserved for manually positioned rectangles without an editor identity.
+struct TextInputArea : Rect2D {
+  std::uint64_t focusId = 0;
+
+  TextInputArea() = default;
+  TextInputArea(Rect2D rect, std::uint64_t focus = 0) : Rect2D(rect), focusId(focus) {}
+};
 
 enum class Key : std::uint16_t {
   A,

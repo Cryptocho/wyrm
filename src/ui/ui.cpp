@@ -929,7 +929,7 @@ struct Context::Impl final {
   std::string inputText;
   std::string preeditText;
   std::size_t preeditCaret = 0;
-  std::optional<core::Rect2D> textInputArea;
+  std::optional<core::TextInputArea> textInputArea;
   std::string focusedFieldId;
   EditState edit{};
   std::function<std::string()> clipboardReader;
@@ -953,8 +953,10 @@ void Context::begin(const core::InputState& input, glm::vec2 viewport, float del
   impl_->scroll = input.scrollDelta();
   impl_->deltaTime = std::max(deltaTime, 0.0f);
   impl_->inputCancelled = input.cancelled();
-  impl_->preeditText = input.preeditText();
-  impl_->preeditCaret = input.preeditCaret();
+  if (input.preeditChanged() || input.preeditText().empty()) {
+    impl_->preeditText = input.preeditText();
+    impl_->preeditCaret = input.preeditCaret();
+  }
   impl_->preeditActive = !impl_->preeditText.empty();
   impl_->suppressCompositionKeys =
       impl_->preeditActive || (input.preeditChanged() && previousPreeditActive);
@@ -1280,6 +1282,10 @@ void Context::finish() {
     if (hoveredNode != nullptr && hoveredNode->kind == Impl::Kind::TextField) {
       clickedFieldWasAlreadyFocused = impl_->focusedFieldId == hoveredNode->id;
       if (impl_->focusedFieldId != hoveredNode->id) {
+        impl_->preeditText.clear();
+        impl_->preeditCaret = 0;
+        impl_->preeditActive = false;
+        impl_->suppressCompositionKeys = false;
         impl_->focusedFieldId = hoveredNode->id;
         impl_->edit.originalValue = hoveredNode->text;
         impl_->edit.lastValue = hoveredNode->text;
@@ -1396,20 +1402,22 @@ void Context::finish() {
       const float scale = fontSize / std::max(impl_->font.lineHeight(), 1.0f);
       if (textData.found && textData.boundingBox.height > 0.0f) {
         impl_->textInputArea =
-            core::Rect2D{textData.boundingBox.x + impl_->font.measureText(caretPrefix, scale).x,
-                         textData.boundingBox.y, 1.0f, textData.boundingBox.height};
+            core::TextInputArea{
+                {textData.boundingBox.x + impl_->font.measureText(caretPrefix, scale).x,
+                 textData.boundingBox.y, 1.0f, textData.boundingBox.height},
+                static_cast<std::uint64_t>(node->clayId.id) + 1};
       } else {
         const Clay_ElementData fieldData = Clay_GetElementData(node->clayId);
         if (fieldData.found) {
-          const auto topInset = pixels(node->textFieldStyle.padding.top + node->textFieldStyle.borderWidth.top);
-          const auto bottomInset =
-              pixels(node->textFieldStyle.padding.bottom + node->textFieldStyle.borderWidth.bottom);
+          const auto topInset = pixels(node->textFieldStyle.padding.top);
+          const auto bottomInset = pixels(node->textFieldStyle.padding.bottom);
           const float innerHeight = std::max(fieldData.boundingBox.height - topInset - bottomInset, 0.0f);
           const float caretHeight = std::min(impl_->font.lineHeight() * scale, innerHeight);
           const float y = fieldData.boundingBox.y + topInset + std::max((innerHeight - caretHeight) * 0.5f, 0.0f);
-          const auto leftInset = pixels(node->textFieldStyle.padding.left + node->textFieldStyle.borderWidth.left);
+          const auto leftInset = pixels(node->textFieldStyle.padding.left);
           const float x = fieldData.boundingBox.x + leftInset + impl_->font.measureText(caretPrefix, scale).x;
-          impl_->textInputArea = core::Rect2D{x, y, 1.0f, caretHeight};
+          impl_->textInputArea =
+              core::TextInputArea{{x, y, 1.0f, caretHeight}, static_cast<std::uint64_t>(node->clayId.id) + 1};
         }
       }
       break;
@@ -1435,7 +1443,7 @@ bool Context::capturesKeyboard() const noexcept {
   return impl_->keyboardCaptureThisStep;
 }
 
-std::optional<core::Rect2D> Context::textInputArea() const noexcept {
+std::optional<core::TextInputArea> Context::textInputArea() const noexcept {
   return impl_->textInputArea;
 }
 

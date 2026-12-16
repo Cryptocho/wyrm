@@ -2,7 +2,6 @@
 
 #include <glm/glm.hpp>
 
-#include <wyrm/core/geometry.hpp>
 #include <wyrm/core/input.hpp>
 #include <wyrm/render2d.hpp>
 
@@ -153,7 +152,7 @@ class Context final {
   [[nodiscard]] bool capturesPointer() const noexcept;
   [[nodiscard]] bool capturesKeyboard() const noexcept;
   // Framebuffer-pixel caret area for platform IME placement; empty without a focused text field.
-  [[nodiscard]] std::optional<core::Rect2D> textInputArea() const noexcept;
+  [[nodiscard]] std::optional<core::TextInputArea> textInputArea() const noexcept;
   [[nodiscard]] Interaction interaction(std::string_view id) const noexcept;
   [[nodiscard]] bool hovered(std::string_view id) const noexcept;
   [[nodiscard]] bool clicked(std::string_view id) const noexcept;

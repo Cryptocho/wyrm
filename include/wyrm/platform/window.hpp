@@ -1,7 +1,6 @@
 #pragma once
 
 #include <wyrm/core/extent.hpp>
-#include <wyrm/core/geometry.hpp>
 #include <wyrm/core/input.hpp>
 
 #include <cstdint>
@@ -44,7 +43,7 @@ class Window final {
   // GLFW client-area coordinates are scaled by framebufferScale() before entering InputState.
   void pollEvents(core::InputState& input) const;
   // Positions the IME candidate area in framebuffer pixels; nullopt exits text input.
-  void setTextInputArea(std::optional<core::Rect2D> area);
+  void setTextInputArea(std::optional<core::TextInputArea> area);
   [[nodiscard]] bool shouldClose() const noexcept;
   void requestClose() noexcept;
 
