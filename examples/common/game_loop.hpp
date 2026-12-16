@@ -80,6 +80,19 @@ inline std::uint32_t parseDimension(std::string_view value, std::string_view opt
   return static_cast<std::uint32_t>(parsed);
 }
 
+inline std::filesystem::path pathFromUtf8(std::string_view value) {
+#ifdef _WIN32
+  std::u8string encoded;
+  encoded.reserve(value.size());
+  for (const char byte : value) {
+    encoded.push_back(static_cast<char8_t>(static_cast<unsigned char>(byte)));
+  }
+  return std::filesystem::path(encoded);
+#else
+  return std::filesystem::path(std::string(value));
+#endif
+}
+
 inline Options parseOptions(int argc, char** argv) {
   Options options;
   for (int index = 1; index < argc; ++index) {
@@ -90,7 +103,7 @@ inline Options parseOptions(int argc, char** argv) {
       options.scriptedFrames = parseUnsigned(valueFor(index, argc, argv, argument), argument, true);
     } else if (argument == "--screenshot") {
       const auto value = valueFor(index, argc, argv, argument);
-      options.screenshot = std::filesystem::u8path(value.begin(), value.end());
+      options.screenshot = pathFromUtf8(value);
     } else if (argument == "--width") {
       options.width = parseDimension(valueFor(index, argc, argv, argument), argument);
     } else if (argument == "--height") {
@@ -99,10 +112,10 @@ inline Options parseOptions(int argc, char** argv) {
       options.validation = true;
     } else if (argument == "--font") {
       const auto value = valueFor(index, argc, argv, argument);
-      options.font = std::filesystem::u8path(value.begin(), value.end());
+      options.font = pathFromUtf8(value);
     } else if (argument == "--data") {
       const auto value = valueFor(index, argc, argv, argument);
-      options.data = std::filesystem::u8path(value.begin(), value.end());
+      options.data = pathFromUtf8(value);
     } else if (argument == "--help" || argument == "-h") {
       options.help = true;
       return options;
@@ -166,14 +179,14 @@ inline std::optional<std::filesystem::path> configuredFont(
   }
 #else
   if (const char* environmentFont = std::getenv("WYRM_FONT"); environmentFont && *environmentFont)
-    return std::filesystem::u8path(environmentFont);
+    return pathFromUtf8(environmentFont);
 #endif
   std::error_code error;
   const auto bundledFont = dataDir / "font.otf";
   if (std::filesystem::is_regular_file(bundledFont, error)) return bundledFont;
 #ifdef WYRM_EXAMPLE_FONT
   if (std::string_view(WYRM_EXAMPLE_FONT).size() != 0)
-    return std::filesystem::u8path(WYRM_EXAMPLE_FONT);
+    return pathFromUtf8(WYRM_EXAMPLE_FONT);
 #endif
 #ifdef _WIN32
   std::vector<wchar_t> windowsDirectory(32768);

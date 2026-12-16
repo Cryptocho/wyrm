@@ -14,7 +14,7 @@ Linux 桌面构建需要 X11 开发头文件（X11、XRandR、Xinerama、XKB、X
 
 ```powershell
 git clone https://github.com/microsoft/vcpkg.git build/vcpkg
-git -C build/vcpkg checkout 9e593bb18ea69cc5095e012465dcd675a822ed0d
+git -C build/vcpkg checkout 69ccac13b144635f9144fc2aa83767c0b9d6a056
 .\build\vcpkg\bootstrap-vcpkg.bat
 $triplet = 'x64-windows-static-md'
 $vcpkg = "$PWD/build/vcpkg/vcpkg.exe"
@@ -30,10 +30,10 @@ cmake --build --preset hello
 .\build\hello\wyrm_hello.exe
 ```
 
-Moonwake 和 Bellrunner 还需要 Box2D、Jolt、Vorbis 与 Clay：
+Moonwake 和 Bellrunner 还需要 Box2D、Jolt、Vorbis、Clay 与 fastgltf：
 
 ```powershell
-& $vcpkg install glm glslang box2d joltphysics freetype 'harfbuzz[freetype]' libvorbis clay --triplet $triplet
+& $vcpkg install glm glslang box2d joltphysics freetype 'harfbuzz[freetype]' libvorbis clay fastgltf --triplet $triplet
 cmake --preset moonwake -G Ninja -DCMAKE_TOOLCHAIN_FILE="$toolchain" -DVCPKG_TARGET_TRIPLET=$triplet
 cmake --build --preset moonwake
 .\build\moonwake\wyrm_game_2d.exe

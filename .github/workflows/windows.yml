@@ -8,9 +8,9 @@ permissions:
   contents: read
 
 env:
-  VCPKG_COMMIT: 9e593bb18ea69cc5095e012465dcd675a822ed0d
+  VCPKG_COMMIT: 69ccac13b144635f9144fc2aa83767c0b9d6a056
   VCPKG_TRIPLET: x64-windows-static-md
-  VCPKG_PACKAGES: "glm glslang box2d joltphysics freetype harfbuzz[freetype] libvorbis clay imgui[vulkan-binding]"
+  VCPKG_PACKAGES: "glm glslang box2d joltphysics freetype harfbuzz[freetype] libvorbis clay imgui[vulkan-binding] fastgltf"
   VULKAN_SDK_VERSION: 1.4.370.0
 
 jobs:

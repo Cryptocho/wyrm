@@ -79,14 +79,15 @@ void testHeadlessPlayback() {
 
   const auto uniquePart =
       std::chrono::steady_clock::now().time_since_epoch().count();
-  const auto fixturePath = std::filesystem::temp_directory_path() /
-                           std::filesystem::u8path(
-                               "wyrm-audio-" + std::to_string(uniquePart) +
-                               "-音频.wav");
-  const auto longFixturePath = std::filesystem::temp_directory_path() /
-                               std::filesystem::u8path(
-                                   "wyrm-audio-stream-" +
-                                   std::to_string(uniquePart) + "-音频.wav");
+  auto fixtureName =
+      std::filesystem::path("wyrm-audio-" + std::to_string(uniquePart));
+  fixtureName += std::filesystem::path(u8"-音频.wav");
+  auto longFixtureName =
+      std::filesystem::path("wyrm-audio-stream-" + std::to_string(uniquePart));
+  longFixtureName += std::filesystem::path(u8"-音频.wav");
+  const auto fixturePath = std::filesystem::temp_directory_path() / fixtureName;
+  const auto longFixturePath =
+      std::filesystem::temp_directory_path() / longFixtureName;
   writeWaveFixture(fixturePath);
   writeWaveFixture(longFixturePath, 8 * 22'050);
 

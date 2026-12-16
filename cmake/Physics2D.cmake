@@ -1,4 +1,4 @@
-find_package(box2d CONFIG REQUIRED)
+find_package(box2d 3.2.0 CONFIG REQUIRED)
 
 add_library(wyrm_physics2d STATIC
   "${_WYRM_SOURCE_DIR}/src/physics2d/physics2d.cpp")

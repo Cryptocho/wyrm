@@ -2,21 +2,6 @@ include_guard(GLOBAL)
 
 
 if(WIN32)
-  set(_WYRM_VULKAN_SDK_INCLUDE_DIR "$ENV{VULKAN_SDK}/Include")
-  set(_WYRM_VULKAN_SDK_LIBRARY "$ENV{VULKAN_SDK}/Lib/vulkan-1.lib")
-  if(NOT EXISTS "${_WYRM_VULKAN_SDK_INCLUDE_DIR}/vulkan/vulkan_core.h" OR
-     NOT EXISTS "${_WYRM_VULKAN_SDK_LIBRARY}")
-    message(FATAL_ERROR
-      "The Vulkan SDK must provide Include/vulkan/vulkan_core.h and "
-      "Lib/vulkan-1.lib; set VULKAN_SDK to the SDK root.")
-  endif()
-
-  # vcpkg's Vulkan port may have already populated these FindVulkan cache
-  # entries with its older headers. Pin both to the selected SDK instead.
-  set(Vulkan_INCLUDE_DIR "${_WYRM_VULKAN_SDK_INCLUDE_DIR}" CACHE PATH
-    "Vulkan SDK include directory" FORCE)
-  set(Vulkan_LIBRARY "${_WYRM_VULKAN_SDK_LIBRARY}" CACHE FILEPATH
-    "Vulkan SDK loader library" FORCE)
   find_package(Vulkan 1.4.363 REQUIRED)
 else()
   find_package(Vulkan REQUIRED)
@@ -31,11 +16,6 @@ add_library(wyrm_lvk_backend STATIC
   "${SPIRV_REFLECT_SOURCE_DIR}/spirv_reflect.c")
 target_compile_features(wyrm_lvk_backend PUBLIC cxx_std_20)
 target_compile_definitions(wyrm_lvk_backend PRIVATE LVK_WITH_RAW_VULKAN=1)
-if(WIN32)
-  # Keep the SDK headers ahead of CMake's system include dirs from vcpkg for
-  # every target consuming LVK, not just the Vulkan::Vulkan link interface.
-  target_include_directories(wyrm_lvk_backend BEFORE PUBLIC "${Vulkan_INCLUDE_DIR}")
-endif()
 target_include_directories(wyrm_lvk_backend SYSTEM PRIVATE
   "${LVK_SOURCE_DIR}"
   "${LVK_SOURCE_DIR}/lvk"

@@ -79,10 +79,10 @@ Set `WYRM_MODULES` before `add_subdirectory`. Link `wyrm::<name>` for each modul
 | [`render2d`](include/wyrm/render2d.hpp) | Sprites, shapes, text | `graphics`, FreeType, HarfBuzz, `slangc`, `spirv-val` |
 | [`render3d`](include/wyrm/render3d.hpp) | Scenes, materials, animation | `graphics`, `slangc`, `spirv-val` |
 | [`ui`](include/wyrm/ui.hpp) | Game UI | `render2d`, Clay |
-| [`imgui`](include/wyrm/imgui.hpp) | Debug overlay | `platform`, Dear ImGui 1.92 with Vulkan backend |
+| [`imgui`](include/wyrm/imgui.hpp) | Debug overlay | `platform`, Dear ImGui 1.93.1 with Vulkan backend |
 | [`assets`](include/wyrm/assets.hpp) | GLB import | `render3d`, fastgltf 1.0.2, simdjson 5.0.3+, simdutf 9.3.3+ |
 | [`audio`](include/wyrm/audio.hpp) | Sound and music | miniaudio with `extras/miniaudio_libvorbis.h`, libvorbisfile, threads |
-| [`physics2d`](include/wyrm/physics2d.hpp) | 2D bodies and queries | Box2D 3.x |
+| [`physics2d`](include/wyrm/physics2d.hpp) | 2D bodies and queries | Box2D 3.2 |
 | [`physics3d`](include/wyrm/physics3d.hpp) | 3D bodies and queries | Jolt Physics |
 
 ## Examples
