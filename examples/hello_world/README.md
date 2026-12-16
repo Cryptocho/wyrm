@@ -12,7 +12,15 @@ cmake --build build/hello-standalone --target wyrm_hello
 ./build/hello-standalone/wyrm_hello
 ```
 
-也可以使用仓库的 `hello` preset。构建需要 Vulkan 和图形模块依赖；Wyrm 会自动获取并构建固定的 GLFW，无需系统 GLFW。Linux 桌面构建还需要 X11 和 Wayland 开发依赖；运行需要桌面显示环境。
+Windows x64 请在 **Developer PowerShell for VS 2022**（x64）中运行；先按[开发指南](../../CONTRIBUTING.md#windows-x64)安装 Hello 所需的 vcpkg 包和 Vulkan SDK：
+
+```powershell
+cmake -S examples/hello_world -B build/hello-standalone -G Ninja -DCMAKE_TOOLCHAIN_FILE="$PWD/build/vcpkg/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static-md
+cmake --build build/hello-standalone --target wyrm_hello
+.\build\hello-standalone\wyrm_hello.exe
+```
+
+也可以使用仓库的 `hello` preset。桌面示例需要可用的 Vulkan 驱动/设备；运行时还需要桌面会话。Windows 构建由 CMake 获取并构建固定版本的 GLFW，不需要另装 GLFW；CMake 不会安装 vcpkg 依赖。Linux 桌面构建还需要 X11 和 Wayland 开发依赖。
 
 ## 关键选择
 

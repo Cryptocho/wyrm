@@ -13,6 +13,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -22,7 +23,14 @@ namespace wyrm::audio {
 namespace {
 
 [[nodiscard]] bool isVorbisPath(const char* filePath) {
-  auto extension = std::filesystem::path(filePath).extension().string();
+  const std::string_view value(filePath);
+  const auto separator = value.find_last_of("/\\");
+  const auto dot = value.find_last_of('.');
+  if (dot == std::string_view::npos ||
+      (separator != std::string_view::npos && dot < separator)) {
+    return false;
+  }
+  std::string extension(value.substr(dot));
   std::transform(extension.begin(), extension.end(), extension.begin(),
                  [](unsigned char character) {
                    return static_cast<char>(std::tolower(character));
@@ -105,7 +113,9 @@ ma_decoding_backend_vtable* gCustomDecoders[] = {&gVorbisBackend};
 [[nodiscard]] std::string resultMessage(const char* stage,
                                         const std::filesystem::path& path,
                                         ma_result result) {
-  return std::string("audio ") + stage + " '" + path.string() + "': " +
+  const auto pathText = path.u8string();
+  return std::string("audio ") + stage + " '" +
+         std::string(reinterpret_cast<const char*>(pathText.data()), pathText.size()) + "': " +
          ma_result_description(result) +
          " (supported formats: WAV, OGG Vorbis, MP3, FLAC)";
 }
@@ -684,11 +694,19 @@ Sound::Sound(AudioDevice& device, const std::filesystem::path& path)
   impl_->owner = device.impl_;
   impl_->sourcePath = path;
 
-  const auto result = ma_sound_init_from_file(
-      &impl_->owner->engine, path.string().c_str(),
+  const auto flags =
       MA_SOUND_FLAG_DECODE | MA_SOUND_FLAG_WAIT_INIT |
-          MA_SOUND_FLAG_NO_SPATIALIZATION,
-      &impl_->owner->sfxGroup, nullptr, &impl_->prototype);
+      MA_SOUND_FLAG_NO_SPATIALIZATION;
+#ifdef _WIN32
+  const auto result = ma_sound_init_from_file_w(
+      &impl_->owner->engine, path.c_str(), flags, &impl_->owner->sfxGroup,
+      nullptr, &impl_->prototype);
+#else
+  const auto nativePath = path.string();
+  const auto result = ma_sound_init_from_file(
+      &impl_->owner->engine, nativePath.c_str(), flags, &impl_->owner->sfxGroup,
+      nullptr, &impl_->prototype);
+#endif
   if (result != MA_SUCCESS) {
     throw std::runtime_error(resultMessage("sound load failed", path, result));
   }
@@ -728,10 +746,16 @@ Music::Music(AudioDevice& device, const std::filesystem::path& path)
   const auto loadFlags =
       MA_SOUND_FLAG_WAIT_INIT | MA_SOUND_FLAG_NO_SPATIALIZATION |
       MA_SOUND_FLAG_STREAM;
-  const auto filePath = impl_->sourcePath.string();
-  auto result = ma_sound_init_from_file(
-      &impl_->owner->engine, filePath.c_str(), loadFlags,
+#ifdef _WIN32
+  auto result = ma_sound_init_from_file_w(
+      &impl_->owner->engine, impl_->sourcePath.c_str(), loadFlags,
       &impl_->owner->musicGroup, nullptr, &impl_->sound);
+#else
+  const auto nativePath = impl_->sourcePath.string();
+  auto result = ma_sound_init_from_file(
+      &impl_->owner->engine, nativePath.c_str(), loadFlags,
+      &impl_->owner->musicGroup, nullptr, &impl_->sound);
+#endif
   if (result != MA_SUCCESS) {
     throw std::runtime_error(resultMessage("music load failed", path, result));
   }
@@ -758,8 +782,13 @@ Music::Music(AudioDevice& device, const std::filesystem::path& path)
       auto decoderConfig = ma_decoder_config_init_default();
       decoderConfig.ppCustomBackendVTables = gCustomDecoders;
       decoderConfig.customBackendCount = 1;
-      result = ma_decoder_init_file(filePath.c_str(), &decoderConfig,
+#ifdef _WIN32
+      result = ma_decoder_init_file_w(impl_->sourcePath.c_str(), &decoderConfig,
+                                      &impl_->decoder);
+#else
+      result = ma_decoder_init_file(nativePath.c_str(), &decoderConfig,
                                     &impl_->decoder);
+#endif
       if (result != MA_SUCCESS) {
         throw std::runtime_error(
             resultMessage("music load failed", path, result));

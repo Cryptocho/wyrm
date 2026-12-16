@@ -2,18 +2,29 @@
 
 #include "graphics/device_access.hpp"
 
+#define STBI_WINDOWS_UTF8
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
 
 #include <cstddef>
+#include <filesystem>
 #include <memory>
 #include <stdexcept>
 #include <string>
 
 namespace wyrm::graphics::detail {
 
+namespace {
+
+std::string pathToUtf8(const std::filesystem::path& path) {
+  const auto value = path.u8string();
+  return {reinterpret_cast<const char*>(value.data()), value.size()};
+}
+
+}  // namespace
+
 RgbaImage loadRgbaImage(const std::filesystem::path& path) {
-  const std::string filename = path.string();
+  const std::string filename = pathToUtf8(path);
   int width = 0;
   int height = 0;
   if (!stbi_info(filename.c_str(), &width, &height, nullptr)) {
@@ -31,8 +42,8 @@ RgbaImage loadRgbaImage(const std::filesystem::path& path) {
 
   int decodedWidth = 0;
   int decodedHeight = 0;
-  stbi_uc* decoded = stbi_load(filename.c_str(), &decodedWidth, &decodedHeight,
-                               nullptr, STBI_rgb_alpha);
+  stbi_uc* decoded = stbi_load(filename.c_str(), &decodedWidth, &decodedHeight, nullptr,
+                               STBI_rgb_alpha);
   if (decoded == nullptr) {
     const char* reason = stbi_failure_reason();
     throw std::runtime_error("cannot load image '" + filename + "': " +

@@ -2,7 +2,7 @@
 
 ## What is Wyrm
 
-Wyrm is a modular C++20 game library for Linux with Vulkan 2D and 3D rendering, input, audio, and physics.
+Wyrm is a modular C++20 game library for Linux and Windows x64 with Vulkan 2D and 3D rendering, input, audio, and physics.
 
 | [Moonwake · 2D](examples/moonwake/README.md) | [Bellrunner · 3D](examples/bellrunner/README.md) |
 | --- | --- |
@@ -10,7 +10,7 @@ Wyrm is a modular C++20 game library for Linux with Vulkan 2D and 3D rendering, 
 
 ## Quick Start
 
-For the desktop example, install CMake 3.27+, Ninja or Make, C and C++20 compilers, GLM, Vulkan SDK and driver, glslang, [`slangc`](https://github.com/shader-slang/slang/releases), `spirv-val`, pkg-config, FreeType, HarfBuzz, and [X11/Wayland development packages](CONTRIBUTING.md#linux). CMake fetches [pinned sources](cmake/WyrmPinnedSources.cmake), including [GLFW with IME support](https://github.com/glfw/glfw/pull/2130).
+For the Linux desktop example, install CMake 3.27+, Ninja or Make, C and C++20 compilers, GLM, Vulkan SDK and driver, glslang, [`slangc`](https://github.com/shader-slang/slang/releases), `spirv-val`, pkg-config, FreeType, HarfBuzz, and [X11/Wayland development packages](CONTRIBUTING.md#linux). CMake fetches [pinned sources](cmake/WyrmPinnedSources.cmake), including [GLFW with IME support](https://github.com/glfw/glfw/pull/2130).
 
 ```sh
 git clone https://github.com/Cryptocho/wyrm.git
@@ -19,6 +19,8 @@ cmake --preset hello
 cmake --build --preset hello
 ./build/hello/wyrm_hello  # Requires a desktop session. WASD moves, Esc quits.
 ```
+
+For Windows x64 setup and vcpkg package commands, see the [Windows build guide](CONTRIBUTING.md#windows-x64); the [Windows workflow](.github/workflows/windows.yml) lists its pinned dependencies. Successful runs publish playable ZIPs on [GitHub Actions](https://github.com/Cryptocho/wyrm/actions).
 
 ## Hello World
 

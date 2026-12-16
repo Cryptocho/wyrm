@@ -6,10 +6,21 @@
 #include <wyrm/graphics/device.hpp>
 #include <wyrm/render2d/font.hpp>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #ifdef WYRM_GAME_DESKTOP
 #include <wyrm/platform/desktop.hpp>
 #endif
 
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
@@ -24,6 +35,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <vector>
 
 namespace demo {
 namespace detail {
@@ -77,7 +89,8 @@ inline Options parseOptions(int argc, char** argv) {
     } else if (argument == "--scripted-frames") {
       options.scriptedFrames = parseUnsigned(valueFor(index, argc, argv, argument), argument, true);
     } else if (argument == "--screenshot") {
-      options.screenshot = valueFor(index, argc, argv, argument);
+      const auto value = valueFor(index, argc, argv, argument);
+      options.screenshot = std::filesystem::u8path(value.begin(), value.end());
     } else if (argument == "--width") {
       options.width = parseDimension(valueFor(index, argc, argv, argument), argument);
     } else if (argument == "--height") {
@@ -85,9 +98,11 @@ inline Options parseOptions(int argc, char** argv) {
     } else if (argument == "--validation") {
       options.validation = true;
     } else if (argument == "--font") {
-      options.font = valueFor(index, argc, argv, argument);
+      const auto value = valueFor(index, argc, argv, argument);
+      options.font = std::filesystem::u8path(value.begin(), value.end());
     } else if (argument == "--data") {
-      options.data = valueFor(index, argc, argv, argument);
+      const auto value = valueFor(index, argc, argv, argument);
+      options.data = std::filesystem::u8path(value.begin(), value.end());
     } else if (argument == "--help" || argument == "-h") {
       options.help = true;
       return options;
@@ -99,6 +114,16 @@ inline Options parseOptions(int argc, char** argv) {
 }
 
 inline std::filesystem::path executablePath(const char* argv0) {
+#ifdef _WIN32
+  (void)argv0;
+  std::vector<wchar_t> buffer(32768);
+  const DWORD length =
+      GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+  if (length == 0 || static_cast<std::size_t>(length) >= buffer.size()) {
+    throw std::runtime_error("could not determine the game executable path");
+  }
+  return std::filesystem::path(std::wstring(buffer.data(), length));
+#else
   std::error_code error;
   std::filesystem::path executable = argv0 ? argv0 : "";
   if (executable.has_parent_path()) return std::filesystem::absolute(executable, error);
@@ -117,6 +142,7 @@ inline std::filesystem::path executablePath(const char* argv0) {
     }
   }
   return std::filesystem::absolute(executable, error);
+#endif
 }
 
 inline std::filesystem::path dataDirectory(const Options& options, const char* argv0) {
@@ -125,13 +151,47 @@ inline std::filesystem::path dataDirectory(const Options& options, const char* a
   return executablePath(argv0).parent_path() / "data";
 }
 
-inline std::optional<std::filesystem::path> configuredFont(const Options& options) {
+inline std::string pathToUtf8(const std::filesystem::path& path) {
+  const auto value = path.u8string();
+  return {reinterpret_cast<const char*>(value.data()), value.size()};
+}
+
+inline std::optional<std::filesystem::path> configuredFont(
+    const Options& options, const std::filesystem::path& dataDir) {
   if (!options.font.empty()) return options.font;
-  if (const char* environmentFont = std::getenv("WYRM_FONT"); environmentFont && *environmentFont)
+#ifdef _WIN32
+  if (const wchar_t* environmentFont = _wgetenv(L"WYRM_FONT");
+      environmentFont && *environmentFont) {
     return std::filesystem::path(environmentFont);
+  }
+#else
+  if (const char* environmentFont = std::getenv("WYRM_FONT"); environmentFont && *environmentFont)
+    return std::filesystem::u8path(environmentFont);
+#endif
+  std::error_code error;
+  const auto bundledFont = dataDir / "font.otf";
+  if (std::filesystem::is_regular_file(bundledFont, error)) return bundledFont;
 #ifdef WYRM_EXAMPLE_FONT
   if (std::string_view(WYRM_EXAMPLE_FONT).size() != 0)
-    return std::filesystem::path(WYRM_EXAMPLE_FONT);
+    return std::filesystem::u8path(WYRM_EXAMPLE_FONT);
+#endif
+#ifdef _WIN32
+  std::vector<wchar_t> windowsDirectory(32768);
+  const UINT directoryLength =
+      GetWindowsDirectoryW(windowsDirectory.data(), static_cast<UINT>(windowsDirectory.size()));
+  if (directoryLength != 0 &&
+      static_cast<std::size_t>(directoryLength) < windowsDirectory.size()) {
+    const auto fontsDirectory =
+        std::filesystem::path(std::wstring(windowsDirectory.data(), directoryLength)) / L"Fonts";
+    constexpr std::array<std::wstring_view, 9> cjkFonts{
+        L"msyh.ttc", L"simsun.ttc", L"simhei.ttf", L"msgothic.ttc", L"meiryo.ttc",
+        L"malgun.ttf", L"gulim.ttc", L"batang.ttc", L"mingliu.ttc"};
+    for (const auto font : cjkFonts) {
+      const auto candidate = fontsDirectory / std::wstring(font);
+      if (std::filesystem::is_regular_file(candidate, error)) return candidate;
+      error.clear();
+    }
+  }
 #endif
   return std::nullopt;
 }
@@ -263,15 +323,15 @@ int run(int argc, char** argv, const char* title, float fontPixelHeight = 24.0f)
 
     wyrm::audio::AudioDevice audio({.headless = !interactive});
     std::optional<wyrm::render2d::Font> font;
-    const auto fontPath = detail::configuredFont(options);
+    const auto fontPath = detail::configuredFont(options, dataDir);
     if (fontPath) {
       try {
         font.emplace(wyrm::render2d::Font::load(device, *fontPath, fontPixelHeight));
       } catch (const std::exception& error) {
         if (!options.font.empty())
-          throw std::runtime_error("could not load requested font '" + fontPath->string() +
+          throw std::runtime_error("could not load requested font '" + detail::pathToUtf8(*fontPath) +
                                    "': " + error.what());
-        std::cerr << "Could not load font '" << fontPath->string() << "': " << error.what()
+        std::cerr << "Could not load font '" << detail::pathToUtf8(*fontPath) << "': " << error.what()
                   << "; using the built-in ASCII font.\n";
       }
     } else {
@@ -299,5 +359,28 @@ int run(int argc, char** argv, const char* title, float fontPixelHeight = 24.0f)
     return 1;
   }
 }
+
+#ifdef _WIN32
+template <class Game>
+inline int run(int argc, wchar_t** argv, const char* title, float fontPixelHeight = 24.0f) {
+  std::vector<std::string> utf8Arguments;
+  std::vector<char*> arguments;
+  utf8Arguments.reserve(static_cast<std::size_t>(argc));
+  arguments.reserve(static_cast<std::size_t>(argc));
+  for (int index = 0; index < argc; ++index) {
+    const int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, argv[index], -1,
+                                           nullptr, 0, nullptr, nullptr);
+    if (length <= 0) throw std::runtime_error("could not decode a Windows command-line argument");
+    std::vector<char> buffer(static_cast<std::size_t>(length));
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, argv[index], -1, buffer.data(),
+                            length, nullptr, nullptr) != length) {
+      throw std::runtime_error("could not decode a Windows command-line argument");
+    }
+    utf8Arguments.emplace_back(buffer.data(), static_cast<std::size_t>(length - 1));
+  }
+  for (auto& argument : utf8Arguments) arguments.push_back(argument.data());
+  return run<Game>(argc, arguments.data(), title, fontPixelHeight);
+}
+#endif
 
 }  // namespace demo

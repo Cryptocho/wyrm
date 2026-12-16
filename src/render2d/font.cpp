@@ -3,6 +3,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -179,6 +181,11 @@ void validatePixelHeight(float pixelHeight) {
   }
 }
 
+std::string pathToUtf8(const std::filesystem::path& path) {
+  const auto value = path.u8string();
+  return {reinterpret_cast<const char*>(value.data()), value.size()};
+}
+
 }  // namespace
 
 struct Font::Impl final {
@@ -206,23 +213,45 @@ struct Font::Impl final {
       if (collectionIndex < 0) {
         throw std::invalid_argument("font collection index must not be negative");
       }
-      const std::string nativePath = path.string();
       if (path.empty()) {
         throw std::invalid_argument("font path must not be empty");
       }
+      const std::string displayPath = pathToUtf8(path);
       if (FT_Init_FreeType(&library) != 0) {
         throw std::runtime_error("FreeType initialization failed");
       }
-      if (FT_New_Face(library, nativePath.c_str(), static_cast<FT_Long>(collectionIndex), &face) != 0) {
+#ifdef _WIN32
+      std::ifstream input(path, std::ios::binary | std::ios::ate);
+      const auto fileSize = static_cast<std::streamoff>(input.tellg());
+      if (!input || fileSize <= 0 ||
+          static_cast<std::uintmax_t>(fileSize) >
+              static_cast<std::uintmax_t>(std::numeric_limits<FT_Long>::max())) {
+        throw std::runtime_error("FreeType could not read font file: " + displayPath);
+      }
+      fontData.resize(static_cast<std::size_t>(fileSize));
+      input.seekg(0);
+      if (!input.read(reinterpret_cast<char*>(fontData.data()),
+                      static_cast<std::streamsize>(fontData.size()))) {
+        throw std::runtime_error("FreeType could not read font file: " + displayPath);
+      }
+      const auto faceError =
+          FT_New_Memory_Face(library, fontData.data(), static_cast<FT_Long>(fontData.size()),
+                             static_cast<FT_Long>(collectionIndex), &face);
+#else
+      const std::string nativePath = path.string();
+      const auto faceError =
+          FT_New_Face(library, nativePath.c_str(), static_cast<FT_Long>(collectionIndex), &face);
+#endif
+      if (faceError != 0) {
         throw std::runtime_error("FreeType could not open font face " + std::to_string(collectionIndex) +
-                                 " in: " + nativePath);
+                                 " in: " + displayPath);
       }
       if (FT_Set_Pixel_Sizes(face, 0, static_cast<FT_UInt>(std::ceil(pixelHeight))) != 0) {
-        throw std::runtime_error("FreeType could not set font pixel height for: " + nativePath);
+        throw std::runtime_error("FreeType could not set font pixel height for: " + displayPath);
       }
       harfBuzzFont = hb_ft_font_create_referenced(face);
       if (!harfBuzzFont) {
-        throw std::runtime_error("HarfBuzz could not create a FreeType font for: " + nativePath);
+        throw std::runtime_error("HarfBuzz could not create a FreeType font for: " + displayPath);
       }
       ascender = static_cast<float>(face->size->metrics.ascender) / 64.0f;
       lineHeightPixels = static_cast<float>(face->size->metrics.height) / 64.0f;
@@ -370,6 +399,9 @@ struct Font::Impl final {
       return it->second;
     }
 
+#ifdef _WIN32
+    std::vector<FT_Byte> fontData;
+#endif
     FT_Library library = nullptr;
     FT_Face face = nullptr;
     hb_font_t* harfBuzzFont = nullptr;

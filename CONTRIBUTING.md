@@ -6,6 +6,47 @@
 
 Linux 桌面构建需要 X11 开发头文件（X11、XRandR、Xinerama、XKB、Xcursor、XInput、X Shape）和 Wayland 开发依赖（`wayland-client`、`wayland-cursor`、`wayland-egl`、`xkbcommon`、`wayland-scanner`）。离线配置时，需将所有相关固定依赖归档放入 `WYRM_SOURCE_CACHE_DIR` 指定的目录。
 
+## Windows x64
+
+在 Visual Studio 2022 的 **Developer PowerShell for VS 2022**（x64）中构建，以便 Ninja 使用 MSVC。安装 CMake 3.27+、Ninja 和 [Vulkan SDK 1.4.370.0](https://vulkan.lunarg.com/sdk/home#windows)，并确认 `VULKAN_SDK` 指向该 SDK。SDK 提供 Vulkan 开发文件及 `slangc`、`spirv-val`；交互运行游戏还需要支持 Vulkan 的实体 GPU 及其已安装的厂商驱动。
+
+以下使用 vcpkg classic mode；CMake 不会替你安装这些库。将 vcpkg 放在 `build/vcpkg`（避免在仓库根目录留下未跟踪目录），并检出 Windows workflow 使用的固定提交：
+
+```powershell
+git clone https://github.com/microsoft/vcpkg.git build/vcpkg
+git -C build/vcpkg checkout 9e593bb18ea69cc5095e012465dcd675a822ed0d
+.\build\vcpkg\bootstrap-vcpkg.bat
+$triplet = 'x64-windows-static-md'
+$vcpkg = "$PWD/build/vcpkg/vcpkg.exe"
+$toolchain = "$PWD/build/vcpkg/scripts/buildsystems/vcpkg.cmake"
+```
+
+Hello World 是最小桌面示例；它不需要游戏的物理、音频或 UI 依赖。安装它使用的包并构建：
+
+```powershell
+& $vcpkg install glm glslang freetype 'harfbuzz[freetype]' --triplet $triplet
+cmake --preset hello -G Ninja -DCMAKE_TOOLCHAIN_FILE="$toolchain" -DVCPKG_TARGET_TRIPLET=$triplet
+cmake --build --preset hello
+.\build\hello\wyrm_hello.exe
+```
+
+Moonwake 和 Bellrunner 还需要 Box2D、Jolt、Vorbis 与 Clay：
+
+```powershell
+& $vcpkg install glm glslang box2d joltphysics freetype 'harfbuzz[freetype]' libvorbis clay --triplet $triplet
+cmake --preset moonwake -G Ninja -DCMAKE_TOOLCHAIN_FILE="$toolchain" -DVCPKG_TARGET_TRIPLET=$triplet
+cmake --build --preset moonwake
+.\build\moonwake\wyrm_game_2d.exe
+```
+
+Bellrunner 同样使用这些包，将 `moonwake` preset 换成 `bellrunner`，运行 `.\build\bellrunner\wyrm_game_3d.exe`。若另行启用可选的 ImGui 模块，还需安装：
+
+```powershell
+& $vcpkg install 'imgui[vulkan-binding]' --triplet $triplet
+```
+
+CMake 会获取并构建固定版本的 GLFW 及部分固定源码；这不代表它会安装上面列出的 vcpkg 包。SDK 与 vcpkg 固定版本见 [Windows workflow](.github/workflows/windows.yml)。
+
 ## 选择模块与程序
 
 当前预设为 `core`、`hello`、`moonwake` 和 `bellrunner`。需要自选时，可用 `WYRM_MODULES` 选择库模块、`WYRM_EXAMPLES` 选择程序：

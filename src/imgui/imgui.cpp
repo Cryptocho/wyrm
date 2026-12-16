@@ -209,7 +209,9 @@ struct Overlay::Impl final {
     if (useUserFont && (!std::isfinite(pixelHeight) || pixelHeight <= 0.0f)) {
       throw std::invalid_argument("ImGui user font pixel height must be finite and positive");
     }
-    const std::string terminatedFontPath = userFontPath.string();
+    const auto fontPathUtf8 = userFontPath.u8string();
+    const std::string terminatedFontPath(
+        reinterpret_cast<const char*>(fontPathUtf8.data()), fontPathUtf8.size());
     if (useUserFont) {
       if (userFontPath.empty()) {
         throw std::invalid_argument("ImGui user font path must not be empty");

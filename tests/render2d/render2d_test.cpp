@@ -165,7 +165,8 @@ class TempDirectory final {
   TempDirectory() {
     const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
     path_ = std::filesystem::temp_directory_path() /
-            ("wyrm-render2d-" + std::to_string(nonce));
+            std::filesystem::u8path("wyrm-render2d-" + std::to_string(nonce) +
+                                    "-图像字体");
     std::filesystem::create_directories(path_);
   }
   ~TempDirectory() {
@@ -230,6 +231,11 @@ int main(int argc, char** argv) {
     wyrm::graphics::Device device({.extent = extent, .enableValidation = validation, .framesInFlight = 2});
 
     TempDirectory temporary;
+    if (fontPath) {
+      const auto unicodeFontPath = temporary.path() / std::filesystem::u8path("测试字体.otf");
+      std::filesystem::copy_file(*fontPath, unicodeFontPath);
+      fontPath = unicodeFontPath;
+    }
     const auto pngPath = temporary.path() / "checker.png";
     const auto jpegPath = temporary.path() / "fixture.jpg";
     const auto pngBytes = makePngFixture();

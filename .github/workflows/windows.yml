@@ -1,0 +1,291 @@
+name: Windows
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  VCPKG_COMMIT: 9e593bb18ea69cc5095e012465dcd675a822ed0d
+  VCPKG_TRIPLET: x64-windows-static-md
+  VCPKG_PACKAGES: "glm glslang box2d joltphysics freetype harfbuzz[freetype] libvorbis clay imgui[vulkan-binding]"
+  VULKAN_SDK_VERSION: 1.4.370.0
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up x64 MSVC for Ninja
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Check out pinned vcpkg
+        uses: actions/checkout@v6
+        with:
+          repository: microsoft/vcpkg
+          ref: ${{ env.VCPKG_COMMIT }}
+          path: vcpkg
+
+      - name: Prepare vcpkg binary cache
+        shell: pwsh
+        run: |
+          $binaryCache = "$env:RUNNER_TEMP\vcpkg-binary-cache"
+          New-Item -ItemType Directory -Force -Path $binaryCache | Out-Null
+          "VCPKG_BINARY_SOURCES=clear;files,$binaryCache,readwrite" | Add-Content $env:GITHUB_ENV
+
+      - name: Restore vcpkg installed and binary caches
+        id: vcpkg-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            vcpkg/installed
+            ${{ runner.temp }}/vcpkg-binary-cache
+          key: windows-vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.VCPKG_TRIPLET }}-${{ env.VCPKG_PACKAGES }}
+
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          $sdkRoot = "$env:RUNNER_TEMP\vulkan-sdk-$env:VULKAN_SDK_VERSION"
+          $installer = "$env:RUNNER_TEMP\vulkansdk-windows-X64-$env:VULKAN_SDK_VERSION.exe"
+          $url = "https://sdk.lunarg.com/sdk/download/$env:VULKAN_SDK_VERSION/windows/vulkansdk-windows-X64-$env:VULKAN_SDK_VERSION.exe"
+          curl.exe --fail --location --retry 3 --output $installer $url
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $installArgs = "--root `"$sdkRoot`" --accept-licenses --default-answer --confirm-command install"
+          $installerProcess = Start-Process -FilePath $installer -ArgumentList $installArgs -Wait -PassThru
+          if ($installerProcess.ExitCode -ne 0) { throw "Vulkan SDK installer failed with exit code $($installerProcess.ExitCode)." }
+
+          $header = Join-Path $sdkRoot 'Include\vulkan\vulkan_core.h'
+          if (-not (Select-String -Path $header -SimpleMatch 'VkAddressCommandFlagsKHR' -Quiet)) {
+            throw "Vulkan SDK $env:VULKAN_SDK_VERSION lacks VkAddressCommandFlagsKHR required by LVK."
+          }
+
+          $sdkBin = Join-Path $sdkRoot 'Bin'
+          $slangc = Join-Path $sdkBin 'slangc.exe'
+          $spirvVal = Join-Path $sdkBin 'spirv-val.exe'
+          if (-not (Test-Path $slangc) -or -not (Test-Path $spirvVal)) {
+            throw "Vulkan SDK $env:VULKAN_SDK_VERSION must provide slangc and spirv-val in Bin."
+          }
+
+          $env:VULKAN_SDK = $sdkRoot
+          "VULKAN_SDK=$sdkRoot" | Add-Content $env:GITHUB_ENV
+          "WYRM_SLANGC_EXECUTABLE=$slangc" | Add-Content $env:GITHUB_ENV
+          "WYRM_SPIRV_VAL_EXECUTABLE=$spirvVal" | Add-Content $env:GITHUB_ENV
+          Add-Content -Path $env:GITHUB_PATH -Value $sdkBin
+
+      - name: Install pinned vcpkg dependencies
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE\vcpkg\bootstrap-vcpkg.bat" -disableMetrics
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $packages = $env:VCPKG_PACKAGES -split ' '
+          & "$env:GITHUB_WORKSPACE\vcpkg\vcpkg.exe" install @packages --triplet $env:VCPKG_TRIPLET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Save vcpkg caches before building
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            vcpkg/installed
+            ${{ runner.temp }}/vcpkg-binary-cache
+          key: windows-vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.VCPKG_TRIPLET }}-${{ env.VCPKG_PACKAGES }}
+
+      - name: Download redistributable CJK font and license
+        shell: pwsh
+        run: |
+          $fontCommit = '523d033d6cb47f4a80c58a35753646f5c3608a78'
+          $data = "$env:GITHUB_WORKSPACE\build\windows\data"
+          New-Item -ItemType Directory -Force -Path $data | Out-Null
+          $fontUrl = "https://raw.githubusercontent.com/notofonts/noto-cjk/$fontCommit/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf"
+          $licenseUrl = "https://raw.githubusercontent.com/notofonts/noto-cjk/$fontCommit/LICENSE"
+          curl.exe --fail --location --retry 3 --output "$data\font.otf" $fontUrl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          curl.exe --fail --location --retry 3 --output "$data\font-license.txt" $licenseUrl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Configure Windows games and full test suite
+        shell: pwsh
+        run: |
+          $font = "$env:GITHUB_WORKSPACE\build\windows\data\font.otf"
+          $cmakeArgs = @(
+            '-S', '.', '-B', 'build/windows', '-G', 'Ninja',
+            '-DCMAKE_BUILD_TYPE=Release',
+            '-DWYRM_EXAMPLES=hello_world;moonwake;bellrunner',
+            '-DWYRM_MODULES=platform;imgui',
+            '-DWYRM_TEST_DESKTOP_WSI=OFF',
+            '-DBUILD_TESTING=ON',
+            "-DWYRM_FONT=$font",
+            "-DWYRM_SLANGC_EXECUTABLE=$env:WYRM_SLANGC_EXECUTABLE",
+            "-DWYRM_SPIRV_VAL_EXECUTABLE=$env:WYRM_SPIRV_VAL_EXECUTABLE",
+            "-DVCPKG_TARGET_TRIPLET=$env:VCPKG_TRIPLET",
+            "-DCMAKE_TOOLCHAIN_FILE=$env:GITHUB_WORKSPACE\vcpkg\scripts\buildsystems\vcpkg.cmake"
+          )
+          & cmake @cmakeArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build all selected examples and tests
+        run: cmake --build build/windows --parallel 3
+
+      - name: Run CPU, physics, and audio tests before Lavapipe setup
+        run: ctest --test-dir build/windows --output-on-failure -R "^(core|audio|physics2d|physics3d)$"
+
+      - name: Install and register Mesa Lavapipe for headless Vulkan tests
+        shell: pwsh
+        run: |
+          $mesaVersion = '26.3.2'
+          $archive = "$env:RUNNER_TEMP\mesa-lavapipe-x64-$mesaVersion.7z"
+          $archiveUrl = "https://github.com/mmozeiko/build-mesa/releases/download/$mesaVersion/mesa-lavapipe-x64-$mesaVersion.7z"
+          $expectedHash = '2fc7f2f952d981b34284b6531765e18d242aad3f9053d6742cf59ab7d3c5466b'
+          curl.exe --fail --location --retry 3 --output $archive $archiveUrl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $actualHash = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash) { throw "Lavapipe archive SHA-256 mismatch: $actualHash" }
+
+          $sevenZip = (Get-Command 7z.exe -ErrorAction SilentlyContinue).Source
+          if (-not $sevenZip) { $sevenZip = "$env:ProgramFiles\7-Zip\7z.exe" }
+          if (-not (Test-Path $sevenZip)) { throw '7-Zip is required to extract the upstream Lavapipe archive.' }
+          $mesaRoot = "$env:RUNNER_TEMP\mesa-lavapipe"
+          New-Item -ItemType Directory -Force -Path $mesaRoot | Out-Null
+          & $sevenZip x $archive "-o$mesaRoot" -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $manifest = Get-ChildItem -Path $mesaRoot -Filter 'lvp_icd.x86_64.json' -File -Recurse |
+            Select-Object -First 1
+          if (-not $manifest) {
+            $manifest = Get-ChildItem -Path $mesaRoot -Filter 'lvp_icd.json' -File -Recurse |
+              Select-Object -First 1
+          }
+          if (-not $manifest) { throw 'The upstream Lavapipe archive has no supported x64 ICD manifest.' }
+          $icd = Get-Content -Raw $manifest.FullName | ConvertFrom-Json
+          $driver = $icd.ICD.library_path
+          if (-not [System.IO.Path]::IsPathRooted($driver)) {
+            $driver = Join-Path $manifest.DirectoryName $driver
+          }
+          if (-not (Test-Path $driver)) { throw "Lavapipe driver DLL not found: $driver" }
+
+          $registryPath = 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers'
+          New-Item -Path $registryPath -Force | Out-Null
+          New-ItemProperty -Path $registryPath -Name $manifest.FullName -PropertyType DWord -Value 0 -Force | Out-Null
+          "VK_DRIVER_FILES=$($manifest.FullName)" | Add-Content $env:GITHUB_ENV
+
+          $loaderCandidates = @(
+            "$env:VULKAN_SDK\runtime\x64\vulkan-1.dll",
+            "$env:VULKAN_SDK\Bin\vulkan-1.dll",
+            "$env:SystemRoot\System32\vulkan-1.dll"
+          )
+          $loader = $loaderCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $loader) { throw "Vulkan loader not found in SDK or System32." }
+          "WYRM_VULKAN_LOADER=$loader" | Add-Content $env:GITHUB_ENV
+          Add-Content -Path $env:GITHUB_PATH -Value (Split-Path -Parent $loader)
+
+      - name: Run remaining headless tests and games (no WSI)
+        run: ctest --test-dir build/windows --output-on-failure -E "^(core|audio|physics2d|physics3d)$"
+
+      - name: Upload headless render screenshots
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: windows-headless-screenshots
+          path: |
+            build/windows/tests/game-2d/first.png
+            build/windows/tests/game-3d/first.png
+          if-no-files-found: warn
+          compression-level: 0
+
+      - name: Stage self-contained playable game folders
+        if: success()
+        shell: pwsh
+        run: |
+          $build = "$env:GITHUB_WORKSPACE\build\windows"
+          $crtDirs = @()
+          if ($env:VCToolsRedistDir) {
+            $crtDirs = @(Get-ChildItem -Path "$env:VCToolsRedistDir\x64\Microsoft.VC*.CRT" `
+              -Directory -ErrorAction SilentlyContinue)
+          }
+          if (-not $crtDirs) {
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $vs = & $vswhere -latest -products '*' -property installationPath
+            if ($LASTEXITCODE -ne 0 -or -not $vs) { throw 'Could not locate the Visual Studio installation for the MSVC CRT.' }
+            $crtRoot = Join-Path $vs 'VC\Redist\MSVC'
+            $crtDirs = @(Get-ChildItem -Path $crtRoot -Directory |
+              Sort-Object { [version]$_.Name } -Descending |
+              ForEach-Object { Get-ChildItem -Path (Join-Path $_.FullName 'x64\Microsoft.VC*.CRT') `
+                -Directory -ErrorAction SilentlyContinue })
+          }
+          $crtDir = $crtDirs | Select-Object -First 1
+          if (-not $crtDir) { throw 'MSVC x64 CRT redistributable not found in VCToolsRedistDir or the Visual Studio installation.' }
+          $crtDlls = Get-ChildItem -Path $crtDir.FullName -Filter '*.dll' -File
+          $vcpkgNotices = Get-ChildItem `
+            -Path "$env:GITHUB_WORKSPACE\vcpkg\installed\$env:VCPKG_TRIPLET\share" `
+            -Filter copyright -File -Recurse
+          if (-not $vcpkgNotices) { throw 'Installed vcpkg package copyright notices were not found.' }
+          $sourceRoot = Join-Path $build '_deps'
+          $sourceNotices = Get-ChildItem -Path $sourceRoot -File -Recurse `
+            -Include 'LICENSE', 'LICENSE.*', 'COPYING', 'COPYING.*' -ErrorAction SilentlyContinue
+
+          $games = @(
+            [pscustomobject]@{ Name = 'moonwake'; Executable = 'wyrm_game_2d.exe'; Assets = @('sound', 'moon') }
+            [pscustomobject]@{ Name = 'bellrunner'; Executable = 'wyrm_game_3d.exe'; Assets = @('sound', 'bell') }
+          )
+          New-Item -ItemType Directory -Force -Path "$build\artifacts" | Out-Null
+          foreach ($game in $games) {
+            $destination = Join-Path "$build\artifacts" $game.Name
+            New-Item -ItemType Directory -Force -Path "$destination\data" | Out-Null
+            Copy-Item (Join-Path $build $game.Executable) $destination -Force
+            foreach ($asset in $game.Assets) {
+              Copy-Item (Join-Path "$build\data" $asset) "$destination\data\$asset" -Recurse -Force
+            }
+            Copy-Item "$build\data\font.otf" "$destination\data\font.otf" -Force
+            Copy-Item "$build\data\font-license.txt" "$destination\data\font-license.txt" -Force
+            Copy-Item $env:WYRM_VULKAN_LOADER $destination -Force
+            Copy-Item $crtDlls.FullName $destination -Force
+
+            $licenses = Join-Path $destination 'licenses'
+            $portLicenseDir = Join-Path $licenses 'vcpkg'
+            New-Item -ItemType Directory -Force -Path $licenses | Out-Null
+            New-Item -ItemType Directory -Force -Path $portLicenseDir | Out-Null
+            Copy-Item "$env:GITHUB_WORKSPACE\LICENSE" (Join-Path $licenses 'Wyrm.txt') -Force
+            foreach ($notice in $vcpkgNotices) {
+              Copy-Item $notice.FullName (Join-Path $portLicenseDir "$($notice.Directory.Name).txt") -Force
+            }
+            foreach ($notice in $sourceNotices) {
+              $relativePath = $notice.FullName.Substring($sourceRoot.Length + 1)
+              $noticePath = Join-Path (Join-Path $licenses 'sources') $relativePath
+              New-Item -ItemType Directory -Force -Path (Split-Path $noticePath -Parent) | Out-Null
+              Copy-Item $notice.FullName $noticePath -Force
+            }
+
+            $smokeScreenshot = "$env:RUNNER_TEMP\$($game.Name)-staged.png"
+            Push-Location $destination
+            & ".\$($game.Executable)" --headless --scripted-frames 1 --screenshot $smokeScreenshot
+            $gameExitCode = $LASTEXITCODE
+            Pop-Location
+            if ($gameExitCode -ne 0) { throw "$($game.Name) failed when launched from its staged folder." }
+            if (-not (Test-Path $smokeScreenshot) -or (Get-Item $smokeScreenshot).Length -lt 64) {
+              throw "$($game.Name) did not render a screenshot from its staged folder."
+            }
+          }
+
+      - name: Upload Moonwake playable ZIP
+        if: success()
+        uses: actions/upload-artifact@v6
+        with:
+          name: moonwake-windows-x64
+          path: build/windows/artifacts/moonwake/
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload Bellrunner playable ZIP
+        if: success()
+        uses: actions/upload-artifact@v6
+        with:
+          name: bellrunner-windows-x64
+          path: build/windows/artifacts/bellrunner/
+          if-no-files-found: error
+          compression-level: 0

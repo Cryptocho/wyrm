@@ -1,9 +1,13 @@
 include_guard(GLOBAL)
 
 
-find_package(Vulkan REQUIRED)
+if(WIN32)
+  find_package(Vulkan 1.4.350 REQUIRED)
+else()
+  find_package(Vulkan REQUIRED)
+endif()
 find_package(glslang CONFIG REQUIRED)
-include("${CMAKE_CURRENT_LIST_DIR}/WyrmPinnedSources.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/WyrmPinnedGraphicsSources.cmake")
 
 add_library(wyrm_lvk_backend STATIC
   "${LVK_SOURCE_DIR}/lvk/LVK.cpp"
@@ -49,11 +53,15 @@ function(wyrm_compile_slang_shader target source entry stage output_variable)
     message(FATAL_ERROR "wyrm_compile_slang_shader requires an existing target: ${target}")
   endif()
   if(NOT WYRM_SLANGC_EXECUTABLE)
-    find_program(WYRM_SLANGC_EXECUTABLE NAMES slangc REQUIRED NO_CACHE)
+    find_program(WYRM_SLANGC_EXECUTABLE NAMES slangc
+      HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin"
+      REQUIRED NO_CACHE)
     set(WYRM_SLANGC_EXECUTABLE "${WYRM_SLANGC_EXECUTABLE}" PARENT_SCOPE)
   endif()
   if(NOT WYRM_SPIRV_VAL_EXECUTABLE)
-    find_program(WYRM_SPIRV_VAL_EXECUTABLE NAMES spirv-val REQUIRED NO_CACHE)
+    find_program(WYRM_SPIRV_VAL_EXECUTABLE NAMES spirv-val
+      HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin"
+      REQUIRED NO_CACHE)
     set(WYRM_SPIRV_VAL_EXECUTABLE "${WYRM_SPIRV_VAL_EXECUTABLE}" PARENT_SCOPE)
   endif()
   get_filename_component(_source "${source}" ABSOLUTE BASE_DIR "${_WYRM_SOURCE_DIR}")

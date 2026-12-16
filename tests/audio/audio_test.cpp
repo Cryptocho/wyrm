@@ -69,17 +69,24 @@ std::filesystem::path writeWaveFixture(
   return path;
 }
 
+std::string pathToUtf8(const std::filesystem::path& path) {
+  const auto value = path.u8string();
+  return {reinterpret_cast<const char*>(value.data()), value.size()};
+}
+
 void testHeadlessPlayback() {
   using namespace wyrm::audio;
 
   const auto uniquePart =
       std::chrono::steady_clock::now().time_since_epoch().count();
   const auto fixturePath = std::filesystem::temp_directory_path() /
-                           ("wyrm-audio-" + std::to_string(uniquePart) +
-                            ".wav");
+                           std::filesystem::u8path(
+                               "wyrm-audio-" + std::to_string(uniquePart) +
+                               "-音频.wav");
   const auto longFixturePath = std::filesystem::temp_directory_path() /
-                               ("wyrm-audio-stream-" +
-                                std::to_string(uniquePart) + ".wav");
+                               std::filesystem::u8path(
+                                   "wyrm-audio-stream-" +
+                                   std::to_string(uniquePart) + "-音频.wav");
   writeWaveFixture(fixturePath);
   writeWaveFixture(longFixturePath, 8 * 22'050);
 
@@ -237,13 +244,15 @@ void testHeadlessPlayback() {
     survivingStream.play();
 
     bool missingPathWasReported = false;
-    const auto missingPath = fixturePath.string() + ".missing";
+    auto missingPath = fixturePath;
+    missingPath += ".missing";
+    const auto missingPathText = pathToUtf8(missingPath);
     try {
       const Sound missing(device, missingPath);
       (void)missing;
     } catch (const std::runtime_error& error) {
       missingPathWasReported =
-          std::string_view(error.what()).find(missingPath) !=
+          std::string_view(error.what()).find(missingPathText) !=
           std::string_view::npos;
     }
     expect(missingPathWasReported,
