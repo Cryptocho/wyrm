@@ -146,6 +146,8 @@ class Context final {
 
   // Clipboard access is opt-in and occurs only on Ctrl+V while a text field is focused.
   void setClipboardReader(std::function<std::string()> reader);
+  // Clipboard writes are opt-in and occur only for selected text on Ctrl+C/Ctrl+X.
+  void setClipboardWriter(std::function<void(std::string_view)> writer);
 
   // Capture remains active from a control press through its release step.
   [[nodiscard]] bool capturesPointer() const noexcept;

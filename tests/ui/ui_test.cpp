@@ -339,6 +339,141 @@ void runTextFieldChecks(wyrm::render2d::Font& font) {
   require(ui.interaction("name").focused && ui.capturesKeyboard() && ui.capturesPointer(),
           "A fresh press after cancellation must establish new UI capture");
 
+  {
+    Context editUi(font);
+    wyrm::core::InputState editInput;
+    std::string editValue = "A中B";
+    editInput.beginStep();
+    declareTextField(editUi, editInput, editValue);
+    const auto editBounds = editUi.bounds("name").rect;
+    const float editScale = 16.0f / std::max(font.lineHeight(), 1.0f);
+    editInput.setMousePosition(
+        {editBounds.x + 8.0f + font.measureText("A", editScale).x, editBounds.y + editBounds.height * 0.5f});
+    editInput.beginStep();
+    declareTextField(editUi, editInput, editValue);
+    editInput.setMouseButton(wyrm::core::MouseButton::Left, true);
+    editInput.setMouseButton(wyrm::core::MouseButton::Left, false);
+    editInput.beginStep();
+    declareTextField(editUi, editInput, editValue);
+    require(editUi.textInputArea().has_value() &&
+                std::abs(editUi.textInputArea()->x -
+                         (editBounds.x + 8.0f + font.measureText("A", editScale).x)) < 0.5f,
+            "A mouse click must place the caret at the nearest shaped UTF-8 insertion point");
+
+    const auto tap = [&](wyrm::core::Key key) {
+      editInput.setKey(key, true);
+      editInput.beginStep();
+      declareTextField(editUi, editInput, editValue);
+      editInput.setKey(key, false);
+      editInput.beginStep();
+      declareTextField(editUi, editInput, editValue);
+    };
+    tap(wyrm::core::Key::Right);
+    require(editUi.textInputArea().has_value() &&
+                std::abs(editUi.textInputArea()->x -
+                         (editBounds.x + 8.0f + font.measureText("A中", editScale).x)) < 0.5f,
+            "Right must advance over one complete CJK codepoint");
+    tap(wyrm::core::Key::Backspace);
+    require(editValue == "AB", "Backspace at the caret must remove the preceding UTF-8 codepoint");
+    tap(wyrm::core::Key::Delete);
+    require(editValue == "A", "Delete at the caret must remove the following codepoint");
+    editInput.pushText("中");
+    editInput.beginStep();
+    declareTextField(editUi, editInput, editValue);
+    require(editValue == "A中", "Committed text must insert at the caret rather than append");
+    tap(wyrm::core::Key::Home);
+    editInput.pushText("字");
+    editInput.beginStep();
+    declareTextField(editUi, editInput, editValue);
+    require(editValue == "字A中", "Home must position the caret before the first codepoint");
+    tap(wyrm::core::Key::End);
+    tap(wyrm::core::Key::Backspace);
+    require(editValue == "字A", "End and Backspace must edit at the end of mixed UTF-8 text");
+
+    const auto chord = [&](wyrm::core::Key key) {
+      editInput.setKey(wyrm::core::Key::LeftControl, true);
+      editInput.setKey(key, true);
+      editInput.beginStep();
+      declareTextField(editUi, editInput, editValue);
+      editInput.setKey(key, false);
+      editInput.setKey(wyrm::core::Key::LeftControl, false);
+      editInput.beginStep();
+      declareTextField(editUi, editInput, editValue);
+    };
+    chord(wyrm::core::Key::A);
+    std::string clipboard;
+    editUi.setClipboardWriter([&clipboard](std::string_view text) { clipboard.assign(text); });
+    chord(wyrm::core::Key::C);
+    require(clipboard == "字A", "Ctrl+C must write the selected UTF-8 range");
+    editUi.setClipboardWriter({});
+    chord(wyrm::core::Key::X);
+    require(editValue == "字A", "Ctrl+X without a clipboard writer must not discard selection text");
+    editUi.setClipboardWriter([&clipboard](std::string_view text) { clipboard.assign(text); });
+    chord(wyrm::core::Key::X);
+    require(editValue.empty() && clipboard == "字A", "Ctrl+X must copy and remove the selected range");
+    editUi.setClipboardReader([] { return std::string("剪贴\n文本"); });
+    chord(wyrm::core::Key::V);
+    require(editValue == "剪贴文本", "Ctrl+V must insert one-line text at the current caret");
+    chord(wyrm::core::Key::A);
+    editUi.setClipboardReader([] { return std::string("新"); });
+    chord(wyrm::core::Key::V);
+    require(editValue == "新", "Pasting must replace the selected range");
+
+    editInput.setKey(wyrm::core::Key::LeftShift, true);
+    editInput.setKey(wyrm::core::Key::Home, true);
+    editInput.setKey(wyrm::core::Key::LeftShift, false);
+    editInput.beginStep();
+    declareTextField(editUi, editInput, editValue);
+    require(editUi.textInputArea().has_value() &&
+                std::abs(editUi.textInputArea()->x - (editBounds.x + 8.0f)) < 0.5f,
+            "Shift+Home must extend selection while moving the visible caret to the start");
+    editInput.setKey(wyrm::core::Key::Home, false);
+    editInput.setKey(wyrm::core::Key::LeftShift, false);
+    editInput.pushText("替");
+    editInput.beginStep();
+    declareTextField(editUi, editInput, editValue);
+    require(editValue == "替", "Committed input must replace the active Shift selection");
+
+    editValue = "外部";
+    editInput.beginStep();
+    declareTextField(editUi, editInput, editValue);
+    require(editUi.textInputArea().has_value() &&
+                std::abs(editUi.textInputArea()->x -
+                         (editBounds.x + 8.0f + font.measureText("外部", editScale).x)) < 0.5f,
+            "Replacing the caller-owned string while focused must safely reset the caret");
+    editInput.setMousePosition(
+        {editBounds.x + 8.0f + font.measureText("外", editScale).x, editBounds.y + editBounds.height * 0.5f});
+    editInput.beginStep();
+    declareTextField(editUi, editInput, editValue);
+    editInput.setMouseButton(wyrm::core::MouseButton::Left, true);
+    editInput.setMouseButton(wyrm::core::MouseButton::Left, false);
+    editInput.beginStep();
+    declareTextField(editUi, editInput, editValue);
+    editInput.setKey(wyrm::core::Key::LeftShift, true);
+    editInput.setKey(wyrm::core::Key::Right, true);
+    editInput.setKey(wyrm::core::Key::LeftShift, false);
+    editInput.beginStep();
+    declareTextField(editUi, editInput, editValue);
+    editInput.setKey(wyrm::core::Key::Right, false);
+    editInput.setPreedit(U"仮", 1);
+    editInput.setKey(wyrm::core::Key::Backspace, true);
+    editInput.beginStep();
+    declareTextField(editUi, editInput, editValue);
+    require(editValue == "外部" && editUi.textInputArea().has_value() &&
+                std::abs(editUi.textInputArea()->x -
+                         (editBounds.x + 8.0f + font.measureText("外仮", editScale).x)) < 0.5f,
+            "IME preview and caret must appear at an in-text insertion point without editing the value");
+    editInput.setKey(wyrm::core::Key::Backspace, false);
+    editInput.setPreedit(U"", 0);
+    editInput.setKey(wyrm::core::Key::LeftControl, true);
+    editInput.setKey(wyrm::core::Key::A, true);
+    editInput.pushText("成");
+    editInput.beginStep();
+    declareTextField(editUi, editInput, editValue);
+    require(editValue == "外成",
+            "Composition preview must target selection start and commit only the replacement, despite ending-step shortcuts");
+  }
+
   Context scrollUi(font);
   wyrm::core::InputState scrollInput;
   scrollInput.setMousePosition({10.0f, 10.0f});
@@ -370,6 +505,10 @@ void runPreeditChecks(wyrm::graphics::Device& device, wyrm::render2d::Font& font
           "A focused empty field must expose its caret rectangle to the platform");
   renderPixels(device, batch, ui);
   const auto emptyPixels = device.pixels();
+  const auto& caretPixel = pixelAt(emptyPixels, 128, static_cast<int>(emptyCaret->x),
+                                  static_cast<int>(emptyCaret->y + 2.0f));
+  require(caretPixel.r > 180 && caretPixel.g > 180 && caretPixel.b > 180,
+          "A focused empty field must visibly draw its caret");
   const std::vector<wyrm::graphics::Pixel> beforePreedit(emptyPixels.begin(), emptyPixels.end());
 
   input.setPreedit(U"かな", 1);
@@ -389,14 +528,18 @@ void runPreeditChecks(wyrm::graphics::Device& device, wyrm::render2d::Font& font
   input.setKey(wyrm::core::Key::Backspace, true);
   input.setKey(wyrm::core::Key::Enter, true);
   input.setKey(wyrm::core::Key::Escape, true);
+  input.setKey(wyrm::core::Key::Left, true);
   input.beginStep();
   declareTextField(ui, input, value);
-  require(value.empty() && !ui.interaction("name").submitted && ui.interaction("name").focused,
-          "Backspace, Enter, and Escape must be suppressed during composition");
+  require(value.empty() && !ui.interaction("name").submitted && ui.interaction("name").focused &&
+              ui.textInputArea().has_value() &&
+              std::abs(ui.textInputArea()->x - expectedCaretX) < 0.5f,
+          "Editing keys, including arrows, must be suppressed during composition");
 
   input.setKey(wyrm::core::Key::Backspace, false);
   input.setKey(wyrm::core::Key::Escape, false);
   input.setKey(wyrm::core::Key::Enter, false);
+  input.setKey(wyrm::core::Key::Left, false);
   input.setKey(wyrm::core::Key::Enter, true);
   input.setPreedit(U"", 0);
   input.pushText("かな");
@@ -430,6 +573,26 @@ void runPreeditChecks(wyrm::graphics::Device& device, wyrm::render2d::Font& font
   declareTextField(ui, input, value);
   require(!ui.capturesKeyboard() && !ui.textInputArea().has_value(),
           "Input cancellation must clear the IME preview and text input area");
+
+  Context selectionUi(font);
+  wyrm::core::InputState selectionInput;
+  std::string selectionValue = "AB";
+  selectionInput.setMousePosition({56.0f, 14.0f});
+  selectionInput.setMouseButton(wyrm::core::MouseButton::Left, true);
+  selectionInput.setMouseButton(wyrm::core::MouseButton::Left, false);
+  selectionInput.beginStep();
+  declareTextField(selectionUi, selectionInput, selectionValue);
+  renderPixels(device, batch, selectionUi);
+  const auto unselectedPixels = device.pixels();
+  const std::vector<wyrm::graphics::Pixel> unselected(unselectedPixels.begin(), unselectedPixels.end());
+  selectionInput.setKey(wyrm::core::Key::LeftControl, true);
+  selectionInput.setKey(wyrm::core::Key::A, true);
+  selectionInput.beginStep();
+  declareTextField(selectionUi, selectionInput, selectionValue);
+  renderPixels(device, batch, selectionUi);
+  const auto selectedPixels = device.pixels();
+  require(unselected != std::vector<wyrm::graphics::Pixel>(selectedPixels.begin(), selectedPixels.end()),
+          "Selected text must render a visible clipped highlight");
 }
 
 void runFieldOverflowCheck(wyrm::graphics::Device& device, wyrm::render2d::Font& font,
@@ -457,7 +620,7 @@ void runFieldOverflowCheck(wyrm::graphics::Device& device, wyrm::render2d::Font&
   std::string longValue = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
   std::string visibleSuffix = longValue;
   while (!visibleSuffix.empty() &&
-         font.measureText(visibleSuffix + "|", scale).x > availableWidth) {
+         font.measureText(visibleSuffix, scale).x + 1.0f > availableWidth) {
     visibleSuffix.erase(0, 1);
   }
 
@@ -469,14 +632,55 @@ void runFieldOverflowCheck(wyrm::graphics::Device& device, wyrm::render2d::Font&
   Context longUi(font);
   declareTextField(longUi, longInput, longValue, fieldWidth);
   require(longUi.capturesKeyboard(), "A narrow focused field must retain keyboard focus");
+  longInput.setKey(wyrm::core::Key::End, true);
+  longInput.beginStep();
+  declareTextField(longUi, longInput, longValue, fieldWidth);
   const auto overflowCaret = longUi.textInputArea();
   const float expectedOverflowCaretX =
       longUi.bounds("name").rect.x + 8.0f + font.measureText(visibleSuffix, scale).x;
   require(overflowCaret.has_value() && std::abs(overflowCaret->x - expectedOverflowCaretX) < 0.5f,
           "A focused field must keep the platform caret aligned when its value overflows");
+  longInput.setKey(wyrm::core::Key::End, false);
+  longInput.setKey(wyrm::core::Key::Left, true);
+  longInput.beginStep();
+  declareTextField(longUi, longInput, longValue, fieldWidth);
+  const std::string prefixBeforeLast = visibleSuffix.substr(0, visibleSuffix.size() - 1);
+  require(longUi.textInputArea().has_value() &&
+              std::abs(longUi.textInputArea()->x -
+                       (longUi.bounds("name").rect.x + 8.0f +
+                        font.measureText(prefixBeforeLast, scale).x)) < 0.5f,
+          "Left must move within the current horizontally scrolled view");
+  longInput.setKey(wyrm::core::Key::Left, false);
+  longInput.setKey(wyrm::core::Key::End, true);
+  longInput.beginStep();
+  declareTextField(longUi, longInput, longValue, fieldWidth);
   renderPixels(device, batch, longUi);
   const auto actualPixels = device.pixels();
   const std::vector<wyrm::graphics::Pixel> actual(actualPixels.begin(), actualPixels.end());
+  longInput.setKey(wyrm::core::Key::End, false);
+  longInput.setMousePosition({longUi.bounds("name").rect.x + 8.0f, 14.0f});
+  longInput.beginStep();
+  declareTextField(longUi, longInput, longValue, fieldWidth);
+  longInput.setMouseButton(wyrm::core::MouseButton::Left, true);
+  longInput.setMouseButton(wyrm::core::MouseButton::Left, false);
+  longInput.beginStep();
+  declareTextField(longUi, longInput, longValue, fieldWidth);
+  require(longUi.textInputArea().has_value() &&
+              std::abs(longUi.textInputArea()->x - (longUi.bounds("name").rect.x + 8.0f)) < 0.5f,
+          "A click inside horizontally scrolled text must place the caret in the visible range");
+  longInput.setKey(wyrm::core::Key::End, true);
+  longInput.beginStep();
+  declareTextField(longUi, longInput, longValue, fieldWidth);
+  longInput.setKey(wyrm::core::Key::End, false);
+  longInput.setKey(wyrm::core::Key::LeftControl, true);
+  longInput.setKey(wyrm::core::Key::A, true);
+  longInput.pushText("Q");
+  longInput.beginStep();
+  declareTextField(longUi, longInput, longValue, fieldWidth);
+  require(longValue == "Q" && longUi.textInputArea().has_value() &&
+              std::abs(longUi.textInputArea()->x -
+                       (longUi.bounds("name").rect.x + 8.0f + font.measureText("Q", scale).x)) < 0.5f,
+          "Replacing long scrolled text with a short value must keep the value and caret visible");
 
   wyrm::core::InputState suffixInput;
   suffixInput.setMousePosition({fieldWidth * 0.5f, 14.0f});
@@ -484,6 +688,9 @@ void runFieldOverflowCheck(wyrm::graphics::Device& device, wyrm::render2d::Font&
   suffixInput.setMouseButton(wyrm::core::MouseButton::Left, false);
   suffixInput.beginStep();
   Context suffixUi(font);
+  declareTextField(suffixUi, suffixInput, visibleSuffix, fieldWidth);
+  suffixInput.setKey(wyrm::core::Key::End, true);
+  suffixInput.beginStep();
   declareTextField(suffixUi, suffixInput, visibleSuffix, fieldWidth);
   renderPixels(device, batch, suffixUi);
   const auto expectedPixels = device.pixels();
