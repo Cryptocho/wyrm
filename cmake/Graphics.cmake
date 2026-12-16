@@ -16,6 +16,8 @@ add_library(wyrm_lvk_backend STATIC
   "${SPIRV_REFLECT_SOURCE_DIR}/spirv_reflect.c")
 target_compile_features(wyrm_lvk_backend PUBLIC cxx_std_20)
 target_compile_definitions(wyrm_lvk_backend PRIVATE LVK_WITH_RAW_VULKAN=1)
+target_compile_definitions(wyrm_lvk_backend PUBLIC
+  $<$<COMPILE_LANGUAGE:CXX>:VOLK_NAMESPACE>)
 target_include_directories(wyrm_lvk_backend SYSTEM PRIVATE
   "${LVK_SOURCE_DIR}"
   "${LVK_SOURCE_DIR}/lvk"
