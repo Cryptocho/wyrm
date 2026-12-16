@@ -2,6 +2,7 @@
 
 #include "graphics/device_access.hpp"
 
+#include <volk.h>
 #include <vulkan/vulkan.h>
 #include <array>
 #include <cstdint>
@@ -82,6 +83,9 @@ bool testDeviceLifecycleAndPixels(bool enableValidation, bool enableValidationSy
   {
     wyrm::graphics::Device device({.extent = {4, 3}, .enableValidation = enableValidation,
                                    .enableValidationSync = enableValidationSync});
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(wyrm::graphics::physicalDevice(device), &properties);
+    std::cout << "Vulkan device: " << properties.deviceName << '\n';
     passed &= expectThrows<std::runtime_error>([] { wyrm::graphics::Device second({.extent = {1, 1}}); },
                                                 "second simultaneous LVK context");
 

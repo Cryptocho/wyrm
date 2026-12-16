@@ -184,22 +184,18 @@ jobs:
           "WYRM_VULKAN_LOADER=$loader" | Add-Content $env:GITHUB_ENV
           Add-Content -Path $env:GITHUB_PATH -Value (Split-Path -Parent $loader)
 
-      - name: Log Vulkan device
+      - name: Verify CPU Vulkan device
         shell: pwsh
         run: |
-          $loaderDir = Split-Path -Parent $env:WYRM_VULKAN_LOADER
-          $env:PATH = "$env:VULKAN_SDK\Bin;$env:VULKAN_SDK\runtime\x64;$loaderDir;$env:PATH"
-          if (-not $env:VK_DRIVER_FILES) { throw 'VK_DRIVER_FILES was not set to the Lavapipe ICD.' }
-          $summary = & "$env:VULKAN_SDK\Bin\vulkaninfo.exe" --summary
+          $output = & ctest --test-dir build/windows -V -R '^graphics_device$' 2>&1
           $exitCode = $LASTEXITCODE
-          $summary
-          if ($exitCode -ne 0) { throw "vulkaninfo --summary failed with exit code $exitCode." }
-          if (($summary -join "`n") -notmatch '(?im)^\s*GPU\d+:') {
-            throw 'Vulkan reported no physical devices after Lavapipe registration.'
-          }
+          $text = $output -join "`n"
+          Write-Output $text
+          if ($exitCode -ne 0) { throw "graphics_device CTest failed with exit code $exitCode." }
+          if ($text -notmatch '(?i)llvmpipe|lavapipe') { throw 'graphics_device did not report a Lavapipe CPU device.' }
 
       - name: Run remaining headless tests and games (no WSI)
-        run: ctest --test-dir build/windows --output-on-failure -E "^(core|audio|physics2d|physics3d)$"
+        run: ctest --test-dir build/windows --output-on-failure -E "^(core|audio|physics2d|physics3d|graphics_device)$"
 
       - name: Upload headless render screenshots
         if: always()
