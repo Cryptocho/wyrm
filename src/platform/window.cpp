@@ -150,7 +150,6 @@ void requireExtent(core::Extent2D extent) {
   }
 }
 
-#ifdef GLFW_IME
 int windowCoordinate(float value, float framebufferScale) noexcept {
   if (!std::isfinite(value) || !std::isfinite(framebufferScale) || framebufferScale <= 0.0f) {
     return 0;
@@ -165,7 +164,6 @@ int windowDimension(float value, float framebufferScale) noexcept {
   const int dimension = windowCoordinate(value, framebufferScale);
   return value > 0.0f ? std::max(dimension, 1) : 0;
 }
-#endif
 
 }  // namespace
 
@@ -212,10 +210,8 @@ struct Window::Impl final {
   static void scrollCallback(GLFWwindow* window, double x, double y);
   static void characterCallback(GLFWwindow* window, unsigned int codepoint);
   static void focusCallback(GLFWwindow* window, int focused);
-#ifdef GLFW_IME
   static void preeditCallback(GLFWwindow* window, int count, unsigned int* text,
                               int blockCount, int* blockSizes, int focusedBlock, int caret);
-#endif
   void synchronizeTextInput() noexcept;
 };
 
@@ -233,7 +229,6 @@ void captureCallbackError(auto& state, Callback&& callback) noexcept {
 }  // namespace
 
 void Window::Impl::synchronizeTextInput() noexcept {
-#ifdef GLFW_IME
   if (!textInputAreaConfigured) return;
   const bool shouldFocus = focused && !textInputAreaNeedsRefresh && textInputArea.has_value();
   const bool focusChanged = !textInputFocused || shouldFocus != *textInputFocused;
@@ -253,7 +248,6 @@ void Window::Impl::synchronizeTextInput() noexcept {
     preeditCursorRectangle = rectangle;
     preeditCursorRectangleValid = true;
   }
-#endif
 }
 
 void Window::Impl::keyCallback(GLFWwindow* window, int key, int, int action, int mods) {
@@ -331,7 +325,6 @@ void Window::Impl::focusCallback(GLFWwindow* window, int focused) {
   impl->synchronizeTextInput();
 }
 
-#ifdef GLFW_IME
 void Window::Impl::preeditCallback(GLFWwindow* window, int count, unsigned int* text,
                                    int, int*, int, int caret) {
   auto* impl = static_cast<Impl*>(glfwGetWindowUserPointer(window));
@@ -350,7 +343,6 @@ void Window::Impl::preeditCallback(GLFWwindow* window, int count, unsigned int* 
     impl->preeditPending = true;
   });
 }
-#endif
 
 Window::Window(WindowConfig config) : impl_(std::make_unique<Impl>()) {
   requireExtent(config.extent);
@@ -382,9 +374,7 @@ Window::Window(WindowConfig config) : impl_(std::make_unique<Impl>()) {
   glfwSetScrollCallback(impl_->window, Impl::scrollCallback);
   glfwSetCharCallback(impl_->window, Impl::characterCallback);
   glfwSetWindowFocusCallback(impl_->window, Impl::focusCallback);
-#ifdef GLFW_IME
   glfwSetPreeditCallback(impl_->window, Impl::preeditCallback);
-#endif
   impl_->focused = glfwGetWindowAttrib(impl_->window, GLFW_FOCUSED) == GLFW_TRUE;
 }
 
@@ -447,7 +437,6 @@ void Window::setTextInputArea(std::optional<core::TextInputArea> area) {
     impl_->pendingPreeditCaret = 0;
     impl_->preeditPending = true;
   }
-#ifdef GLFW_IME
   if (resetTextInput && impl_->textInputFocused.value_or(false)) {
     // A geometry update only moves the candidate rectangle. Ending or changing
     // fields needs a fresh IME session so old composition cannot leak forward.
@@ -456,7 +445,6 @@ void Window::setTextInputArea(std::optional<core::TextInputArea> area) {
     impl_->resettingTextInput = false;
     impl_->textInputFocused = false;
   }
-#endif
   impl_->textInputArea = area;
   impl_->textInputAreaConfigured = true;
   if (impl_->focused) impl_->textInputAreaNeedsRefresh = false;

@@ -10,7 +10,7 @@ Wyrm is a modular C++20 game library for Linux with Vulkan 2D and 3D rendering, 
 
 ## Quick Start
 
-For the desktop example, install CMake 3.27+, Ninja or Make, C and C++20 compilers, GLM, Vulkan SDK and driver, glslang, [`slangc`](https://github.com/shader-slang/slang/releases), `spirv-val`, GLFW 3.4+, pkg-config, FreeType, and HarfBuzz. CMake fetches [pinned sources](cmake/WyrmPinnedSources.cmake).
+For the desktop example, install CMake 3.27+, Ninja or Make, C and C++20 compilers, GLM, Vulkan SDK and driver, glslang, [`slangc`](https://github.com/shader-slang/slang/releases), `spirv-val`, pkg-config, FreeType, HarfBuzz, and [X11/Wayland development packages](CONTRIBUTING.md#linux). CMake fetches [pinned sources](cmake/WyrmPinnedSources.cmake), including [GLFW with IME support](https://github.com/glfw/glfw/pull/2130).
 
 ```sh
 git clone https://github.com/Cryptocho/wyrm.git
@@ -73,7 +73,7 @@ Set `WYRM_MODULES` before `add_subdirectory`. Link `wyrm::<name>` for each modul
 | --- | --- | --- |
 | [`core`](include/wyrm/core/) | Input, fixed steps, math | GLM |
 | [`graphics`](include/wyrm/graphics/device.hpp) | Device, readback | Vulkan, glslang |
-| [`platform`](include/wyrm/platform/desktop.hpp) | Window, events, presentation | `graphics`, GLFW 3.4+ |
+| [`platform`](include/wyrm/platform/desktop.hpp) | Window, events, presentation | `graphics`, pinned GLFW (fetched and built by CMake) |
 | [`render2d`](include/wyrm/render2d.hpp) | Sprites, shapes, text | `graphics`, FreeType, HarfBuzz, `slangc`, `spirv-val` |
 | [`render3d`](include/wyrm/render3d.hpp) | Scenes, materials, animation | `graphics`, `slangc`, `spirv-val` |
 | [`ui`](include/wyrm/ui.hpp) | Game UI | `render2d`, Clay |

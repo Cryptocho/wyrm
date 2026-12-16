@@ -12,7 +12,7 @@ cmake --build build/hello-standalone --target wyrm_hello
 ./build/hello-standalone/wyrm_hello
 ```
 
-也可以使用仓库的 `hello` preset。构建需要 Vulkan、GLFW 和图形模块依赖；运行需要桌面显示环境。
+也可以使用仓库的 `hello` preset。构建需要 Vulkan 和图形模块依赖；Wyrm 会自动获取并构建固定的 GLFW，无需系统 GLFW。Linux 桌面构建还需要 X11 和 Wayland 开发依赖；运行需要桌面显示环境。
 
 ## 关键选择
 

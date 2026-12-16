@@ -1,6 +1,10 @@
 # 参与 Wyrm 开发
 
-欢迎改进 Wyrm。先选最小的构建配置：核心改动从 `core` 开始；图形模块、示例和游戏再选对应预设。需要 CMake 3.27+、C++20 编译器和 GLM；Vulkan 配置还需要可用的 Vulkan 驱动/设备。离线配置时，可将已校验的固定依赖归档放入缓存目录，并通过 `WYRM_SOURCE_CACHE_DIR` 指定。
+欢迎改进 Wyrm。先选最小的构建配置：核心改动从 `core` 开始；图形模块、示例和游戏再选对应预设。需要 CMake 3.27+、C++20 编译器和 GLM；Vulkan 配置还需要可用的 Vulkan 驱动/设备。
+
+## Linux
+
+Linux 桌面构建需要 X11 开发头文件（X11、XRandR、Xinerama、XKB、Xcursor、XInput、X Shape）和 Wayland 开发依赖（`wayland-client`、`wayland-cursor`、`wayland-egl`、`xkbcommon`、`wayland-scanner`）。离线配置时，需将所有相关固定依赖归档放入 `WYRM_SOURCE_CACHE_DIR` 指定的目录。
 
 ## 选择模块与程序
 
@@ -45,29 +49,9 @@ ctest --test-dir build/wsi -R '^desktop_wsi$'
 
 不要在无显示器的 CI 或共享桌面会话中运行 WSI 测试。该测试需要 `platform` 与 Render3D 模块，也需要 Vulkan 设备；显示会话和 Vulkan 是两项独立条件。
 
-## 可选：Linux IME 实验支持
+## Linux IME
 
-标准 GLFW 3.4 只向应用提供已提交的文本。需要预编辑文本时，可在本地构建固定的 GLFW PR #2130（不安装到系统）：
-
-```sh
-mkdir -p build/ime
-curl -L https://github.com/glfw/glfw/archive/068858eece20cd6b6128f6f07a1d61f2dc2cbfaf.tar.gz \
-  -o build/ime/glfw-2130.tar.gz
-tar -xf build/ime/glfw-2130.tar.gz -C build/ime
-cmake -S build/ime/glfw-068858eece20cd6b6128f6f07a1d61f2dc2cbfaf \
-  -B build/ime/glfw-2130-build \
-  -DCMAKE_INSTALL_PREFIX="$PWD/build/ime/prefix" \
-  -DBUILD_SHARED_LIBS=OFF \
-  -DGLFW_BUILD_X11=ON -DGLFW_BUILD_WAYLAND=ON \
-  -DGLFW_BUILD_EXAMPLES=OFF -DGLFW_BUILD_TESTS=OFF -DGLFW_BUILD_DOCS=OFF
-cmake --build build/ime/glfw-2130-build
-cmake --install build/ime/glfw-2130-build
-
-# 使用全新的 Wyrm 构建目录
-cmake -S . -B build/ime/wyrm-ime-build-2130 \
-  -DCMAKE_PREFIX_PATH="$PWD/build/ime/prefix" \
-  -DWYRM_MODULES='platform;ui'
-```
+构建 `platform` 时，Wyrm 会自动获取并构建固定的 GLFW PR #2130（revision `068858eece20cd6b6128f6f07a1d61f2dc2cbfaf`）；无需安装系统 GLFW 或手动构建。离线缓存中的 GLFW 归档名为 `glfw-068858eece20cd6b6128f6f07a1d61f2dc2cbfaf.tar.gz`。
 
 调用 `ui.finish()` 后，将输入区域交给窗口：
 
@@ -76,7 +60,7 @@ ui.finish();
 window.setTextInputArea(ui.textInputArea());
 ```
 
-X11 默认使用 over-the-spot，由原生 XIM/输入法绘制预编辑文本；Wayland 则通过 compositor 提供的 text-input 协议传递预编辑文本，应用负责绘制。两种后端行为不同。
+X11 通常使用原生 XIM 的 over-the-spot 模式。Wayland 预编辑取决于 compositor 和输入法对 text-input 协议的支持；可用性与呈现行为因桌面环境而异。
 
 ## Public consumer
 
