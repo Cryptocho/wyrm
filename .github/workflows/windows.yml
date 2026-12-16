@@ -130,7 +130,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build all selected examples and tests
-        run: cmake --build build/windows --parallel 3
+        run: cmake --build build/windows --parallel 3 -- -k 0
 
       - name: Run CPU, physics, and audio tests before Lavapipe setup
         run: ctest --test-dir build/windows --output-on-failure -R "^(core|audio|physics2d|physics3d)$"
@@ -183,6 +183,20 @@ jobs:
           if (-not $loader) { throw "Vulkan loader not found in SDK or System32." }
           "WYRM_VULKAN_LOADER=$loader" | Add-Content $env:GITHUB_ENV
           Add-Content -Path $env:GITHUB_PATH -Value (Split-Path -Parent $loader)
+
+      - name: Log Vulkan device
+        shell: pwsh
+        run: |
+          $loaderDir = Split-Path -Parent $env:WYRM_VULKAN_LOADER
+          $env:PATH = "$env:VULKAN_SDK\Bin;$env:VULKAN_SDK\runtime\x64;$loaderDir;$env:PATH"
+          if (-not $env:VK_DRIVER_FILES) { throw 'VK_DRIVER_FILES was not set to the Lavapipe ICD.' }
+          $summary = & "$env:VULKAN_SDK\Bin\vulkaninfo.exe" --summary
+          $exitCode = $LASTEXITCODE
+          $summary
+          if ($exitCode -ne 0) { throw "vulkaninfo --summary failed with exit code $exitCode." }
+          if (($summary -join "`n") -notmatch '(?im)^\s*GPU\d+:') {
+            throw 'Vulkan reported no physical devices after Lavapipe registration.'
+          }
 
       - name: Run remaining headless tests and games (no WSI)
         run: ctest --test-dir build/windows --output-on-failure -E "^(core|audio|physics2d|physics3d)$"
