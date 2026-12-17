@@ -40,7 +40,10 @@ enum class TextureFilter : std::uint8_t { Nearest, Linear };
 enum class TextureAddressMode : std::uint8_t { ClampToEdge, Repeat };
 
 struct TextureOptions final {
-  TextureFilter filter = TextureFilter::Linear;
+  // Minification, magnification, and mip-level interpolation are independent.
+  TextureFilter minFilter = TextureFilter::Linear;
+  TextureFilter magFilter = TextureFilter::Linear;
+  TextureFilter mipFilter = TextureFilter::Linear;
   TextureAddressMode addressMode = TextureAddressMode::Repeat;
   bool generateMipmaps = true;
 };

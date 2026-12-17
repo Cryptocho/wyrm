@@ -52,8 +52,8 @@ struct FrameData {
     float4 volumeParameters;
     // {resolved AO, prepass depth, prepass normal, reserved}
     uint4 screenTextureIds;
-    // Sampler descriptor IDs for material variant bits 0..3.
-    uint4 materialSamplers;
+    // Sampler descriptor IDs for the 16 min/mag/mip/address option variants.
+    uint materialSamplers[16];
 };
 
 struct ObjectData {
@@ -100,11 +100,11 @@ struct FullscreenPushConstants {
 [[vk::binding(1, 0)]] SamplerState kSamplers[];
 
 uint materialTextureIndex(uint textureBinding) {
-    return textureBinding & 0x3fffffffu;
+    return textureBinding & 0x0fffffffu;
 }
 
 float4 sampleMaterialTexture(FrameData frame, uint textureBinding, float2 texCoord) {
-    uint samplerIndex = frame.materialSamplers[textureBinding >> 30u];
+    uint samplerIndex = frame.materialSamplers[textureBinding >> 28u];
     return kTextures2D[NonUniformResourceIndex(materialTextureIndex(textureBinding))].Sample(
         kSamplers[NonUniformResourceIndex(samplerIndex)], texCoord);
 }

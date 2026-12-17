@@ -25,11 +25,12 @@ namespace wyrm::imgui {
 class Overlay final {
  public:
   explicit Overlay(graphics::Device& device);
-  // Loads a user TTF/OTF at pixelHeight. Glyphs are added to the atlas on demand, so
-  // CJK fonts do not require preloading a huge Unicode range. A newly used glyph may trigger
-  // a synchronized Vulkan atlas update on the frame it first appears.
+  // Loads a user TTF/OTF face at pixelHeight (collectionIndex is zero-based and defaults
+  // to the first face). Glyphs are added to the atlas on demand, so CJK fonts do not require
+  // preloading a huge Unicode range. A newly used glyph may trigger a synchronized Vulkan
+  // atlas update on the frame it first appears.
   Overlay(graphics::Device& device, const std::filesystem::path& userFontPath,
-          float pixelHeight = 18.0f);
+          float pixelHeight = 18.0f, long collectionIndex = 0);
   ~Overlay();
 
   Overlay(const Overlay&) = delete;

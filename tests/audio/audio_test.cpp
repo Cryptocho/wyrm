@@ -1,5 +1,6 @@
 #include <wyrm/audio.hpp>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -10,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -267,6 +269,159 @@ void testHeadlessPlayback() {
   std::filesystem::remove(longFixturePath);
 }
 
+void testHeadlessRenderingAndStreamControls() {
+  using namespace wyrm::audio;
+
+  AudioDevice device({.headless = true});
+  std::array<float, 3> incompleteOutput{};
+  bool incompleteOutputWasRejected = false;
+  try {
+    device.render(incompleteOutput);
+  } catch (const std::invalid_argument&) {
+    incompleteOutputWasRejected = true;
+  }
+  expect(incompleteOutputWasRejected,
+         "audio rendering accepted an incomplete stereo frame");
+
+  constexpr std::size_t settledFrames = 2'048;
+  AudioStream stereo(device, 48'000, 2, settledFrames);
+  std::vector<float> stereoInput(settledFrames * 2);
+  for (std::size_t frame = 0; frame < settledFrames; ++frame) {
+    const auto leftMagnitude = static_cast<float>(frame % 31 + 1) * 0.002f;
+    const auto rightMagnitude = static_cast<float>(frame % 23 + 1) * 0.003f;
+    const auto sign = frame / 31 % 2 == 0 ? 1.0f : -1.0f;
+    stereoInput[frame * 2] = sign * leftMagnitude;
+    stereoInput[frame * 2 + 1] = -sign * rightMagnitude;
+  }
+  expect(stereo.write(stereoInput) == settledFrames,
+         "stereo stream did not accept its PCM input");
+  constexpr std::size_t renderPaddingFrames = 16;
+  std::vector<float> directOutput((settledFrames + renderPaddingFrames) * 2);
+  device.render(directOutput);
+  std::size_t firstAudibleFrame = 0;
+  while (firstAudibleFrame < settledFrames + renderPaddingFrames &&
+         std::abs(directOutput[firstAudibleFrame * 2]) < 1.0e-6f &&
+         std::abs(directOutput[firstAudibleFrame * 2 + 1]) < 1.0e-6f) {
+    ++firstAudibleFrame;
+  }
+  expect(firstAudibleFrame < 16,
+         "new stream did not produce PCM after a short startup delay");
+  for (std::size_t frame = 0; frame < settledFrames; ++frame) {
+    const auto outputFrame = firstAudibleFrame + frame;
+    const auto leftGain =
+        directOutput[outputFrame * 2] / stereoInput[frame * 2];
+    const auto rightGain =
+        directOutput[outputFrame * 2 + 1] / stereoInput[frame * 2 + 1];
+    expect(leftGain > 0.9f && leftGain < 1.1f &&
+               rightGain > 0.9f && rightGain < 1.1f &&
+               std::abs(leftGain - rightGain) < 0.02f,
+           "default nonspatial stereo PCM was not preserved in order");
+  }
+
+  device.setSfxVolume(0.5f);
+  stereo.setVolume(0.5f);
+  expect(stereo.write(stereoInput) == settledFrames,
+         "stereo stream rejected PCM after rendering");
+  std::vector<float> gainOutput((settledFrames + renderPaddingFrames) * 2);
+  device.render(gainOutput);
+  std::size_t firstGainFrame = 0;
+  while (firstGainFrame < settledFrames + renderPaddingFrames &&
+         std::abs(gainOutput[firstGainFrame * 2]) < 1.0e-6f &&
+         std::abs(gainOutput[firstGainFrame * 2 + 1]) < 1.0e-6f) {
+    ++firstGainFrame;
+  }
+  expect(firstGainFrame < 16 &&
+             std::abs(gainOutput[(firstGainFrame + settledFrames - 1) * 2] -
+                      stereoInput[stereoInput.size() - 2] * 0.25f) < 1.0e-4f &&
+             std::abs(gainOutput[(firstGainFrame + settledFrames - 1) * 2 + 1] -
+                      stereoInput.back() * 0.25f) < 1.0e-4f,
+         "stream and SFX bus gain did not affect rendered PCM");
+  stereo.pause();
+  device.setSfxVolume(1.0f);
+
+  const auto renderMonoTail = [&device](AudioStream& stream, float sample) {
+    constexpr std::size_t frameCount = 1'024;
+    const std::vector<float> input(frameCount, sample);
+    if (stream.write(input) != frameCount) {
+      throw std::runtime_error("mono stream did not accept its PCM input");
+    }
+    std::vector<float> output(frameCount * 2);
+    device.render(output);
+    return std::array<float, 2>{output[output.size() - 2], output.back()};
+  };
+
+  AudioStream panned(device, 48'000, 1, settledFrames);
+  panned.setPan(1.0f);
+  const auto pannedOutput = renderMonoTail(panned, 0.1f);
+  expect(std::abs(pannedOutput[0]) < 1.0e-4f && pannedOutput[1] > 0.09f,
+         "nonspatial stream pan did not affect rendered PCM");
+
+  panned.setPosition({0.0f, 0.0f, -1.0f});
+  expect(panned.isSpatialized(),
+         "setting a stream position did not enable spatialization");
+  const auto spatialOutput = renderMonoTail(panned, 0.1f);
+  expect(spatialOutput[0] > 0.04f && spatialOutput[1] > 0.04f &&
+             std::abs(spatialOutput[0] - spatialOutput[1]) < 1.0e-4f,
+         "spatialization was still double-panned by the stream pan setting");
+  panned.setSpatialized(false);
+  expect(!panned.isSpatialized(),
+         "stream spatialization did not disable on request");
+  const auto restoredPanOutput = renderMonoTail(panned, 0.1f);
+  expect(std::abs(restoredPanOutput[0]) < 1.0e-4f &&
+             restoredPanOutput[1] > 0.09f,
+         "disabling spatialization did not restore the stream pan");
+  panned.pause();
+
+  AudioStream attenuated(device, 48'000, 1, settledFrames);
+  attenuated.setDistanceRange(2.0f, 4.0f);
+  attenuated.setRolloff(1.0f);
+  attenuated.setPosition({0.0f, 0.0f, -2.0f});
+  const auto nearOutput = renderMonoTail(attenuated, 0.1f);
+  attenuated.setPosition({0.0f, 0.0f, -4.0f});
+  const auto farOutput = renderMonoTail(attenuated, 0.1f);
+  attenuated.setPosition({0.0f, 0.0f, -8.0f});
+  const auto beyondMaxOutput = renderMonoTail(attenuated, 0.1f);
+  const auto amplitude = [](const auto& samples) {
+    return std::abs(samples[0]) + std::abs(samples[1]);
+  };
+  expect(amplitude(farOutput) < amplitude(nearOutput) * 0.6f,
+         "spatial distance did not attenuate rendered PCM");
+  expect(std::abs(amplitude(beyondMaxOutput) - amplitude(farOutput)) <
+             amplitude(farOutput) * 0.1f,
+         "non-default maximum distance did not clamp attenuation");
+  attenuated.setRolloff(0.0f);
+  const auto noRolloffOutput = renderMonoTail(attenuated, 0.1f);
+  expect(std::abs(amplitude(noRolloffOutput) - amplitude(nearOutput)) <
+             amplitude(nearOutput) * 0.1f,
+         "stream rolloff did not control rendered distance attenuation");
+  attenuated.pause();
+
+  AudioStream underrun(device, 48'000, 1, 4);
+  const std::array<float, 4> buffered = {0.25f, 0.25f, 0.25f, 0.25f};
+  expect(underrun.write(buffered) == buffered.size(),
+         "underrun test stream did not accept its initial PCM");
+  std::array<float, 64> bufferedOutput{};
+  device.render(bufferedOutput);
+  const auto hasSignal = [](const auto& samples) {
+    return std::any_of(samples.begin(), samples.end(),
+                       [](float sample) { return std::abs(sample) > 0.1f; });
+  };
+  expect(hasSignal(bufferedOutput),
+         "headless renderer did not output buffered stream PCM");
+  std::array<float, 64> silence{};
+  device.render(silence);
+  expect(std::all_of(silence.begin(), silence.end(),
+                     [](float sample) { return std::abs(sample) < 1.0e-6f; }) &&
+             underrun.isPlaying(),
+         "stream underrun was not silent while playback remained active");
+  expect(underrun.write(buffered) == buffered.size(),
+         "stream did not accept PCM after an underrun");
+  std::array<float, 64> resumedOutput{};
+  device.render(resumedOutput);
+  expect(hasSignal(resumedOutput),
+         "stream did not resume audible output after an underrun");
+}
+
 void testNoBackendFallback() {
   using namespace wyrm::audio;
 
@@ -309,6 +464,7 @@ int main(int argc, char** argv) {
   try {
     if (argc == 1) {
       testHeadlessPlayback();
+      testHeadlessRenderingAndStreamControls();
     } else if (argc == 2 &&
                std::string_view(argv[1]) == "--no-backend-fallback") {
       testNoBackendFallback();

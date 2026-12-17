@@ -399,6 +399,28 @@ struct AudioDevice::Impl {
       checkResult(result, "headless streaming job");
     }
   }
+
+  void renderHeadlessFrames(ma_uint64 frameCount, float* output) {
+    constexpr ma_uint64 chunkFrames = 1024;
+    std::array<float, static_cast<std::size_t>(chunkFrames) * 2> discard{};
+    ma_uint64 framesRendered = 0;
+    processHeadlessJobs();
+    while (framesRendered < frameCount) {
+      const auto frames =
+          std::min(frameCount - framesRendered, chunkFrames);
+      auto* target = discard.data();
+      if (output != nullptr) {
+        target = output + static_cast<std::size_t>(framesRendered) * 2;
+      }
+      const auto result =
+          ma_engine_read_pcm_frames(&engine, target, frames, nullptr);
+      if (result != MA_SUCCESS) {
+        checkResult(result, "headless playback rendering");
+      }
+      framesRendered += frames;
+      processHeadlessJobs();
+    }
+  }
 };
 
 struct Sound::Impl {
@@ -441,6 +463,7 @@ struct AudioStream::Impl {
   StreamDataSource source{};
   ma_sound sound{};
   bool soundInitialized = false;
+  float pan = 0.0f;
 
   ~Impl() { cleanup(); }
 
@@ -493,21 +516,30 @@ void AudioDevice::update(double deltaSeconds) {
       throw std::invalid_argument("audio update delta is too large");
     }
     auto framesRemaining = static_cast<ma_uint64>(framesAsDouble);
-    constexpr ma_uint64 chunkFrames = 1024;
-    std::array<float, static_cast<std::size_t>(chunkFrames) * 2> output{};
-    impl_->processHeadlessJobs();
-    while (framesRemaining > 0) {
-      const auto frames = std::min(framesRemaining, chunkFrames);
-      const auto result = ma_engine_read_pcm_frames(
-          &impl_->engine, output.data(), frames, nullptr);
-      if (result != MA_SUCCESS) {
-        checkResult(result, "headless playback advancement");
-      }
-      framesRemaining -= frames;
-      impl_->processHeadlessJobs();
-    }
+    impl_->renderHeadlessFrames(framesRemaining, nullptr);
   }
 
+  impl_->removeFinishedVoices();
+}
+
+void AudioDevice::render(std::span<float> output) {
+  if (!impl_) {
+    throw std::logic_error("audio device has been moved from");
+  }
+  if (!impl_->headless) {
+    throw std::logic_error("audio rendering is only available without a device");
+  }
+  if (output.size() % 2 != 0) {
+    throw std::invalid_argument(
+        "audio render output must contain complete interleaved stereo frames");
+  }
+
+  const auto frameCount = output.size() / 2;
+  if (frameCount == 0) {
+    return;
+  }
+  impl_->renderHeadlessFrames(static_cast<ma_uint64>(frameCount),
+                              output.data());
   impl_->removeFinishedVoices();
 }
 
@@ -957,6 +989,11 @@ AudioStream::AudioStream(AudioDevice& device, std::uint32_t sampleRate,
                   &impl_->sound),
               "stream initialization");
   impl_->soundInitialized = true;
+  const SoundParams defaults{};
+  ma_sound_set_min_distance(&impl_->sound, defaults.minDistance);
+  ma_sound_set_max_distance(&impl_->sound, defaults.maxDistance);
+  ma_sound_set_rolloff(&impl_->sound, defaults.rolloff);
+  ma_sound_set_attenuation_model(&impl_->sound, ma_attenuation_model_inverse);
   checkResult(ma_sound_start(&impl_->sound), "stream playback start");
 }
 
@@ -1018,6 +1055,74 @@ bool AudioStream::isPlaying() const {
          ma_sound_is_playing(&impl_->sound) == MA_TRUE;
 }
 
+void AudioStream::setVolume(float volume) {
+  if (!impl_ || !impl_->soundInitialized) {
+    throw std::logic_error("cannot set the volume of an empty audio stream");
+  }
+  validateVolume(volume);
+  ma_sound_set_volume(&impl_->sound, safeVolume(volume));
+}
+
+void AudioStream::setPan(float pan) {
+  if (!impl_ || !impl_->soundInitialized) {
+    throw std::logic_error("cannot set the pan of an empty audio stream");
+  }
+  if (!std::isfinite(pan)) {
+    throw std::invalid_argument("audio stream pan must be finite");
+  }
+  impl_->pan = std::clamp(pan, -1.0f, 1.0f);
+  if (!isSpatialized()) {
+    ma_sound_set_pan(&impl_->sound, impl_->pan);
+  }
+}
+
+void AudioStream::setSpatialized(bool spatialized) {
+  if (!impl_ || !impl_->soundInitialized) {
+    throw std::logic_error(
+        "cannot configure spatialization on an empty audio stream");
+  }
+  if (isSpatialized() == spatialized) {
+    return;
+  }
+  if (spatialized) {
+    ma_sound_set_pan(&impl_->sound, 0.0f);
+    ma_sound_set_spatialization_enabled(&impl_->sound, MA_TRUE);
+  } else {
+    ma_sound_set_spatialization_enabled(&impl_->sound, MA_FALSE);
+    ma_sound_set_pan(&impl_->sound, impl_->pan);
+  }
+}
+
+bool AudioStream::isSpatialized() const {
+  return impl_ && impl_->soundInitialized &&
+         ma_sound_is_spatialization_enabled(&impl_->sound) == MA_TRUE;
+}
+
+void AudioStream::setDistanceRange(float minDistance, float maxDistance) {
+  if (!impl_ || !impl_->soundInitialized) {
+    throw std::logic_error(
+        "cannot set the distance range of an empty audio stream");
+  }
+  if (!std::isfinite(minDistance) || !std::isfinite(maxDistance) ||
+      minDistance < 0.0f || maxDistance <= minDistance) {
+    throw std::invalid_argument("invalid audio stream distance range");
+  }
+  ma_sound_set_min_distance(&impl_->sound, minDistance);
+  ma_sound_set_max_distance(&impl_->sound, maxDistance);
+}
+
+void AudioStream::setRolloff(float rolloff) {
+  if (!impl_ || !impl_->soundInitialized) {
+    throw std::logic_error(
+        "cannot set the rolloff of an empty audio stream");
+  }
+  if (!std::isfinite(rolloff) || rolloff < 0.0f) {
+    throw std::invalid_argument(
+        "audio stream rolloff must be finite and non-negative");
+  }
+  ma_sound_set_rolloff(&impl_->sound, rolloff);
+}
+
 void AudioStream::setPosition(glm::vec3 position) {
   if (!impl_ || !impl_->soundInitialized) {
     throw std::logic_error("cannot position an empty audio stream");
@@ -1026,7 +1131,7 @@ void AudioStream::setPosition(glm::vec3 position) {
     throw std::invalid_argument("audio source position must be finite");
   }
   ma_sound_set_position(&impl_->sound, position.x, position.y, position.z);
-  ma_sound_set_spatialization_enabled(&impl_->sound, MA_TRUE);
+  setSpatialized(true);
 }
 
 }  // namespace wyrm::audio

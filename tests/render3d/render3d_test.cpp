@@ -158,7 +158,9 @@ void testDepthAlphaAndLights(bool validation) {
   ImageData transparentPixel{.width = 1, .height = 1, .rgba8 = {255, 255, 255, 0},
                              .colorSpace = ImageColorSpace::SRGB};
   const TextureHandle alphaTexture = renderer.createTexture(transparentPixel,
-      TextureOptions{.filter = TextureFilter::Nearest,
+      TextureOptions{.minFilter = TextureFilter::Nearest,
+                     .magFilter = TextureFilter::Nearest,
+                     .mipFilter = TextureFilter::Nearest,
                      .addressMode = TextureAddressMode::ClampToEdge,
                      .generateMipmaps = false});
   MaterialDesc maskDesc = emissive({1.0f, 0.0f, 0.0f});
@@ -287,7 +289,8 @@ void testDynamicTexturesAndInstanceOverrides(bool validation) {
       .rgba8 = {255, 0, 0, 255, 0, 0, 255, 255,
                 0, 255, 0, 255, 255, 255, 0, 255},
       .colorSpace = ImageColorSpace::Linear};
-  const TextureOptions sampling{.filter = TextureFilter::Nearest,
+  const TextureOptions sampling{.minFilter = TextureFilter::Nearest,
+      .magFilter = TextureFilter::Nearest, .mipFilter = TextureFilter::Nearest,
       .addressMode = TextureAddressMode::ClampToEdge, .generateMipmaps = false};
   const TextureHandle texture = renderer.createTexture(image, sampling);
   MaterialDesc texturedDesc;
@@ -385,6 +388,87 @@ void testDynamicTexturesAndInstanceOverrides(bool validation) {
   const graphics::Pixel green = pixelAt(device, greenPixel[0], greenPixel[1]);
   require(red.r > red.g * 2 && green.g > green.r * 2,
           "instances sharing a material must apply independent emissive multipliers");
+}
+
+void testIndependentTextureFilters(bool validation) {
+  constexpr core::Extent2D extent{96, 64};
+  graphics::Device device({.extent = extent, .enableValidation = validation, .framesInFlight = 2});
+  Renderer renderer(device);
+  setSimpleOutput(renderer, ToneMap::Linear);
+
+  const auto stripeImage = [](std::uint32_t size, const auto& colorAtX) {
+    ImageData image{.width = size, .height = size, .colorSpace = ImageColorSpace::Linear};
+    image.rgba8.resize(static_cast<std::size_t>(size) * size * 4U);
+    for (std::uint32_t y = 0; y < size; ++y) {
+      for (std::uint32_t x = 0; x < size; ++x) {
+        const std::array<std::uint8_t, 4> color = colorAtX(x);
+        const std::size_t offset = (static_cast<std::size_t>(y) * size + x) * 4U;
+        std::copy(color.begin(), color.end(), image.rgba8.data() + offset);
+      }
+    }
+    return image;
+  };
+  const TextureOptions filters{.minFilter = TextureFilter::Linear,
+      .magFilter = TextureFilter::Nearest, .mipFilter = TextureFilter::Linear,
+      .addressMode = TextureAddressMode::ClampToEdge, .generateMipmaps = true};
+  const ImageData splitImage = stripeImage(32, [](std::uint32_t x) {
+    return x < 16U ? std::array<std::uint8_t, 4>{255, 0, 0, 255}
+                   : std::array<std::uint8_t, 4>{0, 0, 255, 255};
+  });
+  const TextureHandle splitTexture = renderer.createTexture(splitImage, filters);
+  MaterialDesc splitDesc;
+  splitDesc.baseColorTexture = splitTexture;
+  const MaterialHandle splitMaterial = renderer.createMaterial(splitDesc);
+  const MeshHandle magnifiedMesh = renderer.createMesh(quad(1.2f, 1.2f));
+  const MeshHandle minifiedMesh = renderer.createMesh(quad(0.15f, 0.15f));
+  Scene scales = blackScene();
+  scales.lighting.ambientColor = glm::vec3(1.0f);
+  scales.objects = {
+      {magnifiedMesh, splitMaterial, glm::translate(glm::mat4(1.0f), {-0.6f, 0.0f, -2.0f})},
+      {minifiedMesh, splitMaterial, glm::translate(glm::mat4(1.0f), {1.4f, 0.0f, -2.0f})}};
+  renderer.renderFrame(scales);
+  const auto magnifiedPoint = projectedPixel(scales.camera, extent, {-0.6f, 0.0f, -2.0f});
+  const auto minifiedPoint = projectedPixel(scales.camera, extent, {1.4f, 0.0f, -2.0f});
+  const graphics::Pixel magnified = pixelAt(device, magnifiedPoint[0], magnifiedPoint[1]);
+  const graphics::Pixel minified = pixelAt(device, minifiedPoint[0], minifiedPoint[1]);
+  require((magnified.r > 220 && magnified.b < 35) || (magnified.b > 220 && magnified.r < 35),
+          "magnification must use the independent nearest magnification filter");
+  require(minified.r > 70 && minified.b > 70 &&
+              std::abs(static_cast<int>(minified.r) - static_cast<int>(minified.b)) < 100,
+          "minification must use the independent linear minification filter and generated mip chain");
+
+  const ImageData mipImage = stripeImage(8, [](std::uint32_t x) {
+    constexpr std::array<bool, 8> redColumn{false, false, true, true, true, true, false, false};
+    return redColumn[x] ? std::array<std::uint8_t, 4>{255, 0, 0, 255}
+                        : std::array<std::uint8_t, 4>{0, 0, 255, 255};
+  });
+  const TextureOptions nearestMip{.minFilter = TextureFilter::Linear,
+      .magFilter = TextureFilter::Nearest, .mipFilter = TextureFilter::Nearest,
+      .addressMode = TextureAddressMode::ClampToEdge, .generateMipmaps = true};
+  const TextureOptions linearMip{.minFilter = TextureFilter::Linear,
+      .magFilter = TextureFilter::Nearest, .mipFilter = TextureFilter::Linear,
+      .addressMode = TextureAddressMode::ClampToEdge, .generateMipmaps = true};
+  MaterialDesc nearestMipDesc;
+  nearestMipDesc.baseColorTexture = renderer.createTexture(mipImage, nearestMip);
+  MaterialDesc linearMipDesc;
+  linearMipDesc.baseColorTexture = renderer.createTexture(mipImage, linearMip);
+  const MaterialHandle nearestMipMaterial = renderer.createMaterial(nearestMipDesc);
+  const MaterialHandle linearMipMaterial = renderer.createMaterial(linearMipDesc);
+  const MeshHandle mipSelectionMesh = renderer.createMesh(quad(0.1f, 0.1f));
+  Scene mipSelection = blackScene();
+  mipSelection.lighting.ambientColor = glm::vec3(1.0f);
+  mipSelection.objects = {
+      {mipSelectionMesh, nearestMipMaterial, glm::translate(glm::mat4(1.0f), {-0.34375f, 0.0f, -2.0f})},
+      {mipSelectionMesh, linearMipMaterial, glm::translate(glm::mat4(1.0f), {0.34375f, 0.0f, -2.0f})}};
+  renderer.renderFrame(mipSelection);
+  const auto nearestMipPoint = projectedPixel(mipSelection.camera, extent, {-0.34375f, 0.0f, -2.0f});
+  const auto linearMipPoint = projectedPixel(mipSelection.camera, extent, {0.34375f, 0.0f, -2.0f});
+  const graphics::Pixel nearestMipPixel = pixelAt(device, nearestMipPoint[0], nearestMipPoint[1]);
+  const graphics::Pixel linearMipPixel = pixelAt(device, linearMipPoint[0], linearMipPoint[1]);
+  require(nearestMipPixel.r > 200 && nearestMipPixel.b < 50 &&
+              linearMipPixel.r + 8 < nearestMipPixel.r &&
+              linearMipPixel.b > nearestMipPixel.b + 40,
+          "linear mip filtering must blend adjacent mip levels while nearest selects one level");
 }
 
 void testTransparentViewDepthAndZeroScale(bool validation) {
@@ -851,6 +935,7 @@ void run(const char* outputPath, bool validation) {
   testDepthAlphaAndLights(validation);
   testDirectionalLightWithIblEnabled(validation);
   testDynamicTexturesAndInstanceOverrides(validation);
+  testIndependentTextureFilters(validation);
   testTransparentViewDepthAndZeroScale(validation);
   testSkinnedHandednessLighting(validation);
   testCullingShadowsAndDebugLines(validation);

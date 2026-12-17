@@ -138,7 +138,8 @@ class Context final {
   void endPanel();
   void text(std::string_view utf8, TextStyle style = {});
   void button(std::string_view id, std::string_view label, ButtonStyle style = {});
-  // Edits value in place; Enter commits and Escape restores the value from when it was focused.
+  // Edits value in place; Enter and KeypadEnter commit, while Escape restores the value
+  // from when the field was focused.
   void textField(std::string_view id, std::string& value, TextFieldStyle style = {});
   void image(std::string_view id, render2d::Texture& texture, ImageStyle style = {});
   void finish();

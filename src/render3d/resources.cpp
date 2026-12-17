@@ -52,8 +52,10 @@ void checkColorSpace(ImageColorSpace colorSpace) {
 }
 
 void checkTextureOptions(const TextureOptions& options) {
-  if (options.filter != TextureFilter::Nearest && options.filter != TextureFilter::Linear) {
-    throw std::invalid_argument("render3d texture filter must be Nearest or Linear");
+  if ((options.minFilter != TextureFilter::Nearest && options.minFilter != TextureFilter::Linear) ||
+      (options.magFilter != TextureFilter::Nearest && options.magFilter != TextureFilter::Linear) ||
+      (options.mipFilter != TextureFilter::Nearest && options.mipFilter != TextureFilter::Linear)) {
+    throw std::invalid_argument("render3d minification, magnification, and mip filters must be Nearest or Linear");
   }
   if (options.addressMode != TextureAddressMode::ClampToEdge &&
       options.addressMode != TextureAddressMode::Repeat) {
@@ -66,16 +68,14 @@ std::uint32_t textureBinding(const TextureHandle& texture) {
   if (!texture->gpu || !texture->gpu->texture.valid()) {
     throw std::invalid_argument("render3d material references an invalid texture");
   }
-  // The high two bits select the per-texture filter/addressing sampler.
-  constexpr std::uint32_t kTextureIndexMask = (1U << 30U) - 1U;
+  // The high four bits select the per-texture filter/addressing sampler.
+  constexpr std::uint32_t kTextureIndexMask = (1U << 28U) - 1U;
   const std::uint32_t textureIndex = texture->gpu->texture.index();
   if (textureIndex > kTextureIndexMask) {
     throw std::runtime_error("render3d texture index exceeds the supported descriptor range");
   }
-  const std::uint32_t samplerOptions =
-      (texture->options.filter == TextureFilter::Nearest ? 1U : 0U) |
-      (texture->options.addressMode == TextureAddressMode::ClampToEdge ? 2U : 0U);
-  const std::uint32_t binding = textureIndex | (samplerOptions << 30U);
+  const std::uint32_t samplerOptions = textureSamplerVariant(texture->options);
+  const std::uint32_t binding = textureIndex | (samplerOptions << 28U);
   if (binding == gpu::kNoTexture) {
     throw std::runtime_error("render3d texture binding collides with the no-texture sentinel");
   }

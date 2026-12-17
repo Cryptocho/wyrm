@@ -203,11 +203,15 @@ void clearImGuiKeyOwners() {
 
 struct Overlay::Impl final {
   explicit Impl(graphics::Device& owner, const std::filesystem::path& userFontPath,
-                float pixelHeight,
+                float pixelHeight, long collectionIndex,
                 bool useUserFont)
       : device(&owner) {
     if (useUserFont && (!std::isfinite(pixelHeight) || pixelHeight <= 0.0f)) {
       throw std::invalid_argument("ImGui user font pixel height must be finite and positive");
+    }
+    if (useUserFont && (collectionIndex < 0 || !std::in_range<int>(collectionIndex))) {
+      throw std::invalid_argument(
+          "ImGui user font collection index must be non-negative and fit in int");
     }
     const auto fontPathUtf8 = userFontPath.u8string();
     const std::string terminatedFontPath(
@@ -278,6 +282,7 @@ struct Overlay::Impl final {
         }
         ImFontConfig userFontConfig;
         userFontConfig.Flags |= ImFontFlags_NoLoadError;
+        userFontConfig.FontNo = static_cast<decltype(userFontConfig.FontNo)>(collectionIndex);
         defaultFont =
             io.Fonts->AddFontFromFileTTF(terminatedFontPath.c_str(), pixelHeight, &userFontConfig);
         if (!defaultFont) {
@@ -368,11 +373,11 @@ struct Overlay::Impl final {
 };
 
 Overlay::Overlay(graphics::Device& device)
-    : impl_(std::make_unique<Impl>(device, std::filesystem::path{}, 0.0f, false)) {}
+    : impl_(std::make_unique<Impl>(device, std::filesystem::path{}, 0.0f, 0, false)) {}
 
 Overlay::Overlay(graphics::Device& device, const std::filesystem::path& userFontPath,
-                 float pixelHeight)
-    : impl_(std::make_unique<Impl>(device, userFontPath, pixelHeight, true)) {}
+                 float pixelHeight, long collectionIndex)
+    : impl_(std::make_unique<Impl>(device, userFontPath, pixelHeight, collectionIndex, true)) {}
 
 Overlay::~Overlay() = default;
 

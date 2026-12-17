@@ -323,6 +323,19 @@ void runTextFieldChecks(wyrm::render2d::Font& font) {
   input.setMouseButton(wyrm::core::MouseButton::Left, false);
   input.beginStep();
   declareTextField(ui, input, value);
+  input.setKey(wyrm::core::Key::KeypadEnter, true);
+  input.beginStep();
+  declareTextField(ui, input, value);
+  require(ui.interaction("name").submitted && ui.capturesKeyboard() &&
+              !ui.interaction("name").focused,
+          "KeypadEnter must commit a focused text field like Enter");
+  input.setKey(wyrm::core::Key::KeypadEnter, false);
+  input.beginStep();
+  declareTextField(ui, input, value);
+  input.setMouseButton(wyrm::core::MouseButton::Left, true);
+  input.setMouseButton(wyrm::core::MouseButton::Left, false);
+  input.beginStep();
+  declareTextField(ui, input, value);
   input.pushText("x");
   input.beginStep();
   declareTextField(ui, input, value);
@@ -622,7 +635,7 @@ void runTextFieldChecks(wyrm::render2d::Font& font) {
 }
 
 void runPreeditChecks(wyrm::graphics::Device& device, wyrm::render2d::Font& font,
-                      wyrm::render2d::SpriteBatch& batch) {
+                      wyrm::render2d::SpriteBatch& batch, wyrm::core::Key enterKey) {
   Context ui(font);
   wyrm::core::InputState input;
   std::string value;
@@ -659,7 +672,7 @@ void runPreeditChecks(wyrm::graphics::Device& device, wyrm::render2d::Font& font
           "Focused fields must visibly render IME preedit text");
 
   input.setKey(wyrm::core::Key::Backspace, true);
-  input.setKey(wyrm::core::Key::Enter, true);
+  input.setKey(enterKey, true);
   input.setKey(wyrm::core::Key::Escape, true);
   input.setKey(wyrm::core::Key::Left, true);
   input.beginStep();
@@ -671,9 +684,9 @@ void runPreeditChecks(wyrm::graphics::Device& device, wyrm::render2d::Font& font
 
   input.setKey(wyrm::core::Key::Backspace, false);
   input.setKey(wyrm::core::Key::Escape, false);
-  input.setKey(wyrm::core::Key::Enter, false);
+  input.setKey(enterKey, false);
   input.setKey(wyrm::core::Key::Left, false);
-  input.setKey(wyrm::core::Key::Enter, true);
+  input.setKey(enterKey, true);
   input.setPreedit(U"", 0);
   input.pushText("かな");
   input.beginStep();
@@ -681,18 +694,19 @@ void runPreeditChecks(wyrm::graphics::Device& device, wyrm::render2d::Font& font
   const float committedCaretX = field.x + 8.0f + font.measureText("かな", scale).x;
   require(value == "かな" && !ui.interaction("name").submitted && ui.textInputArea().has_value() &&
               std::abs(ui.textInputArea()->x - committedCaretX) < 0.5f,
-          "Composition commit text must apply once without treating the ending-step Enter as submit");
+          "Composition commit text must apply once without treating the ending-step enter key as submit");
 
-  input.setKey(wyrm::core::Key::Enter, false);
+  input.setKey(enterKey, false);
   input.beginStep();
   declareTextField(ui, input, value);
-  input.setKey(wyrm::core::Key::Enter, true);
+  input.setKey(enterKey, true);
   input.beginStep();
   declareTextField(ui, input, value);
-  require(ui.interaction("name").submitted && !ui.textInputArea().has_value(),
-          "Enter after composition has ended must submit and clear the platform caret area");
+  require(ui.interaction("name").submitted && ui.capturesKeyboard() &&
+              !ui.interaction("name").focused && !ui.textInputArea().has_value(),
+          "Enter after composition must submit and retain keyboard capture for its step");
 
-  input.setKey(wyrm::core::Key::Enter, false);
+  input.setKey(enterKey, false);
   input.setMouseButton(wyrm::core::MouseButton::Left, true);
   input.setMouseButton(wyrm::core::MouseButton::Left, false);
   input.beginStep();
@@ -1093,7 +1107,8 @@ void run(const std::filesystem::path& fontPath, bool validation) {
 
   runInteractionChecks(device, font, batch);
   runTextFieldChecks(font);
-  runPreeditChecks(device, font, batch);
+  runPreeditChecks(device, font, batch, wyrm::core::Key::Enter);
+  runPreeditChecks(device, font, batch, wyrm::core::Key::KeypadEnter);
   runFieldOverflowCheck(device, font, batch);
   if (hasCjkFont) {
     runCjkWrapChecks(font);

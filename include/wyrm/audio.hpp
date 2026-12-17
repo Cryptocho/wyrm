@@ -55,6 +55,9 @@ class AudioDevice final {
 
   // Advances audio in no-device mode. Live devices progress on their audio thread.
   void update(double deltaSeconds);
+  // Mixes interleaved stereo float PCM without a live device and advances
+  // exactly the requested frames. The output must contain complete frames.
+  void render(std::span<float> output);
 
   void setBusVolume(AudioBus bus, float volume);
   [[nodiscard]] float busVolume(AudioBus bus) const;
@@ -154,7 +157,14 @@ class AudioStream final {
   void play();
   void pause();
   [[nodiscard]] bool isPlaying() const;
-  // Enables spatialization; position can be changed during playback.
+  void setVolume(float volume);
+  // Used while nonspatial; restored when spatialization is disabled.
+  void setPan(float pan);
+  void setSpatialized(bool spatialized);
+  [[nodiscard]] bool isSpatialized() const;
+  void setDistanceRange(float minDistance, float maxDistance);
+  void setRolloff(float rolloff);
+  // Sets the position and enables spatialization.
   void setPosition(glm::vec3 position);
 
  private:

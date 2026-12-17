@@ -57,7 +57,6 @@ constexpr std::uint32_t kMaxShadowCascades = 4;
 constexpr float kAoDepthBias = 0.015f;
 constexpr float kAoDenoiseStrength = 1.0f;
 
-static_assert(sizeof(FrameGpu) == 800);
 static_assert(sizeof(ObjectGpu) == 208);
 
 lvk::Viewport viewport(core::Extent2D extent) {
@@ -237,20 +236,24 @@ struct Renderer::Impl final {
         std::span{wyrm::embedded::WYRM_RENDER3D_DEBUG_LINE_FRAGMENT_SPIRV}, lvk::Stage_Frag,
         "wyrm-render3d-debug-line-fragment");
 
-    lvk::Result result;
+    // Four option bits encode min, mag, mip, and address choices.
+    lvk::Result samplerResult;
     for (std::uint32_t variant = 0; variant < materialSamplers.size(); ++variant) {
-      const bool nearest = (variant & 1U) != 0U;
-      const bool clamp = (variant & 2U) != 0U;
+      const bool nearestMin = (variant & 1U) != 0U;
+      const bool nearestMag = (variant & 2U) != 0U;
+      const bool nearestMip = (variant & 4U) != 0U;
+      const bool clamp = (variant & 8U) != 0U;
+      const bool allLinear = (variant & 7U) == 0U;
       materialSamplers[variant] = context.createSampler({
-          .minFilter = nearest ? lvk::SamplerFilter_Nearest : lvk::SamplerFilter_Linear,
-          .magFilter = nearest ? lvk::SamplerFilter_Nearest : lvk::SamplerFilter_Linear,
-          .mipMap = nearest ? lvk::SamplerMip_Nearest : lvk::SamplerMip_Linear,
+          .minFilter = nearestMin ? lvk::SamplerFilter_Nearest : lvk::SamplerFilter_Linear,
+          .magFilter = nearestMag ? lvk::SamplerFilter_Nearest : lvk::SamplerFilter_Linear,
+          .mipMap = nearestMip ? lvk::SamplerMip_Nearest : lvk::SamplerMip_Linear,
           .wrapU = clamp ? lvk::SamplerWrap_Clamp : lvk::SamplerWrap_Repeat,
           .wrapV = clamp ? lvk::SamplerWrap_Clamp : lvk::SamplerWrap_Repeat,
           .wrapW = clamp ? lvk::SamplerWrap_Clamp : lvk::SamplerWrap_Repeat,
-          .maxAnisotropic = static_cast<std::uint8_t>(nearest ? 1 : 4),
-          .debugName = "wyrm-render3d-material-sampler"}, &result);
-      requireResult(result, "LVK create material sampler");
+          .maxAnisotropic = static_cast<std::uint8_t>(allLinear ? 4 : 1),
+          .debugName = "wyrm-render3d-material-sampler"}, &samplerResult);
+      requireResult(samplerResult, "LVK create material sampler");
       if (!materialSamplers[variant].valid()) {
         throw std::runtime_error("LVK returned an invalid material sampler");
       }
@@ -1159,7 +1162,7 @@ struct Renderer::Impl final {
   lvk::Holder<lvk::RenderPipelineHandle> scatterPipeline;
   lvk::Holder<lvk::RenderPipelineHandle> scatterCompositePipeline;
   std::unique_ptr<detail::PostProcessor> postProcessor;
-  std::array<lvk::Holder<lvk::SamplerHandle>, 4> materialSamplers;
+  std::array<lvk::Holder<lvk::SamplerHandle>, 16> materialSamplers;
   std::vector<FrameSlot> frameSlots;
   std::unique_ptr<detail::ibl::Baker> iblBaker;
   RenderSettings renderSettings{};

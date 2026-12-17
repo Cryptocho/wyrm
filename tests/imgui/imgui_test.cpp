@@ -5,12 +5,15 @@
 #include "../../src/imgui/input_transitions.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace {
@@ -35,6 +38,24 @@ void testInputTransitionOrder() {
   }
 }
 
+void testInvalidFontCollectionIndices(wyrm::graphics::Device& device) {
+  const auto requireRejected = [&device](long index) {
+    bool rejected = false;
+    try {
+      wyrm::imgui::Overlay overlay(device, "font-index-validation-only.ttf", 13.0f, index);
+    } catch (const std::invalid_argument&) {
+      rejected = true;
+    }
+    if (!rejected) {
+      throw std::runtime_error("ImGui accepted an out-of-range font collection index");
+    }
+  };
+  requireRejected(-1);
+  if constexpr (std::numeric_limits<long>::max() > std::numeric_limits<int>::max()) {
+    requireRejected(std::numeric_limits<long>::max());
+  }
+}
+
 bool drawFrame(wyrm::imgui::Overlay& overlay, Extent2D extent) {
   overlay.beginFrame(extent, 1.0f / 60.0f);
   bool activated = false;
@@ -54,17 +75,29 @@ int main(int argc, char** argv) {
     testInputTransitionOrder();
     wyrm::graphics::DeviceConfig config{.extent = {320, 240}};
     std::filesystem::path userFontPath;
+    long userFontFace = 0;
     for (int argument = 1; argument < argc; ++argument) {
       const std::string_view option(argv[argument]);
       if (option == "--validation") {
         config.enableValidation = true;
       } else if (option == "--font" && argument + 1 < argc) {
         userFontPath = argv[++argument];
+      } else if (option == "--font-face" && argument + 1 < argc) {
+        const std::string_view face(argv[++argument]);
+        const auto parsed = std::from_chars(face.data(), face.data() + face.size(), userFontFace);
+        if (parsed.ec != std::errc{} || parsed.ptr != face.data() + face.size()) {
+          throw std::invalid_argument("font face must be an integer");
+        }
       } else {
-        throw std::invalid_argument("usage: wyrm_imgui_test [--validation] [--font path]");
+        throw std::invalid_argument(
+            "usage: wyrm_imgui_test [--validation] [--font path] [--font-face index]");
       }
     }
+    if (userFontFace != 0 && userFontPath.empty()) {
+      throw std::invalid_argument("--font-face requires --font");
+    }
     wyrm::graphics::Device device(config);
+    testInvalidFontCollectionIndices(device);
     device.clear({0, 0, 0, 255});
 
     wyrm::core::InputState input;
@@ -88,7 +121,7 @@ int main(int argc, char** argv) {
     if (userFontPath.empty()) {
       overlay = std::make_unique<wyrm::imgui::Overlay>(device);
     } else {
-      overlay = std::make_unique<wyrm::imgui::Overlay>(device, userFontPath, 13.0f);
+      overlay = std::make_unique<wyrm::imgui::Overlay>(device, userFontPath, 13.0f, userFontFace);
     }
     overlay->processInput(input);
 

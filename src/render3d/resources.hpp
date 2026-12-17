@@ -49,6 +49,13 @@ struct Material final {
 
 namespace wyrm::render3d::detail {
 
+[[nodiscard]] constexpr std::uint32_t textureSamplerVariant(TextureOptions options) noexcept {
+  return (options.minFilter == TextureFilter::Nearest ? 1U : 0U) |
+         (options.magFilter == TextureFilter::Nearest ? 2U : 0U) |
+         (options.generateMipmaps && options.mipFilter == TextureFilter::Nearest ? 4U : 0U) |
+         (options.addressMode == TextureAddressMode::ClampToEdge ? 8U : 0U);
+}
+
 struct DrawItem final {
   MeshHandle mesh;
   MaterialHandle material;

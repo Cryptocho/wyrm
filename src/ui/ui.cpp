@@ -971,7 +971,7 @@ void Context::begin(const core::InputState& input, glm::vec2 viewport, float del
   editInput.right = input.keyPressed(core::Key::Right);
   editInput.home = input.keyPressed(core::Key::Home);
   editInput.end = input.keyPressed(core::Key::End);
-  editInput.enter = input.keyPressed(core::Key::Enter);
+  editInput.enter = input.keyPressed(core::Key::Enter) || input.keyPressed(core::Key::KeypadEnter);
   editInput.escape = input.keyPressed(core::Key::Escape);
   editInput.selectAll = input.keyPressed(core::Key::A, core::Modifier::Control);
   editInput.copy = input.keyPressed(core::Key::C, core::Modifier::Control);
