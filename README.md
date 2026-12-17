@@ -10,7 +10,7 @@ Wyrm is a modular C++20 game library for Linux and Windows x64 with Vulkan 2D an
 
 ## Quick Start
 
-For the Linux desktop example, install CMake 3.27+, Ninja or Make, C and C++20 compilers, GLM, Vulkan SDK and driver, glslang, [`slangc`](https://github.com/shader-slang/slang/releases), `spirv-val`, pkg-config, FreeType, HarfBuzz, and [X11/Wayland development packages](CONTRIBUTING.md#linux). CMake fetches [pinned sources](cmake/WyrmPinnedSources.cmake), including [GLFW with IME support](https://github.com/glfw/glfw/pull/2130).
+For Ubuntu dependencies and Vulkan SDK setup, see the [Linux build instructions](CONTRIBUTING.md#linux). CMake fetches [pinned sources](cmake/WyrmPinnedSources.cmake), including [GLFW with IME support](https://github.com/glfw/glfw/pull/2130).
 
 ```sh
 git clone https://github.com/Cryptocho/wyrm.git

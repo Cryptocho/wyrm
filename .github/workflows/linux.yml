@@ -1,0 +1,80 @@
+name: Linux
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: 3
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: wyrm
+
+      - name: Install Ubuntu build and CI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes \
+            build-essential cmake pkg-config curl git xz-utils \
+            libglm-dev libvulkan-dev libfreetype-dev libharfbuzz-dev \
+            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxext-dev \
+            libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev \
+            mesa-vulkan-drivers xvfb xauth xdotool
+
+      - name: Install Vulkan SDK
+        run: |
+          archive="$RUNNER_TEMP/vulkansdk-linux-x86_64-1.4.370.0.tar.xz"
+          url="https://sdk.lunarg.com/sdk/download/1.4.370.0/linux/vulkansdk-linux-x86_64-1.4.370.0.tar.xz"
+          curl --fail --location --retry 3 --output "$archive" "$url"
+          echo 'bb620dd5874ca198e07aebaff9a5824af6dc15074927dc93c43dc525bf42fdc4  '"$archive" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/vulkan-sdk"
+          tar -xJf "$archive" -C "$RUNNER_TEMP/vulkan-sdk"
+          sdk="$RUNNER_TEMP/vulkan-sdk/1.4.370.0"
+          source "$sdk/setup-env.sh"
+          test -x "$VULKAN_SDK/bin/slangc"
+          test -x "$VULKAN_SDK/bin/spirv-val"
+          {
+            echo "VULKAN_SDK=$VULKAN_SDK"
+            echo "CMAKE_PREFIX_PATH=$CMAKE_PREFIX_PATH"
+            echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
+          } >> "$GITHUB_ENV"
+          echo "$VULKAN_SDK/bin" >> "$GITHUB_PATH"
+          icd=$(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print -quit)
+          test -n "$icd"
+          echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
+
+      - name: Build the README Quick Start
+        working-directory: wyrm
+        run: |
+          cmake --preset hello
+          cmake --build --preset hello
+
+      - name: Build an external consumer from README code
+        run: |
+          awk '/^```cpp$/ { capture=1; next } capture && /^```$/ { exit } capture { print }' wyrm/README.md > main.cpp
+          awk '/^```cmake$/ { capture=1; next } capture && /^```$/ { exit } capture { print }' wyrm/README.md > CMakeLists.txt
+          test -s main.cpp
+          test -s CMakeLists.txt
+          cmake -S . -B build
+          cmake --build build
+
+      - name: Run both Hello programs on Lavapipe in isolated Xvfb
+        run: |
+          timeout --signal=TERM --kill-after=5s 60s xvfb-run -a bash -euo pipefail <<'SCRIPT'
+          run_hello() {
+            "$1" &
+            app_pid=$!
+            window_id=$(xdotool search --sync --onlyvisible --name 'Wyrm.*Hello World')
+            sleep 1
+            xdotool key --window "$window_id" Escape
+            wait "$app_pid"
+          }
+          run_hello ./wyrm/build/hello/wyrm_hello
+          run_hello ./build/my_game
+          SCRIPT

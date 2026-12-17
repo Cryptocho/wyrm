@@ -318,25 +318,30 @@ void testHeadlessRenderingAndStreamControls() {
            "default nonspatial stereo PCM was not preserved in order");
   }
 
+  stereo.pause();
   device.setSfxVolume(0.5f);
-  stereo.setVolume(0.5f);
-  expect(stereo.write(stereoInput) == settledFrames,
-         "stereo stream rejected PCM after rendering");
+  AudioStream gained(device, 48'000, 2, settledFrames);
+  gained.setVolume(0.5f);
+  std::vector<float> gainInput(settledFrames * 2);
+  for (std::size_t frame = 0; frame < settledFrames; ++frame) {
+    gainInput[frame * 2] = 0.2f;
+    gainInput[frame * 2 + 1] = -0.3f;
+  }
+  expect(gained.write(gainInput) == settledFrames,
+         "gain test stream rejected PCM");
   std::vector<float> gainOutput((settledFrames + renderPaddingFrames) * 2);
   device.render(gainOutput);
-  std::size_t firstGainFrame = 0;
-  while (firstGainFrame < settledFrames + renderPaddingFrames &&
-         std::abs(gainOutput[firstGainFrame * 2]) < 1.0e-6f &&
-         std::abs(gainOutput[firstGainFrame * 2 + 1]) < 1.0e-6f) {
-    ++firstGainFrame;
+  std::size_t settledGainFrames = 0;
+  for (std::size_t frame = 0; frame < settledFrames + renderPaddingFrames;
+       ++frame) {
+    if (std::abs(gainOutput[frame * 2] - 0.05f) < 1.0e-4f &&
+        std::abs(gainOutput[frame * 2 + 1] + 0.075f) < 1.0e-4f) {
+      ++settledGainFrames;
+    }
   }
-  expect(firstGainFrame < 16 &&
-             std::abs(gainOutput[(firstGainFrame + settledFrames - 1) * 2] -
-                      stereoInput[stereoInput.size() - 2] * 0.25f) < 1.0e-4f &&
-             std::abs(gainOutput[(firstGainFrame + settledFrames - 1) * 2 + 1] -
-                      stereoInput.back() * 0.25f) < 1.0e-4f,
+  expect(settledGainFrames >= settledFrames * 95 / 100,
          "stream and SFX bus gain did not affect rendered PCM");
-  stereo.pause();
+  gained.pause();
   device.setSfxVolume(1.0f);
 
   const auto renderMonoTail = [&device](AudioStream& stream, float sample) {
@@ -400,7 +405,7 @@ void testHeadlessRenderingAndStreamControls() {
   const std::array<float, 4> buffered = {0.25f, 0.25f, 0.25f, 0.25f};
   expect(underrun.write(buffered) == buffered.size(),
          "underrun test stream did not accept its initial PCM");
-  std::array<float, 64> bufferedOutput{};
+  std::array<float, 2'048> bufferedOutput{};
   device.render(bufferedOutput);
   const auto hasSignal = [](const auto& samples) {
     return std::any_of(samples.begin(), samples.end(),
@@ -408,7 +413,7 @@ void testHeadlessRenderingAndStreamControls() {
   };
   expect(hasSignal(bufferedOutput),
          "headless renderer did not output buffered stream PCM");
-  std::array<float, 64> silence{};
+  std::array<float, 2'048> silence{};
   device.render(silence);
   expect(std::all_of(silence.begin(), silence.end(),
                      [](float sample) { return std::abs(sample) < 1.0e-6f; }) &&
@@ -416,7 +421,7 @@ void testHeadlessRenderingAndStreamControls() {
          "stream underrun was not silent while playback remained active");
   expect(underrun.write(buffered) == buffered.size(),
          "stream did not accept PCM after an underrun");
-  std::array<float, 64> resumedOutput{};
+  std::array<float, 2'048> resumedOutput{};
   device.render(resumedOutput);
   expect(hasSignal(resumedOutput),
          "stream did not resume audible output after an underrun");

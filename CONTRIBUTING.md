@@ -4,7 +4,31 @@
 
 ## Linux
 
-Linux 桌面构建需要 X11 开发头文件（X11、XRandR、Xinerama、XKB、Xcursor、XInput、X Shape）和 Wayland 开发依赖（`wayland-client`、`wayland-cursor`、`wayland-egl`、`xkbcommon`、`wayland-scanner`）。离线配置时，需将所有相关固定依赖归档放入 `WYRM_SOURCE_CACHE_DIR` 指定的目录。
+Ubuntu 24.04 桌面构建可安装以下依赖（Mesa Lavapipe 仅用于无实体 GPU 的环境）：
+
+```sh
+sudo apt-get update
+sudo apt-get install --yes build-essential cmake pkg-config curl git xz-utils \
+  libglm-dev libvulkan-dev libfreetype-dev libharfbuzz-dev \
+  libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxext-dev \
+  libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev mesa-vulkan-drivers
+```
+
+安装 Vulkan SDK 1.4.370.0（包含所需 Vulkan headers、glslang、`slangc` 和 `spirv-val`），并在构建前载入环境：
+
+```sh
+archive="$HOME/vulkansdk-linux-x86_64-1.4.370.0.tar.xz"
+curl --fail --location --output "$archive" \
+  https://sdk.lunarg.com/sdk/download/1.4.370.0/linux/vulkansdk-linux-x86_64-1.4.370.0.tar.xz
+echo "bb620dd5874ca198e07aebaff9a5824af6dc15074927dc93c43dc525bf42fdc4  $archive" | sha256sum --check
+mkdir -p "$HOME/VulkanSDK"
+tar -xJf "$archive" -C "$HOME/VulkanSDK"
+source "$HOME/VulkanSDK/1.4.370.0/setup-env.sh"
+```
+
+随后按 [Quick Start](README.md#quick-start) 构建。运行程序需要支持 Vulkan 的 GPU 及其驱动；Lavapipe 可提供软件 Vulkan 设备。CMake 会获取固定版本依赖，包括[支持输入法的 GLFW](https://github.com/glfw/glfw/pull/2130)。离线配置时，请将所需的固定源码归档放入 `WYRM_SOURCE_CACHE_DIR` 指定的目录。
+
+其他发行版需安装 CMake 3.27+、C/C++20 工具链、GLM、Vulkan SDK 与驱动、pkg-config、FreeType、HarfBuzz，以及 X11/XRandR/Xinerama/XKB/Xcursor/XInput/X Shape 和 Wayland（`wayland-client`、`wayland-cursor`、`wayland-egl`、`xkbcommon`、`wayland-scanner`）开发依赖。
 
 ## Windows x64
 
