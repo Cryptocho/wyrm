@@ -72,7 +72,8 @@ jobs:
             app_pid=$!
             window_id=$(xdotool search --sync --onlyvisible --name 'Wyrm.*Hello World')
             sleep 1
-            xdotool key --window "$window_id" Escape
+            xdotool windowfocus --sync "$window_id"
+            xdotool key Escape
             wait "$app_pid"
           }
           run_hello ./wyrm/build/hello/wyrm_hello
