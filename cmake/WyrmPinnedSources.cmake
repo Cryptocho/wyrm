@@ -50,3 +50,12 @@ function(wyrm_unpack_pinned name filename url sha256 archive_root output_variabl
 
   set(${output_variable} "${_source_dir}" PARENT_SCOPE)
 endfunction()
+
+function(wyrm_add_dependency_subdirectory source_dir binary_dir)
+  # Embedded upstream projects should contribute only the linked library.
+  set(BUILD_SHARED_LIBS OFF)
+  set(BUILD_TESTING OFF)
+  set(CMAKE_SKIP_INSTALL_RULES ON)
+  set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+  add_subdirectory("${source_dir}" "${binary_dir}" EXCLUDE_FROM_ALL)
+endfunction()

@@ -7,6 +7,8 @@ endif()
 set(_wyrm_desktop_root "${CMAKE_CURRENT_LIST_DIR}/..")
 
 include("${CMAKE_CURRENT_LIST_DIR}/WyrmPinnedSources.cmake")
+# Wyrm uses the platform IME entry points from GLFW #2130; a packaged GLFW
+# cannot guarantee that API and its platform behavior.
 set(_wyrm_glfw_revision "068858eece20cd6b6128f6f07a1d61f2dc2cbfaf")
 wyrm_unpack_pinned(glfw "glfw-${_wyrm_glfw_revision}.tar.gz"
   "https://github.com/glfw/glfw/archive/${_wyrm_glfw_revision}.tar.gz"

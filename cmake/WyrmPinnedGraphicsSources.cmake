@@ -2,6 +2,8 @@ include_guard(GLOBAL)
 
 include("${CMAKE_CURRENT_LIST_DIR}/WyrmPinnedSources.cmake")
 
+# LVK directly includes these private implementation headers and APIs; keep
+# their revisions paired instead of mixing incompatible system copies.
 wyrm_unpack_pinned(lvk "lightweightvk-1.4.14.tar.gz"
   "https://github.com/corporateshark/lightweightvk/archive/refs/tags/1.4.14.tar.gz"
   "a54138acf941a3a3c2b36f911c94723b30beee1630433b2efe982050c1a56013"
@@ -22,10 +24,17 @@ wyrm_unpack_pinned(spirv_reflect "spirv-reflect-563dc9a16d0e86145e12a66bb61f0695
   "https://github.com/KhronosGroup/SPIRV-Reflect/archive/563dc9a16d0e86145e12a66bb61f0695ca4a14b9.tar.gz"
   "0348557f033178e28b46bd68bb5a67eda750631111f6e09706aec4271962c1f6"
   "SPIRV-Reflect-563dc9a16d0e86145e12a66bb61f0695ca4a14b9" SPIRV_REFLECT_SOURCE_DIR)
-wyrm_unpack_pinned(stb "stb-f1c79c02822848a9bed4315b12c8c8f3761e1296.tar.gz"
-  "https://github.com/nothings/stb/archive/f1c79c02822848a9bed4315b12c8c8f3761e1296.tar.gz"
-  "a39b0f2d96d9b64171ac1fd73295b7c5866f904e653b379da886d050a6900db9"
-  "stb-f1c79c02822848a9bed4315b12c8c8f3761e1296" STB_SOURCE_DIR)
+
+find_path(_wyrm_system_stb_include NAMES stb_image.h PATH_SUFFIXES stb NO_CACHE)
+if(_wyrm_system_stb_include AND
+   EXISTS "${_wyrm_system_stb_include}/stb_image_write.h")
+  set(STB_SOURCE_DIR "${_wyrm_system_stb_include}")
+else()
+  wyrm_unpack_pinned(stb "stb-f1c79c02822848a9bed4315b12c8c8f3761e1296.tar.gz"
+    "https://github.com/nothings/stb/archive/f1c79c02822848a9bed4315b12c8c8f3761e1296.tar.gz"
+    "a39b0f2d96d9b64171ac1fd73295b7c5866f904e653b379da886d050a6900db9"
+    "stb-f1c79c02822848a9bed4315b12c8c8f3761e1296" STB_SOURCE_DIR)
+endif()
 
 get_filename_component(_ldrutils_package_dir "${LDRUTILS_SOURCE_DIR}" DIRECTORY)
 set(LDRUTILS_INCLUDE_ROOT "${_ldrutils_package_dir}/include")

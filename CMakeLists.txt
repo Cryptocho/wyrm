@@ -87,7 +87,21 @@ function(wyrm_set_default_validation target)
   endif()
 endfunction()
 
-find_package(glm CONFIG REQUIRED)
+if(NOT TARGET glm::glm)
+  find_package(glm CONFIG QUIET)
+endif()
+if(NOT TARGET glm::glm)
+  include("${_WYRM_SOURCE_DIR}/cmake/WyrmPinnedSources.cmake")
+  wyrm_unpack_pinned(glm "glm-1.0.3.tar.gz"
+    "https://github.com/g-truc/glm/archive/refs/tags/1.0.3.tar.gz"
+    "6775e47231a446fd086d660ecc18bcd076531cfedd912fbd66e576b118607001"
+    "glm-1.0.3" _WYRM_GLM_SOURCE_DIR)
+  add_library(wyrm_glm_fallback INTERFACE)
+  add_library(glm::glm ALIAS wyrm_glm_fallback)
+  target_include_directories(wyrm_glm_fallback SYSTEM INTERFACE
+    "$<BUILD_INTERFACE:${_WYRM_GLM_SOURCE_DIR}>")
+endif()
+
 add_library(wyrm_core STATIC
   src/core/fixed_step_clock.cpp
   src/core/input_state.cpp

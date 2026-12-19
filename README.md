@@ -2,7 +2,7 @@
 
 ## What is Wyrm
 
-Wyrm is a modular C++20 game library for Linux and Windows x64 with Vulkan 2D and 3D rendering, input, audio, and physics.
+Wyrm is a modular C++20 game library for Linux and Windows x64, with Vulkan 2D and 3D rendering, input, audio, and physics.
 
 | [Moonwake · 2D](examples/moonwake/README.md) | [Bellrunner · 3D](examples/bellrunner/README.md) |
 | --- | --- |
@@ -10,17 +10,21 @@ Wyrm is a modular C++20 game library for Linux and Windows x64 with Vulkan 2D an
 
 ## Quick Start
 
-For Ubuntu dependencies and Vulkan SDK setup, see the [Linux build instructions](CONTRIBUTING.md#linux). CMake fetches [pinned sources](cmake/WyrmPinnedSources.cmake), including [GLFW with IME support](https://github.com/glfw/glfw/pull/2130).
+Requires CMake 3.27+ and a C++20 compiler. CMake checks for compatible system packages first, then downloads pinned GitHub sources or tool releases when needed. Configure with network access, or see [offline builds](CONTRIBUTING.md#离线构建).
 
 ```sh
 git clone https://github.com/Cryptocho/wyrm.git
 cd wyrm
 cmake --preset hello
 cmake --build --preset hello
-./build/hello/wyrm_hello  # Requires a desktop session. WASD moves, Esc quits.
+./build/hello/wyrm_hello
 ```
 
-For Windows x64 setup and vcpkg package commands, see the [Windows build guide](CONTRIBUTING.md#windows-x64); the [Windows workflow](.github/workflows/windows.yml) lists its pinned dependencies. Successful runs publish playable ZIPs on [GitHub Actions](https://github.com/Cryptocho/wyrm/actions).
+On Windows, use x64 Developer PowerShell: run `cmake --preset hello -G Ninja`, then `cmake --build --preset hello`; launch `.\build\hello\wyrm_hello.exe`.
+
+Desktop mode requires a modern Vulkan-capable graphics driver and a display session. The Hello World sample uses WASD to move and Esc to quit. Headless rendering still needs a Vulkan device; a software Vulkan driver such as Lavapipe is sufficient.
+
+Linux needs the system Vulkan runtime, X11 or Wayland runtime libraries, and any dynamically linked system libraries selected by CMake (for example, FreeType or HarfBuzz when using shared system packages). Windows game folders bundle the Vulkan loader and other required DLLs with fonts and game data; keep the folder intact. Example game ZIPs are available on [GitHub Actions](https://github.com/Cryptocho/wyrm/actions).
 
 ## Hello World
 
@@ -69,21 +73,21 @@ target_link_libraries(my_game PRIVATE wyrm::platform wyrm::render2d)
 
 ## Modules
 
-Set `WYRM_MODULES` before `add_subdirectory`. Link `wyrm::<name>` for each module you use. CMake adds `core` and transitive dependencies. For offscreen rendering, omit `platform`; Vulkan is still required.
+Set `WYRM_MODULES` before `add_subdirectory`, then link `wyrm::<name>` for each module. CMake adds `core` and required module dependencies. For offscreen rendering, omit `platform`; Vulkan is still required (including a software Vulkan driver if no GPU is available).
 
-| Module / public API | Use | Dependencies |
-| --- | --- | --- |
-| [`core`](include/wyrm/core/) | Input, fixed steps, math | GLM |
-| [`graphics`](include/wyrm/graphics/device.hpp) | Device, readback | Vulkan, glslang |
-| [`platform`](include/wyrm/platform/desktop.hpp) | Window, events, presentation | `graphics`, pinned GLFW (fetched and built by CMake) |
-| [`render2d`](include/wyrm/render2d.hpp) | Sprites, shapes, text | `graphics`, FreeType, HarfBuzz, `slangc`, `spirv-val` |
-| [`render3d`](include/wyrm/render3d.hpp) | Scenes, materials, animation | `graphics`, `slangc`, `spirv-val` |
-| [`ui`](include/wyrm/ui.hpp) | Game UI | `render2d`, Clay |
-| [`imgui`](include/wyrm/imgui.hpp) | Debug overlay | `platform`, Dear ImGui 1.93.1 with Vulkan backend |
-| [`assets`](include/wyrm/assets.hpp) | GLB import | `render3d`, fastgltf 1.0.2, simdjson 5.0.3+, simdutf 9.3.3+ |
-| [`audio`](include/wyrm/audio.hpp) | Sound and music | miniaudio with `extras/miniaudio_libvorbis.h`, libvorbisfile, threads |
-| [`physics2d`](include/wyrm/physics2d.hpp) | 2D bodies and queries | Box2D 3.2 |
-| [`physics3d`](include/wyrm/physics3d.hpp) | 3D bodies and queries | Jolt Physics |
+| Module / public API | Use |
+| --- | --- |
+| [`core`](include/wyrm/core/) | Input, fixed steps, math |
+| [`graphics`](include/wyrm/graphics/device.hpp) | Device, readback |
+| [`platform`](include/wyrm/platform/desktop.hpp) | Window, events, presentation |
+| [`render2d`](include/wyrm/render2d.hpp) | Sprites, shapes, text |
+| [`render3d`](include/wyrm/render3d.hpp) | Scenes, materials, animation |
+| [`ui`](include/wyrm/ui.hpp) | Game UI |
+| [`imgui`](include/wyrm/imgui.hpp) | Debug overlay |
+| [`assets`](include/wyrm/assets.hpp) | GLB import |
+| [`audio`](include/wyrm/audio.hpp) | Sound and music |
+| [`physics2d`](include/wyrm/physics2d.hpp) | 2D bodies and queries |
+| [`physics3d`](include/wyrm/physics3d.hpp) | 3D bodies and queries |
 
 ## Examples
 

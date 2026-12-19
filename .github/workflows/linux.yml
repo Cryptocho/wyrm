@@ -21,30 +21,46 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes \
-            build-essential cmake pkg-config curl git xz-utils \
-            libglm-dev libvulkan-dev libfreetype-dev libharfbuzz-dev \
+            build-essential cmake pkg-config \
             libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxext-dev \
             libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev \
-            mesa-vulkan-drivers xvfb xauth xdotool
+            libvulkan1 mesa-vulkan-drivers xvfb xauth xdotool
 
-      - name: Install Vulkan SDK
+      - name: Ensure CMake uses pinned dependency fallbacks
         run: |
-          archive="$RUNNER_TEMP/vulkansdk-linux-x86_64-1.4.370.0.tar.xz"
-          url="https://sdk.lunarg.com/sdk/download/1.4.370.0/linux/vulkansdk-linux-x86_64-1.4.370.0.tar.xz"
-          curl --fail --location --retry 3 --output "$archive" "$url"
-          echo 'bb620dd5874ca198e07aebaff9a5824af6dc15074927dc93c43dc525bf42fdc4  '"$archive" | sha256sum --check
-          mkdir -p "$RUNNER_TEMP/vulkan-sdk"
-          tar -xJf "$archive" -C "$RUNNER_TEMP/vulkan-sdk"
-          sdk="$RUNNER_TEMP/vulkan-sdk/1.4.370.0"
-          source "$sdk/setup-env.sh"
-          test -x "$VULKAN_SDK/bin/slangc"
-          test -x "$VULKAN_SDK/bin/spirv-val"
-          {
-            echo "VULKAN_SDK=$VULKAN_SDK"
-            echo "CMAKE_PREFIX_PATH=$CMAKE_PREFIX_PATH"
-            echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
-          } >> "$GITHUB_ENV"
-          echo "$VULKAN_SDK/bin" >> "$GITHUB_PATH"
+          packages=()
+          for package in libglm-dev libvulkan-dev glslang-dev libglslang-dev glslang-tools \
+            spirv-headers spirv-tools libfreetype-dev libfreetype6-dev libharfbuzz-dev; do
+            if [[ "$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null || true)" == installed ]]; then
+              packages+=("$package")
+            fi
+          done
+          if ((${#packages[@]})); then
+            sudo apt-get remove --yes "${packages[@]}"
+          fi
+          for header in /usr/include/glm/glm.hpp /usr/include/vulkan/vulkan.h \
+            /usr/include/glslang/Public/ShaderLang.h \
+            /usr/include/freetype2/freetype/freetype.h /usr/include/harfbuzz/hb.h; do
+            if [[ -e "$header" ]]; then
+              echo "Unexpected system dependency header: $header" >&2
+              exit 1
+            fi
+          done
+          for package in freetype2 harfbuzz; do
+            if pkg-config --exists "$package"; then
+              echo "Unexpected system package metadata: $package" >&2
+              exit 1
+            fi
+          done
+          for tool in glslangValidator slangc spirv-val; do
+            if command -v "$tool" >/dev/null 2>&1; then
+              echo "Unexpected system shader tool: $tool" >&2
+              exit 1
+            fi
+          done
+
+      - name: Select the Ubuntu Lavapipe driver
+        run: |
           icd=$(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print -quit)
           test -n "$icd"
           echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"

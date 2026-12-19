@@ -7,12 +7,6 @@ on:
 permissions:
   contents: read
 
-env:
-  VCPKG_COMMIT: 69ccac13b144635f9144fc2aa83767c0b9d6a056
-  VCPKG_TRIPLET: x64-windows-static-md
-  VCPKG_PACKAGES: "glm glslang box2d joltphysics freetype harfbuzz[freetype] libvorbis clay imgui[vulkan-binding] fastgltf"
-  VULKAN_SDK_VERSION: 1.4.370.0
-
 jobs:
   windows:
     runs-on: windows-2025
@@ -23,78 +17,6 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
-
-      - name: Check out pinned vcpkg
-        uses: actions/checkout@v6
-        with:
-          repository: microsoft/vcpkg
-          ref: ${{ env.VCPKG_COMMIT }}
-          path: vcpkg
-
-      - name: Prepare vcpkg binary cache
-        shell: pwsh
-        run: |
-          $binaryCache = "$env:RUNNER_TEMP\vcpkg-binary-cache"
-          New-Item -ItemType Directory -Force -Path $binaryCache | Out-Null
-          "VCPKG_BINARY_SOURCES=clear;files,$binaryCache,readwrite" | Add-Content $env:GITHUB_ENV
-
-      - name: Restore vcpkg installed and binary caches
-        id: vcpkg-cache
-        uses: actions/cache/restore@v5
-        with:
-          path: |
-            vcpkg/installed
-            ${{ runner.temp }}/vcpkg-binary-cache
-          key: windows-vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.VCPKG_TRIPLET }}-${{ env.VCPKG_PACKAGES }}
-
-      - name: Install Vulkan SDK
-        shell: pwsh
-        run: |
-          $sdkRoot = "$env:RUNNER_TEMP\vulkan-sdk-$env:VULKAN_SDK_VERSION"
-          $installer = "$env:RUNNER_TEMP\vulkansdk-windows-X64-$env:VULKAN_SDK_VERSION.exe"
-          $url = "https://sdk.lunarg.com/sdk/download/$env:VULKAN_SDK_VERSION/windows/vulkansdk-windows-X64-$env:VULKAN_SDK_VERSION.exe"
-          curl.exe --fail --location --retry 3 --output $installer $url
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          $installArgs = "--root `"$sdkRoot`" --accept-licenses --default-answer --confirm-command install"
-          $installerProcess = Start-Process -FilePath $installer -ArgumentList $installArgs -Wait -PassThru
-          if ($installerProcess.ExitCode -ne 0) { throw "Vulkan SDK installer failed with exit code $($installerProcess.ExitCode)." }
-
-          $header = Join-Path $sdkRoot 'Include\vulkan\vulkan_core.h'
-          if (-not (Select-String -Path $header -SimpleMatch 'VkAddressCommandFlagsKHR' -Quiet)) {
-            throw "Vulkan SDK $env:VULKAN_SDK_VERSION lacks VkAddressCommandFlagsKHR required by LVK."
-          }
-
-          $sdkBin = Join-Path $sdkRoot 'Bin'
-          $slangc = Join-Path $sdkBin 'slangc.exe'
-          $spirvVal = Join-Path $sdkBin 'spirv-val.exe'
-          if (-not (Test-Path $slangc) -or -not (Test-Path $spirvVal)) {
-            throw "Vulkan SDK $env:VULKAN_SDK_VERSION must provide slangc and spirv-val in Bin."
-          }
-
-          $env:VULKAN_SDK = $sdkRoot
-          "VULKAN_SDK=$sdkRoot" | Add-Content $env:GITHUB_ENV
-          "WYRM_SLANGC_EXECUTABLE=$slangc" | Add-Content $env:GITHUB_ENV
-          "WYRM_SPIRV_VAL_EXECUTABLE=$spirvVal" | Add-Content $env:GITHUB_ENV
-          Add-Content -Path $env:GITHUB_PATH -Value $sdkBin
-
-      - name: Install pinned vcpkg dependencies
-        shell: pwsh
-        run: |
-          & "$env:GITHUB_WORKSPACE\vcpkg\bootstrap-vcpkg.bat" -disableMetrics
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $packages = $env:VCPKG_PACKAGES -split ' '
-          & "$env:GITHUB_WORKSPACE\vcpkg\vcpkg.exe" install @packages --triplet $env:VCPKG_TRIPLET
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Save vcpkg caches before building
-        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
-        with:
-          path: |
-            vcpkg/installed
-            ${{ runner.temp }}/vcpkg-binary-cache
-          key: windows-vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.VCPKG_TRIPLET }}-${{ env.VCPKG_PACKAGES }}
 
       - name: Download redistributable CJK font and license
         shell: pwsh
@@ -109,7 +31,7 @@ jobs:
           curl.exe --fail --location --retry 3 --output "$data\font-license.txt" $licenseUrl
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Configure Windows games and full test suite
+      - name: Configure Windows games with system-first GitHub fallbacks
         shell: pwsh
         run: |
           $font = "$env:GITHUB_WORKSPACE\build\windows\data\font.otf"
@@ -120,11 +42,7 @@ jobs:
             '-DWYRM_MODULES=platform;imgui',
             '-DWYRM_TEST_DESKTOP_WSI=OFF',
             '-DBUILD_TESTING=ON',
-            "-DWYRM_FONT=$font",
-            "-DWYRM_SLANGC_EXECUTABLE=$env:WYRM_SLANGC_EXECUTABLE",
-            "-DWYRM_SPIRV_VAL_EXECUTABLE=$env:WYRM_SPIRV_VAL_EXECUTABLE",
-            "-DVCPKG_TARGET_TRIPLET=$env:VCPKG_TRIPLET",
-            "-DCMAKE_TOOLCHAIN_FILE=$env:GITHUB_WORKSPACE\vcpkg\scripts\buildsystems\vcpkg.cmake"
+            "-DWYRM_FONT=$font"
           )
           & cmake @cmakeArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -174,15 +92,22 @@ jobs:
           New-ItemProperty -Path $registryPath -Name $manifest.FullName -PropertyType DWord -Value 0 -Force | Out-Null
           "VK_DRIVER_FILES=$($manifest.FullName)" | Add-Content $env:GITHUB_ENV
 
-          $loaderCandidates = @(
-            "$env:VULKAN_SDK\runtime\x64\vulkan-1.dll",
-            "$env:VULKAN_SDK\Bin\vulkan-1.dll",
-            "$env:SystemRoot\System32\vulkan-1.dll"
-          )
-          $loader = $loaderCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $loader) { throw "Vulkan loader not found in SDK or System32." }
-          "WYRM_VULKAN_LOADER=$loader" | Add-Content $env:GITHUB_ENV
-          Add-Content -Path $env:GITHUB_PATH -Value (Split-Path -Parent $loader)
+          $loaderBuild = Join-Path $env:GITHUB_WORKSPACE 'build\windows\_deps\vulkan-loader-build'
+          $loaders = @(Get-ChildItem -Path $loaderBuild -Filter 'vulkan-1.dll' -File -Recurse `
+            -ErrorAction SilentlyContinue)
+          if ($loaders.Count -ne 1) { throw "Expected one Vulkan loader DLL under $loaderBuild, found $($loaders.Count)." }
+          $loader = $loaders[0]
+          $sourceRoot = Join-Path $env:GITHUB_WORKSPACE 'build\windows\_deps'
+          $loaderSources = @(Get-ChildItem -Path $sourceRoot -Directory |
+            Where-Object { $_.Name -like 'vulkan_loader-*' })
+          if ($loaderSources.Count -ne 1) { throw "Expected one pinned Vulkan-Loader source under $sourceRoot." }
+          $loaderLicensePath = Join-Path $loaderSources[0].FullName `
+            'Vulkan-Loader-vulkan-sdk-1.4.370.0\LICENSE.txt'
+          if (-not (Test-Path $loaderLicensePath)) { throw "Pinned Vulkan-Loader LICENSE.txt not found: $loaderLicensePath" }
+          $loaderLicense = Get-Item -LiteralPath $loaderLicensePath
+          "WYRM_VULKAN_LOADER=$($loader.FullName)" | Add-Content $env:GITHUB_ENV
+          "WYRM_VULKAN_LOADER_LICENSE=$($loaderLicense.FullName)" | Add-Content $env:GITHUB_ENV
+          Add-Content -Path $env:GITHUB_PATH -Value $loader.DirectoryName
 
       - name: Verify CPU Vulkan device
         shell: pwsh
@@ -231,13 +156,11 @@ jobs:
           $crtDir = $crtDirs | Select-Object -First 1
           if (-not $crtDir) { throw 'MSVC x64 CRT redistributable not found in VCToolsRedistDir or the Visual Studio installation.' }
           $crtDlls = Get-ChildItem -Path $crtDir.FullName -Filter '*.dll' -File
-          $vcpkgNotices = Get-ChildItem `
-            -Path "$env:GITHUB_WORKSPACE\vcpkg\installed\$env:VCPKG_TRIPLET\share" `
-            -Filter copyright -File -Recurse
-          if (-not $vcpkgNotices) { throw 'Installed vcpkg package copyright notices were not found.' }
           $sourceRoot = Join-Path $build '_deps'
           $sourceNotices = Get-ChildItem -Path $sourceRoot -File -Recurse `
-            -Include 'LICENSE', 'LICENSE.*', 'COPYING', 'COPYING.*' -ErrorAction SilentlyContinue
+            -Include 'LICENSE', 'LICENSE.*', 'COPYING', 'COPYING.*', 'NOTICE', 'NOTICE.*', 'copyright' `
+            -ErrorAction SilentlyContinue
+          if (-not $sourceNotices) { throw 'Fallback dependency redistribution notices were not found.' }
 
           $games = @(
             [pscustomobject]@{ Name = 'moonwake'; Executable = 'wyrm_game_2d.exe'; Assets = @('sound', 'moon') }
@@ -254,16 +177,18 @@ jobs:
             Copy-Item "$build\data\font.otf" "$destination\data\font.otf" -Force
             Copy-Item "$build\data\font-license.txt" "$destination\data\font-license.txt" -Force
             Copy-Item $env:WYRM_VULKAN_LOADER $destination -Force
+            Copy-Item $env:WYRM_VULKAN_LOADER_LICENSE (Join-Path $destination 'LICENSE.vulkan-loader.txt') -Force
             Copy-Item $crtDlls.FullName $destination -Force
+            if (-not (Test-Path (Join-Path $destination 'vulkan-1.dll'))) {
+              throw "$($game.Name) staged folder is missing vulkan-1.dll."
+            }
+            if (-not (Test-Path (Join-Path $destination 'LICENSE.vulkan-loader.txt'))) {
+              throw "$($game.Name) staged folder is missing LICENSE.vulkan-loader.txt."
+            }
 
             $licenses = Join-Path $destination 'licenses'
-            $portLicenseDir = Join-Path $licenses 'vcpkg'
             New-Item -ItemType Directory -Force -Path $licenses | Out-Null
-            New-Item -ItemType Directory -Force -Path $portLicenseDir | Out-Null
             Copy-Item "$env:GITHUB_WORKSPACE\LICENSE" (Join-Path $licenses 'Wyrm.txt') -Force
-            foreach ($notice in $vcpkgNotices) {
-              Copy-Item $notice.FullName (Join-Path $portLicenseDir "$($notice.Directory.Name).txt") -Force
-            }
             foreach ($notice in $sourceNotices) {
               $relativePath = $notice.FullName.Substring($sourceRoot.Length + 1)
               $noticePath = Join-Path (Join-Path $licenses 'sources') $relativePath
