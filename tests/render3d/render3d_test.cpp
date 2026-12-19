@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -258,6 +259,48 @@ void testDirectionalLightWithIblEnabled(bool validation) {
   const graphics::Pixel restored = pixelAt(device, extent.width / 2, extent.height / 2);
   require(bright.r > dim.r + 20 && std::abs(static_cast<int>(bright.r) - restored.r) < 12,
           "directional intensity changes must respond with IBL enabled and return consistently");
+}
+
+void testEnvironmentValidationWithoutIbl(bool validation) {
+  constexpr core::Extent2D extent{64, 64};
+  graphics::Device device({.extent = extent, .enableValidation = validation, .framesInFlight = 2});
+  Renderer renderer(device);
+  setSimpleOutput(renderer);
+
+  const auto requireRejected = [&](const auto& configure, std::string_view message) {
+    Scene invalid = blackScene();
+    configure(invalid);
+    bool rejected = false;
+    try {
+      renderer.renderFrame(invalid);
+    } catch (const std::invalid_argument&) {
+      rejected = true;
+    }
+    require(rejected, message);
+  };
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float infinity = std::numeric_limits<float>::infinity();
+  requireRejected([=](Scene& scene) { scene.lighting.directional.intensity = -1.0f; },
+                  "negative directional intensity must be rejected without IBL");
+  requireRejected([=](Scene& scene) { scene.lighting.directional.intensity = nan; },
+                  "non-finite directional intensity must be rejected without IBL");
+  requireRejected([=](Scene& scene) { scene.lighting.directional.color.x = infinity; },
+                  "non-finite directional color must be rejected without IBL");
+  requireRejected([=](Scene& scene) { scene.sky.zenithColor.x = nan; },
+                  "non-finite sky color must be rejected without IBL");
+  requireRejected([=](Scene& scene) { scene.sky.horizonColor.y = infinity; },
+                  "non-finite horizon color must be rejected without IBL");
+  requireRejected([=](Scene& scene) { scene.sky.starColor.z = nan; },
+                  "non-finite star color must be rejected without IBL");
+  requireRejected([=](Scene& scene) { scene.sky.fogColor.z = infinity; },
+                  "non-finite fog color must be rejected without IBL");
+  requireRejected([=](Scene& scene) { scene.sky.fogDensity = nan; },
+                  "non-finite fog density must be rejected without IBL");
+  requireRejected([=](Scene& scene) { scene.sky.starDensity = infinity; },
+                  "non-finite star density must be rejected without IBL");
+
+  Scene defaults;
+  renderer.renderFrame(defaults);
 }
 
 void testDynamicTexturesAndInstanceOverrides(bool validation) {
@@ -934,6 +977,7 @@ void run(const char* outputPath, bool validation) {
   testPublicCameraAndBuiltins();
   testDepthAlphaAndLights(validation);
   testDirectionalLightWithIblEnabled(validation);
+  testEnvironmentValidationWithoutIbl(validation);
   testDynamicTexturesAndInstanceOverrides(validation);
   testIndependentTextureFilters(validation);
   testTransparentViewDepthAndZeroScale(validation);

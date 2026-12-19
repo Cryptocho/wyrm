@@ -307,6 +307,12 @@ void layerChangesRefreshSleepingContactPairs() {
   world.step(1.0f / 60.0f);
   require(hasEvent(world, PhysicsEventType::ContactBegin, fixedBody, actor),
           "initial overlapping contact pair did not begin");
+  for (int step = 0; step < 120; ++step) {
+    world.step(1.0f / 60.0f);
+    require(!hasEvent(world, PhysicsEventType::ContactBegin, fixedBody, actor) &&
+                !hasEvent(world, PhysicsEventType::ContactEnd, fixedBody, actor),
+            "sleeping contact emitted an event before layer filtering changed");
+  }
   require(world.setLayerCollision(1, 2, false),
           "disabling an overlapping contact layer pair failed");
   world.step(1.0f / 60.0f);
@@ -321,6 +327,83 @@ void layerChangesRefreshSleepingContactPairs() {
   world.step(1.0f / 60.0f);
   require(hasEvent(world, PhysicsEventType::ContactBegin, fixedBody, actor),
           "re-enabling a sleeping contact pair did not begin its contact event");
+}
+
+void movingStaticBodyEndsSleepingContact() {
+  PhysicsWorld3D world;
+  BodyDef floor;
+  floor.type = BodyType::Static;
+  floor.shape = BoxShape{{5.0f, 0.5f, 5.0f}};
+  floor.transform.position.y = -0.5f;
+  const BodyId fixedBody = world.createBody(floor);
+  const BodyId actor = addSphere(world, BodyType::Dynamic, {0.0f, 0.5f, 0.0f});
+  require(fixedBody && actor, "static-move contact bodies failed to create");
+
+  world.step(1.0f / 60.0f);
+  require(hasEvent(world, PhysicsEventType::ContactBegin, fixedBody, actor),
+          "initial static-move contact did not begin");
+  for (int step = 0; step < 120; ++step) {
+    world.step(1.0f / 60.0f);
+    require(!hasEvent(world, PhysicsEventType::ContactBegin, fixedBody, actor) &&
+                !hasEvent(world, PhysicsEventType::ContactEnd, fixedBody, actor),
+            "resting contact emitted an event before static-body movement");
+  }
+
+  BodyPose movedFloor;
+  movedFloor.position.y = 10.0f;
+  require(world.setTransform(fixedBody, movedFloor),
+          "moving a static contact body failed");
+  world.step(1.0f / 60.0f);
+  require(hasEvent(world, PhysicsEventType::ContactEnd, fixedBody, actor),
+          "moving a static body away from a sleeping pair did not end contact");
+}
+
+void contactEventsSurviveSleepAndTrackPairLifecycle() {
+  PhysicsWorld3D world;
+  BodyDef floor;
+  floor.type = BodyType::Static;
+  floor.shape = BoxShape{{5.0f, 0.5f, 5.0f}};
+  floor.transform.position.y = -0.5f;
+  const BodyId fixedBody = world.createBody(floor);
+  const BodyId actor = addSphere(world, BodyType::Dynamic, {0.0f, 0.5f, 0.0f});
+  require(fixedBody && actor, "sleeping-contact bodies failed to create");
+
+  world.step(1.0f / 60.0f);
+  require(hasEvent(world, PhysicsEventType::ContactBegin, fixedBody, actor),
+          "initial physical contact did not begin");
+  for (int step = 0; step < 120; ++step) {
+    world.step(1.0f / 60.0f);
+    require(!hasEvent(world, PhysicsEventType::ContactBegin, fixedBody, actor) &&
+                !hasEvent(world, PhysicsEventType::ContactEnd, fixedBody, actor),
+            "sleeping contact emitted a spurious begin or end event");
+  }
+
+  require(world.applyImpulse(actor, {0.1f, 0.0f, 0.0f}),
+          "waking sleeping contact body failed");
+  world.step(1.0f / 60.0f);
+  require(!hasEvent(world, PhysicsEventType::ContactBegin, fixedBody, actor) &&
+              !hasEvent(world, PhysicsEventType::ContactEnd, fixedBody, actor),
+          "waking an overlapping pair restarted its contact event");
+
+  BodyPose outside;
+  outside.position = {0.0f, 3.0f, 0.0f};
+  require(world.setTransform(actor, outside), "separating contact body failed");
+  world.step(1.0f / 60.0f);
+  require(hasEvent(world, PhysicsEventType::ContactEnd, fixedBody, actor),
+          "true separation did not end the contact event");
+  require(!hasEvent(world, PhysicsEventType::ContactBegin, fixedBody, actor),
+          "true separation restarted the contact event");
+
+  BodyPose touching;
+  touching.position = {0.0f, 0.5f, 0.0f};
+  require(world.setTransform(actor, touching), "restoring contact body failed");
+  world.step(1.0f / 60.0f);
+  require(hasEvent(world, PhysicsEventType::ContactBegin, fixedBody, actor),
+          "contact re-entry did not begin a new event");
+  require(world.destroyBody(actor), "destroying contacting body failed");
+  world.step(1.0f / 60.0f);
+  require(hasEvent(world, PhysicsEventType::ContactEnd, fixedBody, actor),
+          "destroying a contacting body did not end its contact event");
 }
 
 void kinematicStaticContactsAndSensors() {
@@ -414,6 +497,35 @@ void invalidStepThrowsAndClearsEvents() {
   }
 }
 
+void invalidGravityIsRejected() {
+  const float invalidValues[] = {std::numeric_limits<float>::quiet_NaN(),
+                                 std::numeric_limits<float>::infinity(),
+                                 -std::numeric_limits<float>::infinity()};
+  for (const float value : invalidValues) {
+    PhysicsWorld3D::Settings invalidSettings;
+    invalidSettings.gravity.x = value;
+    bool constructorRejected = false;
+    try {
+      PhysicsWorld3D invalidWorld(invalidSettings);
+    } catch (const std::invalid_argument& error) {
+      constructorRejected = std::string(error.what()).find("gravity") != std::string::npos;
+    }
+    require(constructorRejected,
+            "constructor did not reject non-finite gravity with a diagnostic");
+
+    PhysicsWorld3D world;
+    bool setterRejected = false;
+    try {
+      world.setGravity({value, 0.0f, 0.0f});
+    } catch (const std::invalid_argument& error) {
+      setterRejected = std::string(error.what()).find("gravity") != std::string::npos;
+    }
+    require(setterRejected, "setGravity did not reject non-finite gravity");
+    require(near(world.gravity().y, -9.81f, 1.0e-3f),
+            "invalid setGravity changed the configured gravity");
+  }
+}
+
 void updateCapacityErrorsAreReported() {
   PhysicsWorld3D::Settings constrained;
   constrained.maxBodyPairs = 1;
@@ -500,8 +612,11 @@ int main() {
     layerPairsAffectContacts();
     layerChangesRefreshSleepingSensorPairs();
     layerChangesRefreshSleepingContactPairs();
+    movingStaticBodyEndsSleepingContact();
+    contactEventsSurviveSleepAndTrackPairLifecycle();
     kinematicStaticContactsAndSensors();
     invalidStepThrowsAndClearsEvents();
+    invalidGravityIsRejected();
     updateCapacityErrorsAreReported();
     supportedShapes();
   } catch (const std::exception& error) {

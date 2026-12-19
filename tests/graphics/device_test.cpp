@@ -78,6 +78,24 @@ bool testExtensionValidation() {
   return passed;
 }
 
+bool testNoVulkanDevice() {
+  try {
+    wyrm::graphics::Device device({.extent = {1, 1}});
+  } catch (const std::runtime_error& error) {
+    const std::string_view message(error.what());
+    const bool hasStage = message.find("createInstance") != std::string_view::npos ||
+                          message.find("physical-device") != std::string_view::npos ||
+                          message.find("logical-device") != std::string_view::npos ||
+                          message.find("loader") != std::string_view::npos;
+    return expect(hasStage && message.find("failed") != std::string_view::npos,
+                  "missing Vulkan driver reports a stage-specific runtime_error");
+  } catch (const std::exception& error) {
+    std::cerr << "graphics test failed: missing Vulkan driver threw unexpected exception: " << error.what() << '\n';
+    return false;
+  }
+  return expect(false, "missing Vulkan driver throws a stage-specific runtime_error");
+}
+
 bool testDeviceLifecycleAndPixels(bool enableValidation, bool enableValidationSync) {
   bool passed = true;
   {
@@ -212,6 +230,10 @@ bool testResizeFrameBoundary() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc == 2 && std::string_view(argv[1]) == "--no-vulkan-device") {
+    return testNoVulkanDevice() ? 0 : 1;
+  }
+
   bool enableValidation = false;
   bool enableValidationSync = false;
   if (argc == 2 && std::string_view(argv[1]) == "--validation") {
@@ -220,7 +242,7 @@ int main(int argc, char** argv) {
     enableValidation = true;
     enableValidationSync = true;
   } else if (argc != 1) {
-    std::cerr << "usage: wyrm_graphics_test [--validation|--validation-sync]\n";
+    std::cerr << "usage: wyrm_graphics_test [--validation|--validation-sync|--no-vulkan-device]\n";
     return 2;
   }
 

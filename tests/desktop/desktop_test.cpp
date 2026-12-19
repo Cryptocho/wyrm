@@ -243,6 +243,10 @@ int main(int argc, char** argv) try {
     }
   }
   presenter.drain();
+  const auto beforePostDrainPresent = presenter.presentedFrames();
+  if (!renderAndPresent() || presenter.presentedFrames() != beforePostDrainPresent + 1) {
+    throw std::runtime_error("desktop test: presenter was not reusable after drain");
+  }
   std::cout << "desktop: public WSI resize/minimize/restore cycle completed; presented "
             << presenter.presentedFrames() << " frames\n";
   return 0;

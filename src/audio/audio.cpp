@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstddef>
@@ -149,6 +150,67 @@ struct StreamDataSource {
 
 static_assert(offsetof(StreamDataSource, base) == 0);
 
+struct BalanceNode {
+  ma_node_base base{};
+  std::atomic<float> pan{0.0f};
+  bool initialized = false;
+};
+
+static_assert(offsetof(BalanceNode, base) == 0);
+static_assert(std::atomic<float>::is_always_lock_free);
+
+void balanceNodeProcess(ma_node* node, const float** framesIn,
+                        ma_uint32*, float** framesOut,
+                        ma_uint32* frameCountOut) {
+  const auto& balance = *reinterpret_cast<BalanceNode*>(node);
+  const auto pan = balance.pan.load(std::memory_order_relaxed);
+  const auto leftGain = pan > 0.0f ? 1.0f - pan : 1.0f;
+  const auto rightGain = pan < 0.0f ? 1.0f + pan : 1.0f;
+  const auto* input = framesIn[0];
+  auto* output = framesOut[0];
+  for (ma_uint32 frame = 0; frame < *frameCountOut; ++frame) {
+    output[frame * 2] = input[frame * 2] * leftGain;
+    output[frame * 2 + 1] = input[frame * 2 + 1] * rightGain;
+  }
+}
+
+const ma_node_vtable gBalanceNodeVtable = {
+    balanceNodeProcess, nullptr, 1, 1, 0,
+};
+
+void initBalanceNode(ma_sound& sound, ma_sound_group& group,
+                     BalanceNode& balance, float pan) {
+  static constexpr ma_uint32 channels = 2;
+  auto nodeConfig = ma_node_config_init();
+  nodeConfig.vtable = &gBalanceNodeVtable;
+  nodeConfig.pInputChannels = &channels;
+  nodeConfig.pOutputChannels = &channels;
+  balance.pan.store(pan, std::memory_order_relaxed);
+
+  auto* soundNode = reinterpret_cast<ma_node*>(&sound);
+  auto* balanceNode = reinterpret_cast<ma_node*>(&balance);
+  checkResult(ma_node_init(ma_node_get_node_graph(soundNode), &nodeConfig,
+                           nullptr, balanceNode),
+              "balance node initialization");
+  balance.initialized = true;
+  checkResult(ma_node_attach_output_bus(soundNode, 0, balanceNode, 0),
+              "balance node connection");
+  checkResult(ma_node_attach_output_bus(
+                  balanceNode, 0, reinterpret_cast<ma_node*>(&group), 0),
+              "balance node output connection");
+}
+
+void uninitBalanceNode(BalanceNode& balance) noexcept {
+  if (balance.initialized) {
+    ma_node_uninit(reinterpret_cast<ma_node*>(&balance), nullptr);
+    balance.initialized = false;
+  }
+}
+
+void setBalancePan(BalanceNode& balance, float pan) noexcept {
+  balance.pan.store(pan, std::memory_order_relaxed);
+}
+
 [[nodiscard]] StreamDataSource* streamSource(ma_data_source* dataSource) {
   return reinterpret_cast<StreamDataSource*>(dataSource);
 }
@@ -243,6 +305,7 @@ struct AudioDevice::Impl {
     VoiceId id = 0;
     ma_sound sound{};
     bool initialized = false;
+    BalanceNode balance{};
   };
 
   AudioDeviceConfig config;
@@ -349,6 +412,9 @@ struct AudioDevice::Impl {
         ma_sound_uninit(&voice->sound);
         voice->initialized = false;
       }
+      if (voice) {
+        uninitBalanceNode(voice->balance);
+      }
     }
     voices.clear();
     if (musicGroupInitialized) {
@@ -372,6 +438,9 @@ struct AudioDevice::Impl {
       ma_sound_stop(&voice->sound);
       ma_sound_uninit(&voice->sound);
       voice->initialized = false;
+    }
+    if (voice) {
+      uninitBalanceNode(voice->balance);
     }
     voices.erase(voices.begin() + static_cast<std::ptrdiff_t>(index));
   }
@@ -463,6 +532,7 @@ struct AudioStream::Impl {
   StreamDataSource source{};
   ma_sound sound{};
   bool soundInitialized = false;
+  BalanceNode balance{};
   float pan = 0.0f;
 
   ~Impl() { cleanup(); }
@@ -473,6 +543,7 @@ struct AudioStream::Impl {
       ma_sound_uninit(&sound);
       soundInitialized = false;
     }
+    uninitBalanceNode(balance);
     if (source.initialized) {
       ma_data_source_uninit(&source.base);
       source.initialized = false;
@@ -649,18 +720,22 @@ VoiceId AudioDevice::play(const Sound& sound, SoundParams params) {
     if (params.spatial) {
       ma_sound_set_position(&voice->sound, params.position.x, params.position.y,
                             params.position.z);
-      ma_sound_set_min_distance(&voice->sound, params.minDistance);
-      ma_sound_set_max_distance(&voice->sound, params.maxDistance);
-      ma_sound_set_rolloff(&voice->sound, params.rolloff);
-      ma_sound_set_attenuation_model(&voice->sound,
-                                     ma_attenuation_model_inverse);
-    } else {
-      ma_sound_set_pan(&voice->sound, std::clamp(params.pan, -1.0f, 1.0f));
+    }
+    ma_sound_set_min_distance(&voice->sound, params.minDistance);
+    ma_sound_set_max_distance(&voice->sound, params.maxDistance);
+    ma_sound_set_rolloff(&voice->sound, params.rolloff);
+    ma_sound_set_attenuation_model(&voice->sound,
+                                   ma_attenuation_model_inverse);
+    const auto pan =
+        params.spatial ? 0.0f : std::clamp(params.pan, -1.0f, 1.0f);
+    if (pan != 0.0f) {
+      initBalanceNode(voice->sound, impl_->sfxGroup, voice->balance, pan);
     }
     checkResult(ma_sound_start(&voice->sound), "voice playback start");
   } catch (...) {
     ma_sound_uninit(&voice->sound);
     voice->initialized = false;
+    uninitBalanceNode(voice->balance);
     throw;
   }
   const auto id = voice->id;
@@ -712,6 +787,9 @@ void AudioDevice::setPosition(VoiceId voice, glm::vec3 position) {
     if (activeVoice->id == voice) {
       ma_sound_set_position(&activeVoice->sound, position.x, position.y,
                             position.z);
+      if (activeVoice->balance.initialized) {
+        setBalancePan(activeVoice->balance, 0.0f);
+      }
       ma_sound_set_spatialization_enabled(&activeVoice->sound, MA_TRUE);
       return;
     }
@@ -989,6 +1067,7 @@ AudioStream::AudioStream(AudioDevice& device, std::uint32_t sampleRate,
                   &impl_->sound),
               "stream initialization");
   impl_->soundInitialized = true;
+  initBalanceNode(impl_->sound, impl_->owner->sfxGroup, impl_->balance, 0.0f);
   const SoundParams defaults{};
   ma_sound_set_min_distance(&impl_->sound, defaults.minDistance);
   ma_sound_set_max_distance(&impl_->sound, defaults.maxDistance);
@@ -1070,9 +1149,10 @@ void AudioStream::setPan(float pan) {
   if (!std::isfinite(pan)) {
     throw std::invalid_argument("audio stream pan must be finite");
   }
-  impl_->pan = std::clamp(pan, -1.0f, 1.0f);
+  const auto clampedPan = std::clamp(pan, -1.0f, 1.0f);
+  impl_->pan = clampedPan;
   if (!isSpatialized()) {
-    ma_sound_set_pan(&impl_->sound, impl_->pan);
+    setBalancePan(impl_->balance, clampedPan);
   }
 }
 
@@ -1085,11 +1165,11 @@ void AudioStream::setSpatialized(bool spatialized) {
     return;
   }
   if (spatialized) {
-    ma_sound_set_pan(&impl_->sound, 0.0f);
+    setBalancePan(impl_->balance, 0.0f);
     ma_sound_set_spatialization_enabled(&impl_->sound, MA_TRUE);
   } else {
     ma_sound_set_spatialization_enabled(&impl_->sound, MA_FALSE);
-    ma_sound_set_pan(&impl_->sound, impl_->pan);
+    setBalancePan(impl_->balance, impl_->pan);
   }
 }
 

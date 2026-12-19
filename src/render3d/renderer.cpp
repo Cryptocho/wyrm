@@ -483,13 +483,24 @@ struct Renderer::Impl final {
     return target.texture;
   }
 
+  void validateEnvironment(const Scene& scene) const {
+    const auto& sky = scene.sky;
+    const auto& light = scene.lighting.directional;
+    if (!finiteVec3(sky.zenithColor) || !finiteVec3(sky.horizonColor) ||
+        !finiteVec3(sky.starColor) || !finiteVec3(sky.fogColor)) {
+      throw std::invalid_argument("sky colors must be finite");
+    }
+    if (!std::isfinite(sky.fogDensity) || !std::isfinite(sky.starDensity)) {
+      throw std::invalid_argument("sky fogDensity and starDensity must be finite");
+    }
+    if (!finiteVec3(light.color) || !std::isfinite(light.intensity) || light.intensity < 0.0f) {
+      throw std::invalid_argument("directional light color and intensity must be finite, with non-negative intensity");
+    }
+    (void)safeNormalize(light.direction, "directional light direction");
+  }
+
   glm::vec3 ensureEnvironment(FrameSlot& slot, const Scene& scene) {
     const auto& light = scene.lighting.directional;
-    if (!finiteVec3(scene.sky.zenithColor) || !finiteVec3(scene.sky.horizonColor) ||
-        !finiteVec3(scene.sky.starColor) || !finiteVec3(light.color) ||
-        !std::isfinite(light.intensity) || light.intensity < 0.0f) {
-      throw std::invalid_argument("IBL colors and intensity must be finite, with non-negative intensity");
-    }
     const glm::vec3 sunDirection = -safeNormalize(light.direction, "directional light direction");
     if (!iblBaker) iblBaker = std::make_unique<detail::ibl::Baker>(device, airVertex);
     for (const FrameSlot& other : frameSlots) {
@@ -893,6 +904,7 @@ struct Renderer::Impl final {
   }
 
   void renderFrame(const Scene& scene) {
+    validateEnvironment(scene);
     const std::uint32_t slotIndex = graphics::beginFrame(device);
     FrameSlot& slot = frameSlots.at(slotIndex);
     slot.retainedTextures.clear();

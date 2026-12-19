@@ -382,8 +382,8 @@ struct PhysicsWorld3D::Impl final : JPH::ContactListener {
     }
   };
 
-  struct SensorLayerFilter final : JPH::ObjectLayerFilter {
-    SensorLayerFilter(const Impl& owner, std::uint8_t sourceLayer)
+  struct PairLayerFilter final : JPH::ObjectLayerFilter {
+    PairLayerFilter(const Impl& owner, std::uint8_t sourceLayer)
         : owner_(owner), sourceLayer_(sourceLayer) {}
     [[nodiscard]] bool ShouldCollide(JPH::ObjectLayer layer) const override {
       return (owner_.layerRows[sourceLayer_] & (1u << queryLayer(layer))) != 0;
@@ -438,6 +438,9 @@ struct PhysicsWorld3D::Impl final : JPH::ContactListener {
         layerPairFilter(*this),
         tempAllocator(16 * 1024 * 1024),
         jobSystem(JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers, 0) {
+    if (!finite(settings.gravity)) {
+      throw std::invalid_argument("physics3d: gravity must be finite");
+    }
     layerRows.fill(UINT32_MAX);
     const std::uint32_t maxBodies = std::clamp(
         settings.maxBodies, 1u, static_cast<std::uint32_t>(JPH::PhysicsSystem::cMaxBodiesLimit));
@@ -451,8 +454,7 @@ struct PhysicsWorld3D::Impl final : JPH::ContactListener {
     slots.reserve(maxBodies);
     system.Init(maxBodies, 0, maxBodyPairs, maxContacts, broadPhaseLayers,
                 objectVsBroadPhase, layerPairFilter);
-    system.SetGravity(toJolt(finite(settings.gravity) ? settings.gravity
-                                                       : glm::vec3(0.0f, -9.81f, 0.0f)));
+    system.SetGravity(toJolt(settings.gravity));
     system.SetContactListener(this);
   }
 
@@ -559,10 +561,16 @@ struct PhysicsWorld3D::Impl final : JPH::ContactListener {
     recordedEvents.insert(recordedEvents.end(), stepEvents.begin(), stepEvents.end());
   }
 
-  void markSensorPairsForBody(BodyId body) {
+  [[nodiscard]] bool pairIsSleeping(const PairKey& pair) const {
+    const auto& bodyInterface = system.GetBodyInterface();
+    return !bodyInterface.IsActive(slots[pair.first.index].bodyId) &&
+           !bodyInterface.IsActive(slots[pair.second.index].bodyId);
+  }
+
+  void markSleepingPairsForBody(BodyId body) {
     std::lock_guard lock(eventMutex);
     for (auto& [pair, state] : contactPairs) {
-      if (state.sensor && (pair.first == body || pair.second == body)) {
+      if ((pair.first == body || pair.second == body) && pairIsSleeping(pair)) {
         state.needsRecheck = true;
       }
     }
@@ -578,37 +586,36 @@ struct PhysicsWorld3D::Impl final : JPH::ContactListener {
     }
   }
 
-  void markSensorPairsForLayerChange(std::uint8_t first, std::uint8_t second) {
+  void markSleepingPairsForLayerChange(std::uint8_t first, std::uint8_t second) {
     std::lock_guard lock(eventMutex);
     for (auto& [pair, state] : contactPairs) {
-      if (!state.sensor) {
-        continue;
-      }
       const std::uint8_t firstLayer = slots[pair.first.index].layer;
       const std::uint8_t secondLayer = slots[pair.second.index].layer;
       if (firstLayer == first || firstLayer == second ||
           secondLayer == first || secondLayer == second) {
-        state.needsRecheck = true;
+        if (pairIsSleeping(pair)) {
+          state.needsRecheck = true;
+        }
       }
     }
   }
 
-  [[nodiscard]] bool sensorPairOverlaps(const PairKey& pair) const {
+  [[nodiscard]] bool pairOverlaps(const PairKey& pair) const {
     if (!isValid(pair.first) || !isValid(pair.second)) {
       return false;
     }
     const Slot& first = slots[pair.first.index];
     const Slot& second = slots[pair.second.index];
-    const Slot* sensor = first.isSensor ? &first : (second.isSensor ? &second : nullptr);
-    const Slot* target = sensor == &first ? &second : &first;
-    if (sensor == nullptr) {
-      return false;
+    const Slot* source = &first;
+    if (source->type == BodyType::Static && second.type != BodyType::Static) {
+      source = &second;
     }
+    const Slot* target = source == &first ? &second : &first;
 
     JPH::RefConst<JPH::Shape> shape;
     JPH::RMat44 centerOfMassTransform;
     {
-      const JPH::BodyLockRead lock(system.GetBodyLockInterface(), sensor->bodyId);
+      const JPH::BodyLockRead lock(system.GetBodyLockInterface(), source->bodyId);
       if (!lock.Succeeded()) {
         return false;
       }
@@ -624,7 +631,7 @@ struct PhysicsWorld3D::Impl final : JPH::ContactListener {
     JPH::CollideShapeSettings settings;
     JPH::ClosestHitCollisionCollector<JPH::CollideShapeCollector> collector;
     QueryBroadPhaseFilter broadPhaseFilter;
-    SensorLayerFilter layerFilter(*this, sensor->layer);
+    PairLayerFilter layerFilter(*this, source->layer);
     SpecificBodyFilter bodyFilter(target->bodyId);
     system.GetNarrowPhaseQuery().CollideShape(
         shape.GetPtr(), JPH::Vec3::sOne(), centerOfMassTransform, settings,
@@ -632,12 +639,12 @@ struct PhysicsWorld3D::Impl final : JPH::ContactListener {
     return collector.HadHit();
   }
 
-  void reconcileSensorEnds() {
+  void reconcileContactEnds() {
     std::vector<PairKey> candidates;
     {
       std::lock_guard lock(eventMutex);
       for (const auto& [pair, state] : contactPairs) {
-        if (state.sensor && state.eventActive && state.contacts == 0) {
+        if (state.eventActive && state.contacts == 0) {
           candidates.push_back(pair);
         }
       }
@@ -662,7 +669,7 @@ struct PhysicsWorld3D::Impl final : JPH::ContactListener {
         continue;
       }
 
-      const bool overlapping = sensorPairOverlaps(pair);
+      const bool overlapping = pairOverlaps(pair);
       std::lock_guard lock(eventMutex);
       const auto found = contactPairs.find(pair);
       if (found == contactPairs.end()) {
@@ -670,7 +677,7 @@ struct PhysicsWorld3D::Impl final : JPH::ContactListener {
       }
       PairState& state = found->second;
       state.needsRecheck = false;
-      if (state.contacts != 0 || overlapping) {
+      if (overlapping) {
         continue;
       }
       if (state.eventActive) {
@@ -751,12 +758,7 @@ struct PhysicsWorld3D::Impl final : JPH::ContactListener {
       --found->second.contacts;
     }
     if (found->second.contacts == 0) {
-      if (!found->second.sensor) {
-        if (found->second.eventActive) {
-          recordEnd(found->first, found->second);
-        }
-        contactPairs.erase(found);
-      } else if (!found->second.eventActive) {
+      if (!found->second.eventActive) {
         contactPairs.erase(found);
       } else {
         found->second.needsRecheck = true;
@@ -881,13 +883,13 @@ void PhysicsWorld3D::step(float elapsedSeconds) {
         "Jolt PhysicsSystem::Update exhausted body-pair/contact capacity; increase "
         "PhysicsWorld3D::Settings capacities");
   }
-  impl_->reconcileSensorEnds();
+  impl_->reconcileContactEnds();
   impl_->flushStepEvents();
 }
 
 void PhysicsWorld3D::setGravity(glm::vec3 value) {
   if (!finite(value)) {
-    return;
+    throw std::invalid_argument("physics3d: gravity must be finite");
   }
   impl_->system.SetGravity(toJolt(value));
   impl_->markAllSensorPairsForRecheck();
@@ -918,10 +920,10 @@ bool PhysicsWorld3D::setTransform(BodyId body, const BodyPose& transform,
     return false;
   }
   auto& slot = impl_->slots[body.index];
+  impl_->markSleepingPairsForBody(body);
   impl_->system.GetBodyInterface().SetPositionAndRotation(
       slot.bodyId, toJoltPosition(transform.position), toJolt(transform.rotation),
       activate ? JPH::EActivation::Activate : JPH::EActivation::DontActivate);
-  impl_->markSensorPairsForBody(body);
   return true;
 }
 
@@ -1011,9 +1013,9 @@ bool PhysicsWorld3D::moveKinematic(BodyId body, const BodyPose& target,
     return false;
   }
   auto& slot = impl_->slots[body.index];
+  impl_->markSleepingPairsForBody(body);
   impl_->system.GetBodyInterface().MoveKinematic(
       slot.bodyId, toJoltPosition(target.position), toJolt(target.rotation), elapsedSeconds);
-  impl_->markSensorPairsForBody(body);
   return true;
 }
 
@@ -1037,7 +1039,7 @@ bool PhysicsWorld3D::setLayerCollision(std::uint8_t first, std::uint8_t second,
     impl_->layerRows[first] &= ~firstBit;
     impl_->layerRows[second] &= ~secondBit;
   }
-  impl_->markSensorPairsForLayerChange(first, second);
+  impl_->markSleepingPairsForLayerChange(first, second);
   // LayerPairFilter is consulted during collision detection, but changing its
   // table does not update Jolt's cached contacts or wake sleeping broad-phase
   // pairs. Invalidate affected bodies' contact caches and activate movable

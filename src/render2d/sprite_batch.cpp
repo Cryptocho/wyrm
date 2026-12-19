@@ -640,14 +640,16 @@ void SpriteBatch::drawRectOutline(Rect rectangle, Color tint, float thickness) {
     throw std::invalid_argument("rectangle outline requires a valid tint and positive finite thickness");
   }
   const float t = std::min(thickness, std::min(rectangle.width, rectangle.height));
+  if (rectangle.width <= 2.0f * t || rectangle.height <= 2.0f * t) {
+    drawRect(rectangle, tint);
+    return;
+  }
   const float right = rectangle.x + rectangle.width;
   const float bottom = rectangle.y + rectangle.height;
   drawRect({rectangle.x, rectangle.y, rectangle.width, t}, tint);
   drawRect({rectangle.x, bottom - t, rectangle.width, t}, tint);
-  if (rectangle.height > 2.0f * t) {
-    drawRect({rectangle.x, rectangle.y + t, t, rectangle.height - 2.0f * t}, tint);
-    drawRect({right - t, rectangle.y + t, t, rectangle.height - 2.0f * t}, tint);
-  }
+  drawRect({rectangle.x, rectangle.y + t, t, rectangle.height - 2.0f * t}, tint);
+  drawRect({right - t, rectangle.y + t, t, rectangle.height - 2.0f * t}, tint);
 }
 
 void SpriteBatch::drawLine(glm::vec2 from, glm::vec2 to, Color tint, float thickness) {

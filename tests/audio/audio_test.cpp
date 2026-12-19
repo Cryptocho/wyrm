@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -11,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -427,6 +429,99 @@ void testHeadlessRenderingAndStreamControls() {
          "stream did not resume audible output after an underrun");
 }
 
+void testVoiceSpatializationSwitch() {
+  using namespace wyrm::audio;
+
+  const auto uniquePart =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto fixturePath = std::filesystem::temp_directory_path() /
+                           ("wyrm-audio-spatial-switch-" +
+                            std::to_string(uniquePart) + ".wav");
+  writeWaveFixture(fixturePath);
+  try {
+    AudioDevice device({.headless = true});
+    const auto sound = Sound::load(device, fixturePath);
+    constexpr std::size_t frameCount = 4'096;
+    constexpr std::size_t ignoredStartupFrames = 128;
+    const auto renderLevels = [&device](VoiceId voice) {
+      std::array<float, frameCount * 2> output{};
+      device.render(output);
+      std::array<double, 2> levels{};
+      for (std::size_t frame = ignoredStartupFrames; frame < frameCount;
+           ++frame) {
+        levels[0] += std::abs(output[frame * 2]);
+        levels[1] += std::abs(output[frame * 2 + 1]);
+      }
+      const auto measuredFrames = frameCount - ignoredStartupFrames;
+      levels[0] /= measuredFrames;
+      levels[1] /= measuredFrames;
+      expect(device.isPlaying(voice), "voice ended before spatial switch check");
+      return levels;
+    };
+    const SoundParams spatialParams{
+        .spatial = true,
+        .position = {0.0f, 0.0f, -8.0f},
+        .minDistance = 2.0f,
+        .maxDistance = 4.0f,
+        .rolloff = 1.0f,
+    };
+    const auto spatialVoice = device.play(sound, spatialParams);
+    const auto spatialLevels = renderLevels(spatialVoice);
+    device.stop(spatialVoice);
+
+    const auto switchedVoice = device.play(
+        sound, {.pan = -0.75f,
+                .minDistance = 2.0f,
+                .maxDistance = 4.0f,
+                .rolloff = 1.0f});
+    device.setPosition(switchedVoice, {0.0f, 0.0f, -8.0f});
+    const auto switchedLevels = renderLevels(switchedVoice);
+    expect(spatialLevels[0] > 1.0e-4 && spatialLevels[1] > 1.0e-4 &&
+               std::abs(switchedLevels[0] - spatialLevels[0]) <
+                   spatialLevels[0] * 0.02 &&
+               std::abs(switchedLevels[1] - spatialLevels[1]) <
+                   spatialLevels[1] * 0.02,
+           "voice spatialization switch retained pan or lost distance settings");
+  } catch (...) {
+    std::filesystem::remove(fixturePath);
+    throw;
+  }
+  std::filesystem::remove(fixturePath);
+}
+
+void testConcurrentStreamPanControls() {
+  using namespace wyrm::audio;
+
+  AudioDevice device({.headless = true});
+  AudioStream stream(device, 48'000, 1, 8'192);
+  const std::vector<float> input(8'192, 0.1f);
+  expect(stream.write(input) == input.size(),
+         "concurrent control stream rejected its PCM");
+  std::array<float, 512> warmup{};
+  device.render(warmup);
+
+  std::atomic<bool> mixerStarted{false};
+  std::atomic<bool> stopMixer{false};
+  std::thread mixer([&] {
+    std::array<float, 512> output{};
+    mixerStarted.store(true, std::memory_order_release);
+    do {
+      device.render(output);
+    } while (!stopMixer.load(std::memory_order_acquire));
+  });
+  while (!mixerStarted.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  for (int update = 0; update < 20'000; ++update) {
+    const auto pan = static_cast<float>(update % 201 - 100) / 100.0f;
+    stream.setPan(pan);
+    stream.setSpatialized(update % 2 == 0);
+  }
+  stopMixer.store(true, std::memory_order_release);
+  mixer.join();
+  stream.pause();
+}
+
 void testNoBackendFallback() {
   using namespace wyrm::audio;
 
@@ -470,6 +565,8 @@ int main(int argc, char** argv) {
     if (argc == 1) {
       testHeadlessPlayback();
       testHeadlessRenderingAndStreamControls();
+      testVoiceSpatializationSwitch();
+      testConcurrentStreamPanControls();
     } else if (argc == 2 &&
                std::string_view(argv[1]) == "--no-backend-fallback") {
       testNoBackendFallback();

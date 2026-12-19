@@ -36,8 +36,9 @@ if(_wyrm_miniaudio_header_root AND _wyrm_miniaudio_extras_dir)
     set(_wyrm_miniaudio_version
       "${_wyrm_miniaudio_major}.${_wyrm_miniaudio_minor}.${_wyrm_miniaudio_revision}")
   endif()
+  # miniaudio #1129: loading failures could access a freed data-buffer node.
   if(NOT _wyrm_miniaudio_version OR
-     _wyrm_miniaudio_version VERSION_LESS "0.11.21")
+     _wyrm_miniaudio_version VERSION_LESS "0.11.26")
     set(_wyrm_miniaudio_header_root "")
     set(_wyrm_miniaudio_extras_dir "")
   endif()

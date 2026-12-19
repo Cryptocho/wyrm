@@ -221,37 +221,65 @@ std::string wrapAtGlyphs(std::string_view text, float maxWidth, float scale, con
     }
     return isOpeningPunctuation(lastCodepoint) ? lastStart : std::string::npos;
   };
+  const auto appendGlyph = [&](std::string_view glyph, std::uint32_t codepoint) {
+    if (!line.empty()) {
+      const float lineWidth = widthOf(line);
+      const float glyphWidth = widthOf(glyph);
+      const bool lineAlreadyOverWidth = lineWidth > maxWidth;
+      const bool closingMarkFitsException = isClosingPunctuation(codepoint) && !lineAlreadyOverWidth;
+      if (lineWidth + glyphWidth > maxWidth && !closingMarkFitsException) {
+        const std::size_t openingStart = trailingOpeningPunctuation();
+        if (!lineAlreadyOverWidth && openingStart != std::string::npos && openingStart > 0) {
+          std::string opening = line.substr(openingStart);
+          line.erase(openingStart);
+          appendLine();
+          result.push_back('\n');
+          line = std::move(opening);
+        } else if (openingStart == std::string::npos || lineAlreadyOverWidth) {
+          appendLine();
+          result.push_back('\n');
+        }
+      }
+    }
+    line.append(glyph);
+  };
   const auto appendGlyphRun = [&](std::string_view run) {
     if (run.empty()) {
       return;
     }
-    if ((line.empty() && widthOf(run) <= maxWidth) ||
-        (!line.empty() && widthOf(line) + widthOf(run) <= maxWidth)) {
+    const float runWidth = widthOf(run);
+    if ((line.empty() && runWidth <= maxWidth) ||
+        (!line.empty() && widthOf(line) + runWidth <= maxWidth)) {
       line.append(run);
       return;
     }
 
-    if (line.empty() || widthOf(run) > maxWidth) {
+    if (line.empty() || runWidth > maxWidth) {
       for (std::size_t offset = 0; offset < run.size();) {
         std::size_t next = offset;
         const std::uint32_t codepoint = decodeUtf8(run, offset, next);
-        const std::string_view glyph = run.substr(offset, next - offset);
-        if (!line.empty() && widthOf(line) + widthOf(glyph) > maxWidth &&
-            !isClosingPunctuation(codepoint)) {
-          const std::size_t openingStart = trailingOpeningPunctuation();
-          if (openingStart != std::string::npos && openingStart > 0) {
-            std::string opening = line.substr(openingStart);
-            line.erase(openingStart);
-            appendLine();
-            result.push_back('\n');
-            line = std::move(opening);
-          } else if (openingStart == std::string::npos) {
-            appendLine();
-            result.push_back('\n');
+        std::size_t unitEnd = next;
+        while (unitEnd < run.size()) {
+          std::size_t unitNext = unitEnd;
+          if (!isClosingPunctuation(decodeUtf8(run, unitEnd, unitNext))) {
+            break;
+          }
+          unitEnd = unitNext;
+        }
+
+        const std::string_view unit = run.substr(offset, unitEnd - offset);
+        const float unitWidth = widthOf(unit);
+        if (!isClosingPunctuation(codepoint) && unitWidth <= maxWidth) {
+          appendGlyph(unit, codepoint);
+        } else {
+          for (std::size_t glyphOffset = offset; glyphOffset < unitEnd;) {
+            std::size_t glyphEnd = glyphOffset;
+            const auto fallbackCodepoint = decodeUtf8(run, glyphOffset, glyphEnd);
+            appendGlyph(run.substr(glyphOffset, glyphEnd - glyphOffset), fallbackCodepoint);
+            glyphOffset = glyphEnd;
           }
         }
-        line.append(glyph);
-        offset = next;
+        offset = unitEnd;
       }
       return;
     }
@@ -542,6 +570,9 @@ struct Context::Impl final {
       case Kind::TextField: {
         const auto& style = node.textFieldStyle;
         element.backgroundColor = clayColor(style.background);
+        if (element.backgroundColor.a <= 0.0f) {
+          element.backgroundColor.a = 1.0f;
+        }
         element.userData = &node;
         element.border = {clayColor(style.borderColor),
                           {pixels(style.borderWidth.left), pixels(style.borderWidth.right),
@@ -804,7 +835,7 @@ struct Context::Impl final {
             }
             batch.drawRect(rect, renderColor(color));
             if (node != nullptr && node->kind == Kind::TextField && node->id == focusedFieldId &&
-                node->text.empty() && node->preeditText.empty() && textInputArea.has_value()) {
+                !node->children.empty() && node->children.front()->text.empty() && textInputArea.has_value()) {
               batch.pushClipRect(node->clipRect);
               batch.drawRect({textInputArea->x, textInputArea->y + 1.0f, 1.0f,
                               std::max(textInputArea->height - 2.0f, 1.0f)},

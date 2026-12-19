@@ -197,6 +197,53 @@ void runInteractionChecks(wyrm::graphics::Device& device, wyrm::render2d::Font& 
           "Input cancellation must abandon pointer capture without clicking");
 }
 
+void runTransparentTextFieldChecks(wyrm::graphics::Device& device, wyrm::render2d::Font& font,
+                                   wyrm::render2d::SpriteBatch& batch) {
+  Context ui(font);
+  wyrm::core::InputState input;
+  input.setMousePosition({56.0f, 14.0f});
+  wyrm::ui::TextFieldStyle style;
+  style.size = {Axis::fixed(112.0f), Axis::fixed(28.0f)};
+  style.background = {0.0f, 0.0f, 0.0f, 0.0f};
+  style.hoverBackground = {0.0f, 1.0f, 0.0f, 1.0f};
+  style.focusedBackground = {0.0f, 0.0f, 1.0f, 1.0f};
+  std::string value;
+  const auto declare = [&] {
+    ui.begin(input, {128.0f, 48.0f});
+    ui.textField("transparent", value, style);
+    ui.finish();
+  };
+
+  input.beginStep();
+  declare();
+  const auto field = ui.bounds("transparent").rect;
+  require(ui.hovered("transparent"), "A transparent text field must still receive hover");
+  renderPixels(device, batch, ui);
+  auto pixels = device.pixels();
+  const auto hoveredPixel = pixelAt(pixels, 128, static_cast<int>(field.x + field.width * 0.5f),
+                                    static_cast<int>(field.y + field.height * 0.5f));
+  require(hoveredPixel.g > 220 && hoveredPixel.r < 30 && hoveredPixel.b < 30,
+          "A transparent text field must render its hover background");
+
+  input.setMouseButton(wyrm::core::MouseButton::Left, true);
+  input.setMouseButton(wyrm::core::MouseButton::Left, false);
+  input.beginStep();
+  declare();
+  require(ui.interaction("transparent").focused && ui.capturesKeyboard(),
+          "A transparent text field must accept focus without changing input routing");
+  const auto caret = ui.textInputArea();
+  require(caret.has_value(), "A focused transparent empty field must expose its caret");
+  renderPixels(device, batch, ui);
+  pixels = device.pixels();
+  const auto focusedPixel = pixelAt(pixels, 128, static_cast<int>(field.x + field.width * 0.5f),
+                                    static_cast<int>(field.y + field.height * 0.5f));
+  require(focusedPixel.b > 220 && focusedPixel.r < 30 && focusedPixel.g < 30,
+          "A transparent text field must render its focused background");
+  const auto& caretPixel = pixelAt(pixels, 128, static_cast<int>(caret->x), static_cast<int>(caret->y + 2.0f));
+  require(caretPixel.r > 180 && caretPixel.g > 180 && caretPixel.b > 180,
+          "A focused transparent empty field must visibly draw its caret");
+}
+
 void declareTextField(Context& ui, const wyrm::core::InputState& input, std::string& value, float width = 112.0f) {
   ui.begin(input, {128.0f, 48.0f});
   wyrm::ui::TextFieldStyle style;
@@ -526,6 +573,11 @@ void runTextFieldChecks(wyrm::render2d::Font& font) {
     const float editScale = 16.0f / std::max(font.lineHeight(), 1.0f);
     const float expectedSecondCaret =
         secondBounds.x + 8.0f + font.measureText("B", editScale).x;
+    const float contentWidth = secondBounds.width - 16.0f;
+    const std::string_view visibleCompositionPrefix =
+        font.measureText("B新", editScale).x + 1.0f <= contentWidth ? "B新" : "新";
+    const float expectedCompositionCaret =
+        secondBounds.x + 8.0f + font.measureText(visibleCompositionPrefix, editScale).x;
     focusInput.setMousePosition(
         {expectedSecondCaret, secondBounds.y + secondBounds.height * 0.5f});
     focusInput.setMouseButton(wyrm::core::MouseButton::Left, true);
@@ -548,16 +600,14 @@ void runTextFieldChecks(wyrm::render2d::Font& font) {
     focusInput.beginStep();
     declareTwoTextFields(focusUi, focusInput, firstValue, secondValue);
     require(secondValue == "BC" && focusUi.textInputArea().has_value() &&
-                std::abs(focusUi.textInputArea()->x -
-                         (expectedSecondCaret + font.measureText("新", editScale).x)) < 0.5f,
+                std::abs(focusUi.textInputArea()->x - expectedCompositionCaret) < 0.5f,
             "The new field must accept its own composition at the click-position caret");
     focusInput.setPreedit(U"", 0);
     focusInput.pushText("新");
     focusInput.beginStep();
     declareTwoTextFields(focusUi, focusInput, firstValue, secondValue);
     require(secondValue == "B新C" && firstValue.empty() && focusUi.textInputArea().has_value() &&
-                std::abs(focusUi.textInputArea()->x -
-                         (expectedSecondCaret + font.measureText("新", editScale).x)) < 0.5f,
+                std::abs(focusUi.textInputArea()->x - expectedCompositionCaret) < 0.5f,
             "The new field must commit its IME text at the click position without altering the old field");
     focusInput.pushText("x");
     focusInput.beginStep();
@@ -845,6 +895,56 @@ void runFieldOverflowCheck(wyrm::graphics::Device& device, wyrm::render2d::Font&
           "A long focused value must keep its ending and caret visible while clipped");
 }
 
+void runNarrowFieldChecks(wyrm::graphics::Device& device, wyrm::render2d::Font& font,
+                          wyrm::render2d::SpriteBatch& batch) {
+  Context ui(font);
+  wyrm::core::InputState input;
+  const float scale = 16.0f / std::max(font.lineHeight(), 1.0f);
+  const float glyphWidth = font.measureText("A", scale).x;
+  constexpr float fieldWidth = 16.0f;
+  const float availableWidth = fieldWidth - 16.0f;
+  require(glyphWidth > 0.0f && glyphWidth + 1.0f > availableWidth,
+          "The narrow-field regression must leave no room for a glyph or caret");
+  input.setMousePosition({fieldWidth * 0.5f, 14.0f});
+  input.setMouseButton(wyrm::core::MouseButton::Left, true);
+  input.setMouseButton(wyrm::core::MouseButton::Left, false);
+  std::string value = "A";
+  wyrm::ui::TextFieldStyle style;
+  style.size = {Axis::fixed(fieldWidth), Axis::fixed(28.0f)};
+  const auto declare = [&] {
+    ui.begin(input, {128.0f, 48.0f});
+    ui.textField("narrow", value, style);
+    ui.finish();
+  };
+
+  input.beginStep();
+  declare();
+  require(ui.interaction("narrow").focused && value == "A",
+          "A narrow field must keep focus and its committed value");
+  auto caret = ui.textInputArea();
+  require(caret.has_value(), "A narrow field must keep exposing the platform caret");
+  require(std::abs(caret->x - std::round(caret->x)) < 0.001f,
+          "The zero-content-width caret must have an integer x coordinate");
+  renderPixels(device, batch, ui);
+  auto pixels = device.pixels();
+  const auto& caretPixel = pixelAt(pixels, 128, static_cast<int>(caret->x), static_cast<int>(caret->y + 2.0f));
+  require(caretPixel.r > 180 && caretPixel.g > 180 && caretPixel.b > 180,
+          "A focused narrow non-empty field must draw a caret when no glyph fits");
+
+  input.setPreedit(U"かな", 1);
+  input.beginStep();
+  declare();
+  caret = ui.textInputArea();
+  require(ui.interaction("narrow").focused && ui.capturesKeyboard() && value == "A" && caret.has_value(),
+          "A preedit that leaves no visible glyph must preserve focus and committed text");
+  renderPixels(device, batch, ui);
+  pixels = device.pixels();
+  const auto& preeditCaretPixel =
+      pixelAt(pixels, 128, static_cast<int>(caret->x), static_cast<int>(caret->y + 2.0f));
+  require(preeditCaretPixel.r > 180 && preeditCaretPixel.g > 180 && preeditCaretPixel.b > 180,
+          "A narrow field must draw its composition caret when no preedit glyph fits");
+}
+
 void declareClipScroll(Context& ui, const wyrm::core::InputState& input, wyrm::render2d::Texture& texture,
                        bool scrollY = true, bool clipY = false) {
   ui.begin(input, {128.0f, 128.0f});
@@ -932,7 +1032,8 @@ void runLifecycleChecks(wyrm::render2d::Font& font) {
           "A new UI context must be safe after destroying the current Clay context");
 }
 
-void runCjkWrapChecks(wyrm::render2d::Font& font) {
+void runCjkWrapChecks(wyrm::graphics::Device& device, wyrm::render2d::Font& font,
+                      wyrm::render2d::SpriteBatch& batch) {
   Context ui(font);
   wyrm::core::InputState input;
   ui.begin(input, {128.0f, 128.0f});
@@ -941,6 +1042,7 @@ void runCjkWrapChecks(wyrm::render2d::Font& font) {
   ui.panel("shrink-fit", shrinkToFit);
   TextStyle wrapped;
   wrapped.fontSize = 12.0f;
+  wrapped.wrap = true;
   ui.text("A 中文中文中文", wrapped);
   ui.endPanel();
 
@@ -950,7 +1052,8 @@ void runCjkWrapChecks(wyrm::render2d::Font& font) {
   ui.text("甲乙\r\n丙丁", wrapped);
   ui.endPanel();
 
-  const float glyphWidth = font.measureText("中").x + 0.5f;
+  const float scale = wrapped.fontSize / std::max(font.lineHeight(), 1.0f);
+  const float glyphWidth = font.measureText("中", scale).x + 0.5f;
   PanelStyle punctuation;
   punctuation.size = {Axis::fixed(glyphWidth), Axis::fit()};
   ui.panel("closing-punctuation", punctuation);
@@ -970,6 +1073,64 @@ void runCjkWrapChecks(wyrm::render2d::Font& font) {
   require(ui.bounds("closing-punctuation").rect.height < lineHeight * 3.0f &&
               ui.bounds("opening-punctuation").rect.height < lineHeight * 3.0f,
           "Fullwidth punctuation must stay with its CJK phrase at line boundaries");
+
+  const auto runStaysWithinWidth = [&](std::string_view text, float maxWidth) {
+    Context runUi(font);
+    wyrm::core::InputState runInput;
+    runUi.begin(runInput, {128.0f, 128.0f});
+    TextStyle punctuationRuns;
+    punctuationRuns.fontSize = wrapped.fontSize;
+    punctuationRuns.wrap = true;
+    punctuationRuns.color = {1.0f, 0.0f, 1.0f, 1.0f};
+    PanelStyle run;
+    run.size = {Axis::fixed(maxWidth), Axis::fit()};
+    runUi.panel("punctuation-run", run);
+    runUi.text(text, punctuationRuns);
+    runUi.endPanel();
+    runUi.finish();
+    const auto bounds = runUi.bounds("punctuation-run").rect;
+    renderPixels(device, batch, runUi);
+    const auto pixels = device.pixels();
+    const int firstX = static_cast<int>(std::ceil(bounds.x + maxWidth + glyphWidth));
+    const int top = std::max(static_cast<int>(bounds.y), 0);
+    const int bottom = std::min(static_cast<int>(bounds.y + bounds.height), 128);
+    bool sawText = false;
+    for (int y = top; y < bottom; ++y) {
+      for (int x = firstX; x < 128; ++x) {
+        const auto& pixel = pixelAt(pixels, 128, x, y);
+        if (pixel.r > 100 && pixel.g < 100 && pixel.b > 100) {
+          return false;
+        }
+      }
+      for (int x = std::max(static_cast<int>(bounds.x), 0); x < firstX && x < 128; ++x) {
+        const auto& pixel = pixelAt(pixels, 128, x, y);
+        sawText = sawText || (pixel.r > 100 && pixel.g < 100 && pixel.b > 100);
+      }
+    }
+    return sawText;
+  };
+  require(runStaysWithinWidth("中！！！！！！！！", glyphWidth) &&
+              runStaysWithinWidth("（（（（（（（（", glyphWidth * 0.5f),
+          "Opening and closing punctuation runs must not grow more than one glyph past the line width");
+
+  const auto renderClosingBreak = [&](std::string_view text) {
+    Context wrapUi(font);
+    wyrm::core::InputState wrapInput;
+    wrapUi.begin(wrapInput, {128.0f, 128.0f});
+    PanelStyle narrow;
+    narrow.size = {Axis::fixed(glyphWidth * 3.0f), Axis::fit()};
+    wrapUi.panel("three-glyph-line", narrow);
+    TextStyle closingStyle = wrapped;
+    closingStyle.color = {1.0f, 0.0f, 1.0f, 1.0f};
+    wrapUi.text(text, closingStyle);
+    wrapUi.endPanel();
+    wrapUi.finish();
+    renderPixels(device, batch, wrapUi);
+    const auto image = device.pixels();
+    return std::vector<wyrm::graphics::Pixel>(image.begin(), image.end());
+  };
+  require(renderClosingBreak("甲乙丙！！") == renderClosingBreak("甲乙\n丙！！"),
+          "Closing marks must wrap with the preceding glyph when that cluster fits the line");
 }
 
 void run(const std::filesystem::path& fontPath, bool validation) {
@@ -1106,12 +1267,14 @@ void run(const std::filesystem::path& fontPath, bool validation) {
   }
 
   runInteractionChecks(device, font, batch);
+  runTransparentTextFieldChecks(device, font, batch);
   runTextFieldChecks(font);
   runPreeditChecks(device, font, batch, wyrm::core::Key::Enter);
   runPreeditChecks(device, font, batch, wyrm::core::Key::KeypadEnter);
   runFieldOverflowCheck(device, font, batch);
+  runNarrowFieldChecks(device, font, batch);
   if (hasCjkFont) {
-    runCjkWrapChecks(font);
+    runCjkWrapChecks(device, font, batch);
   }
   runLifecycleChecks(font);
 }

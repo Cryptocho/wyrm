@@ -10,9 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cstdlib>
 #include <cstring>
-#include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -82,11 +80,6 @@ struct ContextLease final {
   ContextLease(const ContextLease&) = delete;
   ContextLease& operator=(const ContextLease&) = delete;
 };
-
-[[noreturn]] void failBeforeLVKDeviceCreation(const std::string& message) {
-  std::cerr << "Vulkan graphics initialization failed: " << message << '\n' << std::flush;
-  std::_Exit(EXIT_FAILURE);
-}
 
 void requireValidationLayer() {
   const VkResult loaderResult = volkInitialize();
@@ -159,7 +152,7 @@ void copyExtensionNames(const std::vector<std::string>& source, const char* (&de
 void requireVulkanLoader() {
   const VkResult result = volkInitialize();
   if (result != VK_SUCCESS) {
-    throw std::runtime_error("cannot initialize Vulkan loader (VkResult " + std::to_string(result) + ")");
+    throw std::runtime_error("Vulkan loader initialization failed (VkResult " + std::to_string(result) + ")");
   }
 }
 
@@ -264,13 +257,11 @@ struct Device::Impl final {
     std::array<lvk::HWDeviceDesc, 8> devices{};
     const std::uint32_t deviceCount = context->queryDevices(devices.data(), static_cast<std::uint32_t>(devices.size()));
     if (deviceCount == 0) {
-      failBeforeLVKDeviceCreation("LVK found no Vulkan physical devices");
+      throw std::runtime_error(
+          "Vulkan physical-device discovery failed: LVK found no Vulkan physical devices");
     }
     const lvk::Result initResult = context->initContext(devices[0]);
-    if (!initResult.isOk() && context->getVkDevice() == VK_NULL_HANDLE) {
-      failBeforeLVKDeviceCreation(std::string("LVK initContext failed before creating a VkDevice: ") + initResult.message);
-    }
-    requireResult(initResult, "LVK initContext");
+    requireResult(initResult, "LVK logical-device initialization failed");
     for (FrameSlotTargets& slot : slots) {
       createTargets(extent, slot.color, slot.depth);
     }

@@ -552,6 +552,7 @@ struct VulkanPresenter::Impl final {
     check(vkResetFences(vk, 1, &frame.blitFence), "Reset presentation slot fence");
     check(vkQueueSubmit(queue, 1, &submit, frame.blitFence), "Submit presentation blit");
     frame.blitPending = true;
+    finalDrainComplete = false;
     frame.retirementProofThrough = proofThrough;
     VkSwapchainPresentFenceInfoKHR fenceInfo{};
     if (presentFencesEnabled) {

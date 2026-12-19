@@ -397,6 +397,19 @@ int main(int argc, char** argv) {
     require(hasChangedPixel(primitivePixels, extent, {109, 15, 16, 18}, background),
             "triangle primitive must render");
 
+    // Thick borders can consume the full short side. Their overlapping strips
+    // must still blend the requested tint only once.
+    device.clear({0, 0, 0, 255});
+    batch.begin();
+    batch.drawRectOutline({2, 64, 60, 20}, {1, 0, 0, 0.5f}, 15.0f);
+    batch.drawRectOutline({68, 2, 20, 60}, {0, 1, 0, 0.5f}, 15.0f);
+    batch.flush();
+    const auto thickOutlinePixels = device.pixels();
+    requireColor(pixelAt(thickOutlinePixels, extent, 32, 74), {128, 0, 0, 255},
+                 "a wide thick outline must blend its overlapping horizontal strips once", 6);
+    requireColor(pixelAt(thickOutlinePixels, extent, 78, 32), {0, 128, 0, 255},
+                 "a tall thick outline must blend its overlapping vertical strips once", 6);
+
     // Same-slot multiple flushes from separate batches, then alternate the two in-flight
     // target slots for several frames without readback or an explicit wait between flushes.
     for (int frame = 0; frame < 6; ++frame) {

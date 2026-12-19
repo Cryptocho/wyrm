@@ -1,0 +1,222 @@
+--- a/lvk/vulkan/VulkanClasses.cpp
++++ b/lvk/vulkan/VulkanClasses.cpp
+@@ -8,6 +8,7 @@
+  */
+
+ #include <cstring>
++#include <stdexcept>
+ #include <vector>
+
+ #define VMA_IMPLEMENTATION
+@@ -4812,17 +4813,25 @@
+   if (config_.customVkGetInstanceProcAddr) {
+     volkInitializeCustom((PFN_vkGetInstanceProcAddr)config_.customVkGetInstanceProcAddr);
+   } else if (volkInitialize() != VK_SUCCESS) {
+-    LLOGW("volkInitialize() failed\n");
+-    exit(255);
+-  };
++    throw std::runtime_error("volkInitialize() failed");
++  }
+
+-  glslang_initialize_process();
+-
+-  if (!LVK_VERIFY(createInstance().isOk())) {
+-    LLOGW("createInstance() failed\n");
+-    exit(255);
++  const lvk::Result instanceResult = createInstance();
++  if (!instanceResult.isOk()) {
++    if (vkDebugUtilsMessenger_ && vkInstance_) {
++      vkDestroyDebugUtilsMessengerEXT(vkInstance_, vkDebugUtilsMessenger_, nullptr);
++    }
++    if (vkInstance_) {
++      vkDestroyInstance(vkInstance_, nullptr);
++    }
++    throw std::runtime_error(std::string("createInstance() failed: ") + instanceResult.message);
+   }
+
++  glslang_initialize_process();
++
+   if (!surface) {
+     if (config_.enableHeadlessSurface && vkCreateHeadlessSurfaceEXT) {
+       createHeadlessSurface();
+@@ -4835,6 +4844,20 @@
+ lvk::VulkanContext::~VulkanContext() {
+   LVK_PROFILER_FUNCTION();
+
++  if (vkDevice_ == VK_NULL_HANDLE) {
++    if (vkInstance_) {
++      if (vkSurface_) {
++        vkDestroySurfaceKHR(vkInstance_, vkSurface_, nullptr);
++      }
++      if (vkDebugUtilsMessenger_) {
++        vkDestroyDebugUtilsMessengerEXT(vkInstance_, vkDebugUtilsMessenger_, nullptr);
++      }
++      vkDestroyInstance(vkInstance_, nullptr);
++    }
++    glslang_finalize_process();
++    return;
++  }
++
+   VK_ASSERT(vkDeviceWaitIdle(vkDevice_));
+
+ #if defined(LVK_WITH_TRACY_GPU)
+@@ -7835,9 +7858,15 @@
+   // check if we have validation layers and the requested custom layers in the system
+   {
+     uint32_t numLayerProperties = 0;
+-    vkEnumerateInstanceLayerProperties(&numLayerProperties, nullptr);
++    const VkResult layerCountResult = vkEnumerateInstanceLayerProperties(&numLayerProperties, nullptr);
++    if (layerCountResult != VK_SUCCESS) {
++      return Result(Result::Code::RuntimeError, lvk::getVulkanResultString(layerCountResult));
++    }
+     std::vector<VkLayerProperties> layerProperties(numLayerProperties);
+-    vkEnumerateInstanceLayerProperties(&numLayerProperties, layerProperties.data());
++    const VkResult layerListResult = vkEnumerateInstanceLayerProperties(&numLayerProperties, layerProperties.data());
++    if (layerListResult != VK_SUCCESS) {
++      return Result(Result::Code::RuntimeError, lvk::getVulkanResultString(layerListResult));
++    }
+
+     for (const char*& layer : config_.layers) {
+       if (!layer) {
+@@ -7881,9 +7910,16 @@
+   std::vector<VkExtensionProperties> allInstanceExtensions;
+   {
+     uint32_t count = 0;
+-    VK_ASSERT(vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr));
++    const VkResult extensionCountResult = vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
++    if (extensionCountResult != VK_SUCCESS) {
++      return Result(Result::Code::RuntimeError, lvk::getVulkanResultString(extensionCountResult));
++    }
+     allInstanceExtensions.resize(count);
+-    VK_ASSERT(vkEnumerateInstanceExtensionProperties(nullptr, &count, allInstanceExtensions.data()));
++    const VkResult extensionListResult =
++        vkEnumerateInstanceExtensionProperties(nullptr, &count, allInstanceExtensions.data());
++    if (extensionListResult != VK_SUCCESS) {
++      return Result(Result::Code::RuntimeError, lvk::getVulkanResultString(extensionListResult));
++    }
+   }
+   // collect instance extensions from all enabled layers
+   for (const char* layer : enabledLayers) {
+@@ -7895,7 +7931,11 @@
+     if (count > 0) {
+       const size_t sz = allInstanceExtensions.size();
+       allInstanceExtensions.resize(sz + count);
+-      VK_ASSERT(vkEnumerateInstanceExtensionProperties(layer, &count, allInstanceExtensions.data() + sz));
++      const VkResult layerExtensionListResult =
++          vkEnumerateInstanceExtensionProperties(layer, &count, allInstanceExtensions.data() + sz);
++      if (layerExtensionListResult != VK_SUCCESS) {
++        return Result(Result::Code::RuntimeError, lvk::getVulkanResultString(layerExtensionListResult));
++      }
+     }
+   }
+
+@@ -8020,9 +8060,8 @@
+         missingExtensions += "\n   " + std::string(ext);
+     }
+     if (!missingExtensions.empty()) {
+-      MINILOG_LOG_PROC(minilog::FatalError, "Missing Vulkan instance extensions: %s\n", missingExtensions.c_str());
+-      assert(false);
+-      return Result(Result::Code::RuntimeError);
++      LLOGW("Missing Vulkan instance extensions: %s\n", missingExtensions.c_str());
++      return Result(Result::Code::RuntimeError, "Missing Vulkan instance extensions");
+     }
+   }
+
+@@ -8046,7 +8085,11 @@
+       .enabledExtensionCount = (uint32_t)enabledInstanceExtensionNames_.size(),
+       .ppEnabledExtensionNames = enabledInstanceExtensionNames_.data(),
+   };
+-  VK_ASSERT(vkCreateInstance(&ci, nullptr, &vkInstance_));
++  const VkResult instanceCreateResult = vkCreateInstance(&ci, nullptr, &vkInstance_);
++  if (instanceCreateResult != VK_SUCCESS) {
++    vkInstance_ = VK_NULL_HANDLE;
++    return Result(Result::Code::RuntimeError, lvk::getVulkanResultString(instanceCreateResult));
++  }
+
+   volkLoadInstance(vkInstance_);
+
+@@ -8061,7 +8104,12 @@
+         .pfnUserCallback = &vulkanDebugCallback,
+         .pUserData = this,
+     };
+-    VK_ASSERT(vkCreateDebugUtilsMessengerEXT(vkInstance_, &ci, nullptr, &vkDebugUtilsMessenger_));
++    const VkResult debugMessengerResult =
++        vkCreateDebugUtilsMessengerEXT(vkInstance_, &ci, nullptr, &vkDebugUtilsMessenger_);
++    if (debugMessengerResult != VK_SUCCESS) {
++      vkDebugUtilsMessenger_ = VK_NULL_HANDLE;
++      return Result(Result::Code::RuntimeError, lvk::getVulkanResultString(debugMessengerResult));
++    }
+   }
+
+   LLOGL("%s layer version: %u.%u.%u\n",
+@@ -8145,9 +8193,13 @@
+ uint32_t lvk::VulkanContext::queryDevices(HWDeviceDesc* outDevices, uint32_t maxOutDevices) {
+   // Physical devices
+   uint32_t deviceCount = 0;
+-  VK_ASSERT(vkEnumeratePhysicalDevices(vkInstance_, &deviceCount, nullptr));
++  if (vkEnumeratePhysicalDevices(vkInstance_, &deviceCount, nullptr) != VK_SUCCESS || deviceCount == 0) {
++    return 0;
++  }
+   std::vector<VkPhysicalDevice> vkDevices(deviceCount);
+-  VK_ASSERT(vkEnumeratePhysicalDevices(vkInstance_, &deviceCount, vkDevices.data()));
++  if (vkEnumeratePhysicalDevices(vkInstance_, &deviceCount, vkDevices.data()) != VK_SUCCESS) {
++    return 0;
++  }
+
+   auto convertVulkanDeviceTypeToLVK = [](VkPhysicalDeviceType vkDeviceType) -> HWDeviceType {
+     switch (vkDeviceType) {
+@@ -9020,10 +9072,16 @@
+
+   if (has_KHR_fragment_shading_rate_) {
+     uint32_t numRates = 0;
+-    VK_ASSERT(vkGetPhysicalDeviceFragmentShadingRatesKHR(vkPhysicalDevice_, &numRates, nullptr));
++    const VkResult rateCountResult = vkGetPhysicalDeviceFragmentShadingRatesKHR(vkPhysicalDevice_, &numRates, nullptr);
++    if (rateCountResult != VK_SUCCESS) {
++      return Result(Result::Code::RuntimeError, lvk::getVulkanResultString(rateCountResult));
++    }
+     std::vector<VkPhysicalDeviceFragmentShadingRateKHR> rates(
+         numRates, VkPhysicalDeviceFragmentShadingRateKHR{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR});
+-    VK_ASSERT(vkGetPhysicalDeviceFragmentShadingRatesKHR(vkPhysicalDevice_, &numRates, rates.data()));
++    const VkResult rateListResult = vkGetPhysicalDeviceFragmentShadingRatesKHR(vkPhysicalDevice_, &numRates, rates.data());
++    if (rateListResult != VK_SUCCESS) {
++      return Result(Result::Code::RuntimeError, lvk::getVulkanResultString(rateListResult));
++    }
+     // `sampleCounts` is dropped here - the number of samples belongs to the pipeline, not to the fragment size
+     fragmentShadingRates_.reserve(numRates);
+     for (const VkPhysicalDeviceFragmentShadingRateKHR& rate : rates) {
+@@ -9039,9 +9097,8 @@
+         missingExtensions += "\n   " + std::string(ext);
+     }
+     if (!missingExtensions.empty()) {
+-      MINILOG_LOG_PROC(minilog::FatalError, "Missing Vulkan device extensions: %s\n", missingExtensions.c_str());
+-      assert(false);
+-      return Result(Result::Code::RuntimeError);
++      LLOGW("Missing Vulkan device extensions: %s\n", missingExtensions.c_str());
++      return Result(Result::Code::RuntimeError, "Missing Vulkan device extensions");
+     }
+   }
+
+@@ -9189,9 +9246,8 @@
+     CHECK_FEATURE_1_3(maintenance4);
+ #undef CHECK_FEATURE_1_3
+     if (!missingFeatures.empty()) {
+-      MINILOG_LOG_PROC(minilog::FatalError, "Missing Vulkan features: %s\n", missingFeatures.c_str());
+-      assert(false);
+-      return Result(Result::Code::RuntimeError);
++      LLOGW("Missing Vulkan features: %s\n", missingFeatures.c_str());
++      return Result(Result::Code::RuntimeError, "Missing Vulkan features");
+     }
+   }
+
+@@ -9204,7 +9260,11 @@
+       .ppEnabledExtensionNames = enabledDeviceExtensionNames_.data(),
+       .pEnabledFeatures = &deviceFeatures10,
+   };
+-  VK_ASSERT_RETURN(vkCreateDevice(vkPhysicalDevice_, &ci, nullptr, &vkDevice_));
++  const VkResult deviceCreateResult = vkCreateDevice(vkPhysicalDevice_, &ci, nullptr, &vkDevice_);
++  if (deviceCreateResult != VK_SUCCESS) {
++    vkDevice_ = VK_NULL_HANDLE;
++    return Result(Result::Code::RuntimeError, lvk::getVulkanResultString(deviceCreateResult));
++  }
+
+   volkLoadDevice(vkDevice_);

@@ -4,6 +4,15 @@ function(wyrm_unpack_pinned name filename url sha256 archive_root output_variabl
   set(_downloads "${_WYRM_BINARY_DIR}/_downloads/${name}-${sha256}")
   set(_extract_root "${_WYRM_BINARY_DIR}/_deps/${name}-${sha256}")
   set(_archive "${_downloads}/${filename}")
+  set(_stamp "${_WYRM_BINARY_DIR}/_deps/${name}-${sha256}.stamp")
+  set(_stamp_content "${sha256}\n")
+  set(_patch)
+  if(ARGC GREATER 6)
+    set(_patch "${ARGV6}")
+    file(SHA256 "${_patch}" _patch_sha256)
+    string(APPEND _stamp_content "${_patch_sha256}\n")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_patch}")
+  endif()
   file(MAKE_DIRECTORY "${_downloads}")
 
   if(WYRM_SOURCE_CACHE_DIR)
@@ -37,15 +46,35 @@ function(wyrm_unpack_pinned name filename url sha256 archive_root output_variabl
   endif()
 
   set(_source_dir "${_extract_root}/${archive_root}")
-  set(_stamp "${_WYRM_BINARY_DIR}/_deps/${name}-${sha256}.stamp")
-  if(NOT EXISTS "${_stamp}" OR NOT EXISTS "${_source_dir}")
+  set(_extract_needed TRUE)
+  if(EXISTS "${_stamp}" AND EXISTS "${_source_dir}")
+    file(READ "${_stamp}" _previous_stamp_content)
+    if("${_previous_stamp_content}" STREQUAL "${_stamp_content}")
+      set(_extract_needed FALSE)
+    endif()
+  endif()
+  if(_extract_needed)
     file(REMOVE_RECURSE "${_extract_root}")
     file(MAKE_DIRECTORY "${_extract_root}")
     file(ARCHIVE_EXTRACT INPUT "${_archive}" DESTINATION "${_extract_root}")
     if(NOT EXISTS "${_source_dir}")
       message(FATAL_ERROR "Archive ${filename} did not contain expected root ${archive_root}")
     endif()
-    file(WRITE "${_stamp}" "${sha256}\n")
+    if(_patch)
+      find_package(Git REQUIRED)
+      # Blank patch context lines are kept whitespace-clean, so recalculate hunk sizes.
+      execute_process(
+        COMMAND "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${_extract_root}"
+          "${GIT_EXECUTABLE}" apply --recount --ignore-space-change "${_patch}"
+        WORKING_DIRECTORY "${_source_dir}"
+        RESULT_VARIABLE _patch_result
+        OUTPUT_VARIABLE _patch_output
+        ERROR_VARIABLE _patch_error)
+      if(NOT _patch_result EQUAL 0)
+        message(FATAL_ERROR "Could not apply patch ${_patch} to ${filename}:\n${_patch_output}${_patch_error}")
+      endif()
+    endif()
+    file(WRITE "${_stamp}" "${_stamp_content}")
   endif()
 
   set(${output_variable} "${_source_dir}" PARENT_SCOPE)

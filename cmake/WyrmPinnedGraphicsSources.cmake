@@ -4,10 +4,14 @@ include("${CMAKE_CURRENT_LIST_DIR}/WyrmPinnedSources.cmake")
 
 # LVK directly includes these private implementation headers and APIs; keep
 # their revisions paired instead of mixing incompatible system copies.
+# Upstream PR 84 (https://github.com/corporateshark/lightweightvk/pull/84)
+# only guards null-device teardown on newer LVK; this patch also makes 1.4.14
+# constructor and pre-device initialization failures return.
 wyrm_unpack_pinned(lvk "lightweightvk-1.4.14.tar.gz"
   "https://github.com/corporateshark/lightweightvk/archive/refs/tags/1.4.14.tar.gz"
   "a54138acf941a3a3c2b36f911c94723b30beee1630433b2efe982050c1a56013"
-  "lightweightvk-1.4.14" LVK_SOURCE_DIR)
+  "lightweightvk-1.4.14" LVK_SOURCE_DIR
+  "${CMAKE_CURRENT_LIST_DIR}/patches/lvk-1.4.14-pre-device-failures.patch")
 wyrm_unpack_pinned(ldrutils "ldrutils-e30c3e56be2c676f6f81b1973924270ce82797cb.tar.gz"
   "https://github.com/corporateshark/ldrutils/archive/e30c3e56be2c676f6f81b1973924270ce82797cb.tar.gz"
   "ae2ddd5f9a582a512b4b9ca945d6f26e90820d39ad1e6e8545a69b4608d6ed88"

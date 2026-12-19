@@ -30,7 +30,8 @@ class VulkanPresenter final {
   // Presents the current Device color target. Returns false while minimized or when the
   // surface becomes out of date; the caller should continue its event/render loop.
   [[nodiscard]] bool present();
-  // Explicit end-of-run drain for outstanding slot blits and maintenance1 presentation fences.
+  // Waits for outstanding slot blits and maintenance1 presentation fences. The presenter remains
+  // reusable; work submitted afterward is drained by a later call or by destruction.
   // If presentation fences are unavailable, destruction performs the required device-idle wait.
   void drain();
   [[nodiscard]] std::uint64_t presentedFrames() const noexcept;
