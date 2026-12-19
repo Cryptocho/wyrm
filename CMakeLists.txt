@@ -55,9 +55,6 @@ endif()
 if("imgui" IN_LIST _WYRM_MODULES)
   list(APPEND _WYRM_MODULES platform)
 endif()
-if("assets" IN_LIST _WYRM_MODULES)
-  list(APPEND _WYRM_MODULES render3d)
-endif()
 if("platform" IN_LIST _WYRM_MODULES OR "render2d" IN_LIST _WYRM_MODULES OR
    "render3d" IN_LIST _WYRM_MODULES)
   list(APPEND _WYRM_MODULES graphics)
@@ -112,6 +109,13 @@ target_compile_features(wyrm_core PUBLIC cxx_std_20)
 target_include_directories(wyrm_core PUBLIC "$<BUILD_INTERFACE:${_WYRM_SOURCE_DIR}/include>")
 target_link_libraries(wyrm_core PUBLIC glm::glm)
 wyrm_enable_warnings(wyrm_core)
+
+if("assets" IN_LIST _WYRM_MODULES OR "render3d" IN_LIST _WYRM_MODULES)
+  add_library(wyrm_render3d_animation STATIC
+    "${_WYRM_SOURCE_DIR}/src/render3d/animation.cpp")
+  target_link_libraries(wyrm_render3d_animation PUBLIC wyrm::core)
+  wyrm_enable_warnings(wyrm_render3d_animation)
+endif()
 
 if("audio" IN_LIST _WYRM_MODULES)
   include("${_WYRM_SOURCE_DIR}/cmake/Audio.cmake")

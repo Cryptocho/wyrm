@@ -818,6 +818,56 @@ void testOffscreenRoofShadowWithCascades(bool validation) {
   }
 }
 
+void testPerFrameSettings(bool validation) {
+  constexpr core::Extent2D extent{64, 64};
+  graphics::Device device({.extent = extent, .enableValidation = validation});
+  Renderer renderer(device);
+  setSimpleOutput(renderer, ToneMap::Linear);
+  const MeshHandle mesh = renderer.createMesh(quad());
+  const MaterialHandle material = renderer.createMaterial(emissive({0.18f, 0.18f, 0.18f}));
+  Scene scene = blackScene();
+  scene.objects.push_back({mesh, material, glm::translate(glm::mat4(1), {0, 0, -2})});
+
+  const RenderSettings stored = renderer.settings();
+  RenderSettings brighter = stored;
+  brighter.exposureEV = 2.0f;
+  renderer.renderFrame(scene, stored);
+  const graphics::Pixel baseline = pixelAt(device, extent.width / 2, extent.height / 2);
+  renderer.renderFrame(scene, brighter);
+  const graphics::Pixel exposed = pixelAt(device, extent.width / 2, extent.height / 2);
+  renderer.renderFrame(scene);
+  const graphics::Pixel returnedToBaseline = pixelAt(device, extent.width / 2, extent.height / 2);
+  require(exposed.r > baseline.r + 20 && std::abs(returnedToBaseline.r - baseline.r) <= 1,
+          "renderFrame settings must apply to one frame and alternate without leaking");
+  require(renderer.settings().exposureEV == stored.exposureEV,
+          "renderFrame settings must not replace the settings used by default frames");
+
+  scene.lighting.directional.intensity = -1.0f;
+  bool renderRejected = false;
+  try {
+    renderer.renderFrame(scene, brighter);
+  } catch (const std::invalid_argument&) {
+    renderRejected = true;
+  }
+  scene.lighting.directional.intensity = 0.0f;
+  require(renderRejected, "renderFrame must reject an invalid scene when using per-frame settings");
+
+  RenderSettings invalid = brighter;
+  invalid.exposureEV = 17.0f;
+  bool rejected = false;
+  try {
+    renderer.renderFrame(scene, invalid);
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  require(rejected, "renderFrame must reject invalid per-frame settings");
+  renderer.renderFrame(scene);
+  const graphics::Pixel afterRejected = pixelAt(device, extent.width / 2, extent.height / 2);
+  require(renderer.settings().exposureEV == stored.exposureEV &&
+              std::abs(afterRejected.r - baseline.r) <= 1,
+          "rejected per-frame settings must leave stored settings and default rendering unchanged");
+}
+
 void testToneMappingAndPointHalo(bool validation) {
   constexpr core::Extent2D extent{96, 48};
   graphics::Device device({.extent = extent, .enableValidation = validation});
@@ -984,6 +1034,7 @@ void run(const char* outputPath, bool validation) {
   testSkinnedHandednessLighting(validation);
   testCullingShadowsAndDebugLines(validation);
   testOffscreenRoofShadowWithCascades(validation);
+  testPerFrameSettings(validation);
   testToneMappingAndPointHalo(validation);
 #ifdef WYRM_TEST_HAS_RENDER2D
   testRealHudAfterToneMap();

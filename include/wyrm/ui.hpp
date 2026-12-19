@@ -100,6 +100,8 @@ struct TextFieldStyle final {
   float fontSize = 16.0f;
 };
 
+using TextAreaStyle = TextFieldStyle;
+
 struct ImageStyle final {
   Size size{};
   render2d::Color tint{1.0f, 1.0f, 1.0f, 1.0f};
@@ -141,10 +143,13 @@ class Context final {
   // Edits value in place; Enter and KeypadEnter commit, while Escape restores the value
   // from when the field was focused.
   void textField(std::string_view id, std::string& value, TextFieldStyle style = {});
+  // Edits value as plain multiline UTF-8 text; Enter inserts a newline and Escape restores the focused value.
+  void textArea(std::string_view id, std::string& value);
+  void textArea(std::string_view id, std::string& value, TextAreaStyle style);
   void image(std::string_view id, render2d::Texture& texture, ImageStyle style = {});
   void finish();
 
-  // Clipboard access is opt-in and occurs only on Ctrl+V while a text field is focused.
+  // Clipboard access is opt-in and occurs only on Ctrl+V while a text editor is focused.
   void setClipboardReader(std::function<std::string()> reader);
   // Clipboard writes are opt-in and occur only for selected text on Ctrl+C/Ctrl+X.
   void setClipboardWriter(std::function<void(std::string_view)> writer);
@@ -152,7 +157,7 @@ class Context final {
   // Capture remains active from a control press through its release step.
   [[nodiscard]] bool capturesPointer() const noexcept;
   [[nodiscard]] bool capturesKeyboard() const noexcept;
-  // Framebuffer-pixel caret area for platform IME placement; empty without a focused text field.
+  // Framebuffer-pixel caret area for platform IME placement; empty without a focused text editor.
   [[nodiscard]] std::optional<core::TextInputArea> textInputArea() const noexcept;
   [[nodiscard]] Interaction interaction(std::string_view id) const noexcept;
   [[nodiscard]] bool hovered(std::string_view id) const noexcept;

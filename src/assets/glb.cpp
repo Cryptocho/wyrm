@@ -606,7 +606,7 @@ ByteSpan imageBytes(const fastgltf::Asset& asset, const fastgltf::Image& image,
 
 struct ImageKey final {
   std::size_t imageIndex = 0;
-  render3d::ImageColorSpace colorSpace = render3d::ImageColorSpace::Linear;
+  core::ImageColorSpace colorSpace = core::ImageColorSpace::Linear;
   friend bool operator<(const ImageKey& a, const ImageKey& b) {
     return a.imageIndex < b.imageIndex || (a.imageIndex == b.imageIndex && a.colorSpace < b.colorSpace);
   }
@@ -627,7 +627,7 @@ struct Importer final {
   }
 
   std::uint32_t decodeImage(std::size_t imageIndex,
-                            render3d::ImageColorSpace colorSpace,
+                            core::ImageColorSpace colorSpace,
                             std::string_view node) {
     if (imageIndex >= gltf.images.size()) fail(sourcePath, "image", "texture references an image index out of range", node);
     if (imageIndex > kMaxResourceIndex) {
@@ -668,7 +668,7 @@ struct Importer final {
     if (output.images.size() > kMaxResourceIndex) {
       fail(sourcePath, "image", "decoded image count exceeds the 32-bit resource range", node);
     }
-    render3d::ImageData image;
+    core::ImageData image;
     image.width = static_cast<std::uint32_t>(width);
     image.height = static_cast<std::uint32_t>(height);
     const auto pixelBytes = static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4u;
@@ -682,7 +682,7 @@ struct Importer final {
   }
 
   std::uint32_t textureImage(const fastgltf::TextureInfo& info,
-                             render3d::ImageColorSpace colorSpace,
+                             core::ImageColorSpace colorSpace,
                              std::string_view node,
                              std::size_t materialIndex,
                              std::string_view semantic) {
@@ -770,17 +770,17 @@ struct Importer final {
       fail(sourcePath, "material", prefix + " contains non-finite or out-of-range PBR factors", node);
     }
     if (pbr.baseColorTexture) {
-      result.baseColorImage = textureImage(*pbr.baseColorTexture, render3d::ImageColorSpace::SRGB,
+      result.baseColorImage = textureImage(*pbr.baseColorTexture, core::ImageColorSpace::SRGB,
                                            node, *materialIndex, "baseColor");
     }
     if (pbr.metallicRoughnessTexture) {
-      result.metallicRoughnessImage = textureImage(*pbr.metallicRoughnessTexture, render3d::ImageColorSpace::Linear,
+      result.metallicRoughnessImage = textureImage(*pbr.metallicRoughnessTexture, core::ImageColorSpace::Linear,
                                                    node, *materialIndex, "metallicRoughness");
     }
     if (input.normalTexture) {
       result.normalScale = static_cast<float>(input.normalTexture->scale);
       if (!finite(result.normalScale)) fail(sourcePath, "material", prefix + " normal scale is not finite", node);
-      result.normalImage = textureImage(*input.normalTexture, render3d::ImageColorSpace::Linear,
+      result.normalImage = textureImage(*input.normalTexture, core::ImageColorSpace::Linear,
                                         node, *materialIndex, "normal");
     }
     if (input.occlusionTexture) {
@@ -789,11 +789,11 @@ struct Importer final {
           result.occlusionStrength > 1.0f) {
         fail(sourcePath, "material", prefix + " occlusion strength is outside [0,1]", node);
       }
-      result.occlusionImage = textureImage(*input.occlusionTexture, render3d::ImageColorSpace::Linear,
+      result.occlusionImage = textureImage(*input.occlusionTexture, core::ImageColorSpace::Linear,
                                            node, *materialIndex, "occlusion");
     }
     if (input.emissiveTexture) {
-      result.emissiveImage = textureImage(*input.emissiveTexture, render3d::ImageColorSpace::SRGB,
+      result.emissiveImage = textureImage(*input.emissiveTexture, core::ImageColorSpace::SRGB,
                                           node, *materialIndex, "emissive");
     }
     const auto index = static_cast<std::uint32_t>(output.materials.size());
@@ -1341,145 +1341,5 @@ ModelData loadGlb(const std::filesystem::path& path) {
   return importer.finish();
 }
 
-UploadedModel uploadModel(render3d::Renderer& renderer, const ModelData& model) {
-  if (model.nodes.size() != model.skeleton.nodes.size()) {
-    fail(model.source, "upload", "node data and skeleton hierarchy have different lengths");
-  }
-  std::vector<render3d::TextureHandle> textures;
-  textures.reserve(model.images.size());
-  for (const auto& image : model.images) {
-    textures.push_back(renderer.createTexture(image));
-  }
-
-  std::vector<render3d::MaterialHandle> materials;
-  materials.reserve(model.materials.size());
-  const auto textureFor = [&](std::optional<std::uint32_t> imageIndex,
-                              std::string_view stage) -> render3d::TextureHandle {
-    if (!imageIndex) return {};
-    if (*imageIndex >= textures.size()) {
-      fail(model.source, "upload", std::string(stage) + " image index is out of range");
-    }
-    return textures[*imageIndex];
-  };
-  for (const auto& material : model.materials) {
-    render3d::MaterialDesc desc;
-    desc.baseColor = material.baseColor;
-    desc.metallic = material.metallic;
-    desc.roughness = material.roughness;
-    desc.emissive = material.emissive;
-    desc.normalScale = material.normalScale;
-    desc.occlusionStrength = material.occlusionStrength;
-    desc.emissiveStrength = material.emissiveStrength;
-    desc.alphaMode = material.alphaMode;
-    desc.alphaCutoff = material.alphaCutoff;
-    desc.doubleSided = material.doubleSided;
-    desc.baseColorTexture = textureFor(material.baseColorImage, "base-color");
-    desc.metallicRoughnessTexture = textureFor(material.metallicRoughnessImage, "metallic-roughness");
-    desc.normalTexture = textureFor(material.normalImage, "normal");
-    desc.emissiveTexture = textureFor(material.emissiveImage, "emissive");
-    desc.occlusionTexture = textureFor(material.occlusionImage, "occlusion");
-    materials.push_back(renderer.createMaterial(desc));
-  }
-
-  std::vector<render3d::MeshHandle> meshes;
-  meshes.reserve(model.primitives.size());
-  for (const auto& primitive : model.primitives) {
-    meshes.push_back(renderer.createMesh(primitive.mesh));
-  }
-
-  UploadedModel uploaded;
-  uploaded.skeleton = model.skeleton;
-  uploaded.animations = model.animations;
-  uploaded.nodeNames.reserve(model.nodes.size());
-  for (const auto& node : model.nodes) uploaded.nodeNames.push_back(node.name);
-  uploaded.materialNames.reserve(model.materials.size());
-  for (const auto& material : model.materials) uploaded.materialNames.push_back(material.name);
-  render3d::AnimationClip rest;
-  auto restPose = render3d::sampleAnimation(uploaded.skeleton, rest, 0.0f, false);
-  std::vector<std::vector<std::uint32_t>> children(uploaded.skeleton.nodes.size());
-  for (std::size_t node = 0; node < uploaded.skeleton.nodes.size(); ++node) {
-    const auto parent = uploaded.skeleton.nodes[node].parent;
-    if (parent < -1 || (parent >= 0 &&
-        static_cast<std::size_t>(parent) >= uploaded.skeleton.nodes.size())) {
-      fail(model.source, "upload", "skeleton parent index is out of range", model.nodes[node].name);
-    }
-    if (parent >= 0) children[static_cast<std::size_t>(parent)].push_back(static_cast<std::uint32_t>(node));
-  }
-
-  std::vector<std::uint8_t> state(model.nodes.size(), 0u);
-  const auto appendNode = [&](const auto& self, std::size_t node) -> void {
-    if (node >= model.nodes.size()) fail(model.source, "upload", "scene root index is out of range");
-    if (state[node] != 0u) {
-      fail(model.source, "upload", "scene node appears more than once or hierarchy contains a cycle",
-           model.nodes[node].name);
-    }
-    state[node] = 1u;
-    for (const auto& instance : model.nodes[node].primitives) {
-      if (instance.primitive >= meshes.size()) {
-        fail(model.source, "upload", "node primitive index is out of range", model.nodes[node].name);
-      }
-      const auto& primitive = model.primitives[instance.primitive];
-      if (primitive.material >= materials.size()) {
-        fail(model.source, "upload", "primitive material index is out of range", model.nodes[node].name);
-      }
-      render3d::SceneObject object;
-      object.mesh = meshes[instance.primitive];
-      object.material = materials[primitive.material];
-      object.transform = restPose.nodeWorldMatrices[node];
-      object.name = model.nodes[node].name;
-      ObjectBinding binding;
-      binding.node = static_cast<std::uint32_t>(node);
-      binding.skin = instance.skin;
-      binding.material = primitive.material;
-      if (binding.skin != kNoIndex) {
-        object.joints = render3d::jointPalette(uploaded.skeleton, restPose, binding.skin, binding.node);
-      }
-      uploaded.objects.push_back(std::move(object));
-      uploaded.bindings.push_back(binding);
-    }
-    for (const auto child : children[node]) self(self, child);
-    state[node] = 2u;
-  };
-  for (const auto root : model.sceneRoots) {
-    if (root >= model.nodes.size()) fail(model.source, "upload", "scene root node index is out of range");
-    if (uploaded.skeleton.nodes[root].parent >= 0) {
-      fail(model.source, "upload", "scene root node has a parent", model.nodes[root].name);
-    }
-    appendNode(appendNode, root);
-  }
-  uploaded.restNodeWorldMatrices = std::move(restPose.nodeWorldMatrices);
-  return uploaded;
-}
-
-void applyPose(UploadedModel& model, const render3d::SkeletonPose& pose,
-               const glm::mat4& actorWorld) {
-  if (model.objects.size() != model.bindings.size()) {
-    throw std::invalid_argument("uploaded model object bindings do not match its objects");
-  }
-  if (pose.nodeWorldMatrices.size() != model.skeleton.nodes.size() ||
-      pose.localTransforms.size() != model.skeleton.nodes.size()) {
-    throw std::invalid_argument("animation pose does not match uploaded model hierarchy");
-  }
-  for (std::size_t i = 0; i < model.objects.size(); ++i) {
-    const auto& binding = model.bindings[i];
-    model.objects[i].transform = render3d::meshWorldMatrix(pose, binding.node, actorWorld);
-    if (binding.skin == kNoIndex) {
-      model.objects[i].joints.clear();
-    } else {
-      model.objects[i].joints = render3d::jointPalette(model.skeleton, pose,
-                                                       binding.skin, binding.node);
-    }
-  }
-}
-
-void applyAnimation(UploadedModel& model, std::size_t animationIndex,
-                    float playPosition, bool loop, const glm::mat4& actorWorld) {
-  if (animationIndex >= model.animations.size()) {
-    throw std::out_of_range("animation index is outside uploaded model clips");
-  }
-  const auto pose = render3d::sampleAnimation(model.skeleton, model.animations[animationIndex],
-                                               playPosition, loop);
-  applyPose(model, pose, actorWorld);
-}
 
 }  // namespace wyrm::assets

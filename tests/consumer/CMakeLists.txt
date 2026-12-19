@@ -4,7 +4,7 @@ project(WyrmExternalConsumer LANGUAGES CXX)
 # This project is intentionally configured as an independent top-level consumer.
 # It builds Wyrm's existing public targets via add_subdirectory; it does not
 # include Wyrm's examples, test support, or private source directories.
-set(WYRM_MODULES assets render2d ui)
+set(WYRM_MODULES assets render3d render2d ui)
 
 add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../.." "${CMAKE_CURRENT_BINARY_DIR}/wyrm")
 

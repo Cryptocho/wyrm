@@ -24,9 +24,9 @@ if(NOT DEFINED WYRM_MODULES AND NOT DEFINED WYRM_EXAMPLES)
   endif()
 endif()
 
-# Keep the legacy asset opt-in and examples opt-out usable with modern presets.
+# Keep the legacy asset opt-in's previous GPU-upload support usable with modern presets.
 if(WYRM_BUILD_ASSETS)
-  list(APPEND _WYRM_REQUESTED_MODULES assets)
+  list(APPEND _WYRM_REQUESTED_MODULES assets render3d)
 endif()
 if(DEFINED WYRM_BUILD_EXAMPLES AND NOT WYRM_BUILD_EXAMPLES)
   set(_WYRM_DISABLE_EXAMPLES ON)

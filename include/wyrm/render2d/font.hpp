@@ -1,5 +1,7 @@
 #pragma once
 
+#include <wyrm/core/image.hpp>
+
 #include <filesystem>
 #include <memory>
 #include <string_view>
@@ -12,8 +14,14 @@ class Device;
 
 namespace wyrm::render2d {
 
-struct Color;
 class SpriteBatch;
+
+struct Color final {
+  float r = 1.0f;
+  float g = 1.0f;
+  float b = 1.0f;
+  float a = 1.0f;
+};
 
 class Font final {
  public:
@@ -36,6 +44,12 @@ class Font final {
   [[nodiscard]] glm::vec2 measureText(std::string_view utf8, float scale = 1.0f) const;
   [[nodiscard]] float lineHeight() const noexcept;
   [[nodiscard]] bool hasGlyph(char32_t codepoint) const noexcept;
+
+  // Draws shaped text directly into tightly packed, top-to-bottom straight-alpha RGBA8 pixels.
+  // Glyphs outside the image are clipped; tint blending uses stored RGBA8 values without
+  // color-space conversion or GPU texture uploads.
+  void drawText(core::ImageData& image, std::string_view utf8, glm::vec2 position,
+                Color tint = {}, float scale = 1.0f);
 
   // Appends a fallback face. Faces are tried in insertion order per Unicode
   // cluster, at this font's pixel height, for both measurement and drawing.

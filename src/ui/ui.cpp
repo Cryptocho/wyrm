@@ -4,6 +4,7 @@
 #include <wyrm/ui.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -189,6 +190,89 @@ void appendSingleLine(std::string& destination, std::string_view text) {
   }
 }
 
+void appendMultiline(std::string& destination, std::string_view text) {
+  for (std::size_t offset = 0; offset < text.size();) {
+    std::size_t next = offset;
+    const std::uint32_t codepoint = decodeUtf8(text, offset, next);
+    if (next <= offset) {
+      ++offset;
+      continue;
+    }
+    if (codepoint == '\r') {
+      destination.push_back('\n');
+      if (next < text.size() && text[next] == '\n') {
+        ++next;
+      }
+    } else if (codepoint == '\n' || codepoint == '\t' ||
+               (codepoint >= 0x20 && codepoint != 0x7f && codepoint != 0x85 &&
+                codepoint != 0x2028 && codepoint != 0x2029)) {
+      destination.append(text.substr(offset, next - offset));
+    }
+    offset = next;
+  }
+}
+
+std::string normalizeLineEndings(std::string_view text) {
+  std::string normalized;
+  normalized.reserve(text.size());
+  for (std::size_t index = 0; index < text.size(); ++index) {
+    if (text[index] == '\r') {
+      normalized.push_back('\n');
+      if (index + 1 < text.size() && text[index + 1] == '\n') {
+        ++index;
+      }
+    } else {
+      normalized.push_back(text[index]);
+    }
+  }
+  return normalized;
+}
+
+std::size_t lineStart(std::string_view text, std::size_t offset) noexcept {
+  const std::size_t target = std::min(offset, text.size());
+  const std::size_t newline = target > 0 ? text.rfind('\n', target - (target < text.size() && text[target] == '\n' ? 1 : 0))
+                                         : std::string_view::npos;
+  return newline == std::string_view::npos ? 0 : newline + 1;
+}
+
+std::size_t lineEnd(std::string_view text, std::size_t offset) noexcept {
+  const std::size_t newline = text.find('\n', std::min(offset, text.size()));
+  return newline == std::string_view::npos ? text.size() : newline;
+}
+
+std::size_t lineColumn(std::string_view text, std::size_t offset) noexcept {
+  const std::size_t start = lineStart(text, offset);
+  std::size_t column = 0;
+  for (std::size_t cursor = start; cursor < std::min(offset, text.size());) {
+    cursor = nextUtf8Boundary(text, cursor);
+    ++column;
+  }
+  return column;
+}
+
+std::size_t linePosition(std::string_view text, std::size_t start, std::size_t column) noexcept {
+  const std::size_t end = lineEnd(text, start);
+  std::size_t cursor = lineStart(text, start);
+  while (column > 0 && cursor < end) {
+    cursor = nextUtf8Boundary(text, cursor);
+    --column;
+  }
+  return cursor;
+}
+
+std::size_t previousLineStart(std::string_view text, std::size_t offset) noexcept {
+  const std::size_t currentStart = lineStart(text, offset);
+  if (currentStart == 0) {
+    return 0;
+  }
+  return lineStart(text, currentStart - 1);
+}
+
+std::size_t nextLineStart(std::string_view text, std::size_t offset) noexcept {
+  const std::size_t currentEnd = lineEnd(text, offset);
+  return currentEnd < text.size() ? currentEnd + 1 : currentEnd;
+}
+
 bool isClosingPunctuation(std::uint32_t codepoint) noexcept {
   constexpr std::u32string_view punctuation = U"、。〉》」』】〕〗〙〛，．！？）］｝｡｣”’";
   return punctuation.find(static_cast<char32_t>(codepoint)) != std::u32string_view::npos;
@@ -337,7 +421,7 @@ std::string wrapAtGlyphs(std::string_view text, float maxWidth, float scale, con
 }  // namespace
 
 struct Context::Impl final {
-  enum class Kind { Root, Panel, Text, Button, TextField, Image };
+  enum class Kind { Root, Panel, Text, Button, TextField, TextArea, Image };
 
   struct Node final {
     explicit Node(Kind nodeKind, std::string nodeId) : kind(nodeKind), id(std::move(nodeId)) {}
@@ -355,6 +439,8 @@ struct Context::Impl final {
     std::size_t displayCompositionStart = 0;
     std::size_t displaySelectionStart = 0;
     std::size_t displaySelectionEnd = 0;
+    float textOriginX = 0.0f;
+    float textOriginY = 0.0f;
     PanelStyle panelStyle{};
     TextStyle textStyle{};
     ButtonStyle buttonStyle{};
@@ -394,6 +480,31 @@ struct Context::Impl final {
     bool shiftRight = false;
     bool shiftHome = false;
     bool shiftEnd = false;
+    bool up = false;
+    bool down = false;
+    bool pageUp = false;
+    bool pageDown = false;
+    bool shiftUp = false;
+    bool shiftDown = false;
+    bool shiftPageUp = false;
+    bool shiftPageDown = false;
+    bool controlLeft = false;
+    bool controlRight = false;
+    bool controlShiftLeft = false;
+    bool controlShiftRight = false;
+    bool controlHome = false;
+    bool controlEnd = false;
+    bool controlShiftHome = false;
+    bool controlShiftEnd = false;
+    bool undo = false;
+    bool redo = false;
+  };
+
+  struct EditSnapshot final {
+    std::string text;
+    std::size_t caret = 0;
+    std::size_t anchor = 0;
+    std::size_t preferredColumn = std::numeric_limits<std::size_t>::max();
   };
 
   struct EditState final {
@@ -403,6 +514,10 @@ struct Context::Impl final {
     std::size_t anchor = 0;
     std::size_t displayStart = 0;
     std::size_t displayEnd = 0;
+    std::size_t preferredColumn = std::numeric_limits<std::size_t>::max();
+    float viewportHeight = 0.0f;
+    std::vector<EditSnapshot> undo;
+    std::vector<EditSnapshot> redo;
   };
 
   explicit Impl(render2d::Font& loadedFont) : font(loadedFont) {
@@ -528,6 +643,10 @@ struct Context::Impl final {
         layout = clayLayout(node.textFieldStyle.size, node.textFieldStyle.padding, 0.0f, Direction::Column,
                             Align::Start, Align::Center);
         break;
+      case Kind::TextArea:
+        layout = clayLayout(node.textFieldStyle.size, node.textFieldStyle.padding, 0.0f, Direction::Column,
+                            Align::Start, Align::Start);
+        break;
       case Kind::Image: {
         Size imageSize = node.imageStyle.size;
         const auto extent = node.texture->extent();
@@ -579,6 +698,69 @@ struct Context::Impl final {
                            pixels(style.borderWidth.top), pixels(style.borderWidth.bottom), 0}};
         break;
       }
+      case Kind::TextArea: {
+        const auto& style = node.textFieldStyle;
+        element.backgroundColor = clayColor(style.background);
+        if (element.backgroundColor.a <= 0.0f) {
+          element.backgroundColor.a = 1.0f;
+        }
+        element.userData = &node;
+        element.border = {clayColor(style.borderColor),
+                          {pixels(style.borderWidth.left), pixels(style.borderWidth.right),
+                           pixels(style.borderWidth.top), pixels(style.borderWidth.bottom), 0}};
+        const Clay_ElementData priorBounds = Clay_GetElementData(element.id);
+        const float scale =
+            static_cast<float>(pixels(std::max(style.fontSize, 1.0f))) / std::max(font.lineHeight(), 1.0f);
+        const float lineHeight = std::max(font.lineHeight() * scale, 1.0f);
+        const float availableWidth =
+            priorBounds.found
+                ? std::max(priorBounds.boundingBox.width - style.padding.left - style.padding.right, 0.0f)
+                : style.size.width.sizing == Sizing::Fixed
+                      ? std::max(style.size.width.value - style.padding.left - style.padding.right, 0.0f)
+                      : 0.0f;
+        const float availableHeight =
+            priorBounds.found
+                ? std::max(priorBounds.boundingBox.height - style.padding.top - style.padding.bottom, 0.0f)
+                : style.size.height.sizing == Sizing::Fixed
+                      ? std::max(style.size.height.value - style.padding.top - style.padding.bottom, 0.0f)
+                      : 0.0f;
+        std::string preeditLayoutText;
+        std::string_view layoutText = node.text;
+        if (node.id == focusedFieldId && !node.preeditText.empty()) {
+          const std::size_t selectionStart = std::min(edit.caret, edit.anchor);
+          const std::size_t selectionEnd = std::max(edit.caret, edit.anchor);
+          preeditLayoutText.assign(node.text.data(), selectionStart);
+          preeditLayoutText += node.preeditText;
+          preeditLayoutText.append(node.text.data() + selectionEnd, node.text.size() - selectionEnd);
+          layoutText = preeditLayoutText;
+        }
+        float maximumLineWidth = 0.0f;
+        std::size_t lineCount = 0;
+        std::size_t lineBegin = 0;
+        while (lineBegin <= layoutText.size()) {
+          const std::size_t newline = layoutText.find('\n', lineBegin);
+          const std::size_t lineEndValue = newline == std::string_view::npos ? layoutText.size() : newline;
+          maximumLineWidth =
+              std::max(maximumLineWidth,
+                       font.measureText(layoutText.substr(lineBegin, lineEndValue - lineBegin), scale)
+                               .x);
+          ++lineCount;
+          if (newline == std::string_view::npos) {
+            break;
+          }
+          lineBegin = newline + 1;
+        }
+        const bool hasWidth = priorBounds.found || style.size.width.sizing == Sizing::Fixed;
+        const bool hasHeight = priorBounds.found || style.size.height.sizing == Sizing::Fixed;
+        const bool scrollX = hasWidth ? std::ceil(maximumLineWidth + 1.0f) > availableWidth : true;
+        const bool scrollY =
+            hasHeight ? static_cast<float>(lineCount) * lineHeight > availableHeight : true;
+        PanelStyle scrolling;
+        scrolling.scrollX = scrollX;
+        scrolling.scrollY = scrollY;
+        element.clip = {scrollX, scrollY, scrollOffset(element.id, scrolling)};
+        break;
+      }
       case Kind::Image:
         element.image.imageData = node.texture;
         element.backgroundColor = clayColor(node.imageStyle.tint);
@@ -616,12 +798,13 @@ struct Context::Impl final {
   void gatherNodes(Node& node, std::vector<std::pair<Node*, float>>& nodes, float ancestorWidth) {
     float childWidth = ancestorWidth;
     if (node.kind == Kind::Root || node.kind == Kind::Panel || node.kind == Kind::Button ||
-        node.kind == Kind::TextField) {
+        node.kind == Kind::TextField || node.kind == Kind::TextArea) {
       const Clay_ElementData data = Clay_GetElementData(node.clayId);
       if (data.found) {
-        const Insets padding = node.kind == Kind::Button      ? node.buttonStyle.padding
-                               : node.kind == Kind::TextField ? node.textFieldStyle.padding
-                                                             : node.panelStyle.padding;
+        const Insets padding = node.kind == Kind::Button ? node.buttonStyle.padding
+                               : node.kind == Kind::TextField || node.kind == Kind::TextArea
+                                   ? node.textFieldStyle.padding
+                                   : node.panelStyle.padding;
         childWidth = std::min(childWidth, std::max(data.boundingBox.width - padding.left - padding.right, 0.0f));
       }
     }
@@ -635,10 +818,11 @@ struct Context::Impl final {
 
   void gatherResults(Node& node) {
     const Clay_ElementData data =
-        node.kind == Kind::TextField || (node.kind != Kind::Text && node.kind != Kind::Root && node.hasPublicId)
+        (node.kind == Kind::TextField || node.kind == Kind::TextArea) ||
+                (node.kind != Kind::Text && node.kind != Kind::Root && node.hasPublicId)
             ? Clay_GetElementData(node.clayId)
             : Clay_ElementData{};
-    if (node.kind == Kind::TextField && data.found) {
+    if ((node.kind == Kind::TextField || node.kind == Kind::TextArea) && data.found) {
       node.clipRect = {data.boundingBox.x, data.boundingBox.y, data.boundingBox.width, data.boundingBox.height};
     }
     if (node.kind != Kind::Text && node.kind != Kind::Root && node.hasPublicId) {
@@ -658,13 +842,61 @@ struct Context::Impl final {
     }
   }
 
+  void configureTextAreaLine(Node& editor, Node& line, std::string_view text) {
+    line.text.assign(text);
+    line.clipOwner = &editor;
+    const float fontSize = static_cast<float>(pixels(std::max(editor.textFieldStyle.fontSize, 1.0f)));
+    const float scale = fontSize / std::max(font.lineHeight(), 1.0f);
+    const float width = std::ceil(std::max(font.measureText(text, scale).x + 1.0f, 1.0f));
+    line.textStyle.size = {Axis::fixed(width), Axis::fixed(fontSize)};
+    line.textStyle.color = editor.textFieldStyle.textColor;
+    line.textStyle.fontSize = editor.textFieldStyle.fontSize;
+    line.textStyle.wrap = false;
+  }
+
+  void setTextAreaLines(Node& editor, std::string_view text, bool& changed) {
+    std::size_t lineIndex = 0;
+    std::size_t lineBegin = 0;
+    while (lineBegin <= text.size()) {
+      const std::size_t newline = text.find('\n', lineBegin);
+      const std::size_t lineEndValue = newline == std::string_view::npos ? text.size() : newline;
+      if (lineIndex == editor.children.size()) {
+        append(editor, Kind::Text, {});
+        changed = true;
+      }
+      Node& line = *editor.children[lineIndex];
+      const std::string_view contents = text.substr(lineBegin, lineEndValue - lineBegin);
+      const float priorWidth = line.textStyle.size.width.value;
+      const float priorHeight = line.textStyle.size.height.value;
+      const bool priorFit = line.textStyle.size.width.sizing != Sizing::Fixed;
+      if (line.text != contents || priorFit) {
+        changed = true;
+      }
+      configureTextAreaLine(editor, line, contents);
+      if (line.textStyle.size.width.value != priorWidth || line.textStyle.size.height.value != priorHeight) {
+        changed = true;
+      }
+      ++lineIndex;
+      if (newline == std::string_view::npos) {
+        break;
+      }
+      lineBegin = newline + 1;
+    }
+    if (editor.children.size() > lineIndex) {
+      editor.children.resize(lineIndex);
+      changed = true;
+    }
+  }
+
   bool updateTextFieldDisplays() {
     bool changed = false;
     for (const auto& result : results) {
       Node* const node = result.node;
-      if (node == nullptr || node->kind != Kind::TextField || node->children.empty()) {
+      if (node == nullptr ||
+          (node->kind != Kind::TextField && node->kind != Kind::TextArea) || node->children.empty()) {
         continue;
       }
+      const bool multiline = node->kind == Kind::TextArea;
       const bool focused = node->id == focusedFieldId;
       std::string visible = node->text;
       const std::size_t priorDisplayStart = node->displayStart;
@@ -689,7 +921,7 @@ struct Context::Impl final {
         std::size_t start = utf8BoundaryAtOrBefore(node->displayText, std::min(priorDisplayStart, insertion));
         std::size_t end = node->displayText.size();
         const Clay_ElementData fieldData = Clay_GetElementData(node->clayId);
-        if (node->textFieldStyle.size.width.sizing != Sizing::Fit && fieldData.found) {
+        if (!multiline && node->textFieldStyle.size.width.sizing != Sizing::Fit && fieldData.found) {
           const float availableWidth = std::max(
               fieldData.boundingBox.width - node->textFieldStyle.padding.left - node->textFieldStyle.padding.right,
               0.0f);
@@ -766,7 +998,9 @@ struct Context::Impl final {
         node->preeditCaret = 0;
         node->displayText = node->text;
       }
-      if (node->children.front()->text != visible) {
+      if (multiline) {
+        setTextAreaLines(*node, visible, changed);
+      } else if (node->children.front()->text != visible) {
         node->children.front()->text = std::move(visible);
         changed = true;
       }
@@ -776,6 +1010,382 @@ struct Context::Impl final {
       }
     }
     return changed;
+  }
+
+  bool scrollTextAreaCaretIntoView() {
+    for (const auto& result : results) {
+      Node* const node = result.node;
+      if (node == nullptr || node->kind != Kind::TextArea || node->id != focusedFieldId ||
+          node->children.empty()) {
+        continue;
+      }
+      const Clay_ElementData fieldData = Clay_GetElementData(node->clayId);
+      const Clay_ElementData textData = Clay_GetElementData(node->children.front()->clayId);
+      const Clay_ScrollContainerData scrollData = Clay_GetScrollContainerData(node->clayId);
+      if (!fieldData.found || !textData.found || scrollData.scrollPosition == nullptr) {
+        return false;
+      }
+      const float fontSize = static_cast<float>(pixels(std::max(node->textFieldStyle.fontSize, 1.0f)));
+      const float scale = fontSize / std::max(font.lineHeight(), 1.0f);
+      const float lineHeight = font.lineHeight() * scale;
+      const std::size_t caret = std::min(node->displayCaret, node->displayText.size());
+      const std::size_t start = lineStart(node->displayText, caret);
+      const std::string_view line(node->displayText.data() + start, caret - start);
+      std::size_t row = 0;
+      for (std::size_t offset = 0; offset < start; ++offset) {
+        row += node->displayText[offset] == '\n' ? 1 : 0;
+      }
+      const float caretX = textData.boundingBox.x + font.measureText(line, scale).x;
+      const float caretY = textData.boundingBox.y + static_cast<float>(row) * lineHeight;
+      const float left = fieldData.boundingBox.x + node->textFieldStyle.padding.left;
+      const float top = fieldData.boundingBox.y + node->textFieldStyle.padding.top;
+      const float right = fieldData.boundingBox.x + fieldData.boundingBox.width - node->textFieldStyle.padding.right;
+      const float bottom = fieldData.boundingBox.y + fieldData.boundingBox.height - node->textFieldStyle.padding.bottom;
+      float x = scrollData.scrollPosition->x;
+      float y = scrollData.scrollPosition->y;
+      if (caretX < left) {
+        x += left - caretX;
+      } else if (caretX + 1.0f > right) {
+        x -= caretX + 1.0f - right;
+      }
+      if (caretY < top) {
+        y += top - caretY;
+      } else if (caretY + lineHeight > bottom) {
+        y -= caretY + lineHeight - bottom;
+      }
+      if (std::abs(x - scrollData.scrollPosition->x) > 0.01f ||
+          std::abs(y - scrollData.scrollPosition->y) > 0.01f) {
+        scrollData.scrollPosition->x = x;
+        scrollData.scrollPosition->y = y;
+        return true;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  void drawTextAreaDecorations(render2d::SpriteBatch& batch, const Node& node, float scale) const {
+    const float lineHeight = font.lineHeight() * scale;
+    if (lineHeight <= 0.0f) {
+      return;
+    }
+    batch.pushClipRect(node.clipRect);
+    const std::size_t selectionStart = std::min(node.displaySelectionStart, node.displayText.size());
+    const std::size_t selectionEnd = std::min(node.displaySelectionEnd, node.displayText.size());
+    if (selectionStart < selectionEnd) {
+      std::size_t lineBegin = 0;
+      while (lineBegin <= node.displayText.size()) {
+        const std::size_t lineEndOffset = node.displayText.find('\n', lineBegin);
+        const std::size_t lineEndValue =
+            lineEndOffset == std::string::npos ? node.displayText.size() : lineEndOffset;
+        const std::size_t selectedStart = std::max(selectionStart, lineBegin);
+        const std::size_t selectedEnd = std::min(selectionEnd, lineEndValue);
+        const std::size_t row = static_cast<std::size_t>(
+            std::count(node.displayText.begin(), node.displayText.begin() + static_cast<std::ptrdiff_t>(lineBegin), '\n'));
+        const std::string_view line(node.displayText.data() + lineBegin, lineEndValue - lineBegin);
+        const bool selectsNewline =
+            lineEndOffset != std::string::npos && selectionStart <= lineEndValue && selectionEnd > lineEndValue;
+        if (selectedStart < selectedEnd || selectsNewline) {
+          const float beforeWidth =
+              font.measureText(line.substr(0, selectedStart - lineBegin), scale).x;
+          float selectedWidth = font.measureText(line.substr(selectedStart - lineBegin, selectedEnd - selectedStart),
+                                                 scale)
+                                    .x;
+          if (selectsNewline) {
+            selectedWidth += std::max(font.measureText(" ", scale).x, 2.0f);
+          }
+          if (selectedWidth > 0.0f) {
+            batch.drawRect({node.textOriginX + beforeWidth, node.textOriginY + static_cast<float>(row) * lineHeight,
+                            selectedWidth, lineHeight},
+                           {0.24f, 0.43f, 0.72f, 0.72f});
+          }
+        }
+        if (lineEndOffset == std::string::npos) {
+          break;
+        }
+        lineBegin = lineEndOffset + 1;
+      }
+    }
+    batch.popClipRect();
+  }
+
+  void declareEditor(std::string_view id, std::string& value, TextFieldStyle style, Kind kind) {
+    if (panelStack.empty()) {
+      throw std::logic_error(kind == Kind::TextArea ? "ui::Context::begin must precede textArea"
+                                                    : "ui::Context::begin must precede textField");
+    }
+    Node& node = append(*panelStack.back(), kind, id);
+    node.textFieldStyle = style;
+    node.text = kind == Kind::TextArea ? normalizeLineEndings(value) : value;
+    node.displayStart = 0;
+    node.displayEnd = node.text.size();
+
+    if (node.hasPublicId && focusedFieldId == node.id) {
+      focusedFieldDeclared = true;
+      keyboardCaptureThisStep = true;
+      auto& currentEdit = edit;
+      if (currentEdit.lastValue != value) {
+        currentEdit.caret = value.size();
+        currentEdit.anchor = currentEdit.caret;
+        currentEdit.displayStart = 0;
+        currentEdit.displayEnd = value.size();
+        currentEdit.preferredColumn = std::numeric_limits<std::size_t>::max();
+        currentEdit.undo.clear();
+        currentEdit.redo.clear();
+        currentEdit.lastValue = node.text;
+      }
+      const std::size_t caretBeforeEdits = currentEdit.caret;
+      const std::size_t anchorBeforeEdits = currentEdit.anchor;
+      const std::size_t preferredColumnBeforeEdits = currentEdit.preferredColumn;
+      currentEdit.caret = utf8BoundaryAtOrBefore(node.text, currentEdit.caret);
+      currentEdit.anchor = utf8BoundaryAtOrBefore(node.text, currentEdit.anchor);
+      node.preeditText = preeditText;
+      node.preeditCaret = utf8BoundaryAtOrBefore(node.preeditText, preeditCaret);
+      node.displayStart = std::min(currentEdit.displayStart, node.text.size());
+      node.displayEnd = std::min(std::max(currentEdit.displayEnd, node.displayStart), node.text.size());
+      const auto& keys = editInput;
+      if (keys.escape && !suppressCompositionKeys) {
+        node.text = currentEdit.originalValue;
+        currentEdit.caret = node.text.size();
+        currentEdit.anchor = currentEdit.caret;
+        currentEdit.lastValue.clear();
+        currentEdit.undo.clear();
+        currentEdit.redo.clear();
+        focusedFieldId.clear();
+        currentEdit.originalValue.clear();
+      } else {
+        const std::string_view valueBeforeEdits = currentEdit.lastValue;
+        bool historyAction = false;
+        if (!suppressCompositionKeys && keys.undo && !currentEdit.undo.empty()) {
+          currentEdit.redo.push_back(
+              {node.text, currentEdit.caret, currentEdit.anchor, currentEdit.preferredColumn});
+          EditSnapshot previous = std::move(currentEdit.undo.back());
+          currentEdit.undo.pop_back();
+          node.text = std::move(previous.text);
+          currentEdit.caret = previous.caret;
+          currentEdit.anchor = previous.anchor;
+          currentEdit.preferredColumn = previous.preferredColumn;
+          historyAction = true;
+        } else if (!suppressCompositionKeys && keys.redo && !currentEdit.redo.empty()) {
+          currentEdit.undo.push_back(
+              {node.text, currentEdit.caret, currentEdit.anchor, currentEdit.preferredColumn});
+          EditSnapshot next = std::move(currentEdit.redo.back());
+          currentEdit.redo.pop_back();
+          node.text = std::move(next.text);
+          currentEdit.caret = next.caret;
+          currentEdit.anchor = next.anchor;
+          currentEdit.preferredColumn = next.preferredColumn;
+          historyAction = true;
+        }
+
+        const auto selectionRange = [&]() {
+          return std::pair{std::min(currentEdit.caret, currentEdit.anchor),
+                           std::max(currentEdit.caret, currentEdit.anchor)};
+        };
+        const auto eraseSelection = [&]() {
+          const auto [start, end] = selectionRange();
+          if (start == end) {
+            return false;
+          }
+          node.text.erase(start, end - start);
+          currentEdit.caret = start;
+          currentEdit.anchor = start;
+          currentEdit.preferredColumn = std::numeric_limits<std::size_t>::max();
+          return true;
+        };
+        const auto insertText = [&](std::string_view text) {
+          std::string filtered;
+          if (kind == Kind::TextArea) {
+            appendMultiline(filtered, text);
+          } else {
+            appendSingleLine(filtered, text);
+          }
+          if (filtered.empty()) {
+            return;
+          }
+          eraseSelection();
+          node.text.insert(currentEdit.caret, filtered);
+          currentEdit.caret += filtered.size();
+          currentEdit.anchor = currentEdit.caret;
+          currentEdit.preferredColumn = std::numeric_limits<std::size_t>::max();
+        };
+        const auto moveCaret = [&](std::size_t position, bool shift) {
+          currentEdit.caret = utf8BoundaryAtOrBefore(node.text, position);
+          if (!shift) {
+            currentEdit.anchor = currentEdit.caret;
+          }
+        };
+
+        if (!suppressCompositionKeys) {
+          if (keys.selectAll) {
+            currentEdit.anchor = 0;
+            currentEdit.caret = node.text.size();
+          }
+          if (keys.copy || keys.cut) {
+            const auto [start, end] = selectionRange();
+            if (start < end && clipboardWriter) {
+              clipboardWriter(std::string_view(node.text).substr(start, end - start));
+              if (keys.cut) {
+                eraseSelection();
+              }
+            }
+          }
+
+          const bool shiftLeft = keys.shiftLeft || keys.controlShiftLeft;
+          const bool shiftRight = keys.shiftRight || keys.controlShiftRight;
+          if (keys.left) {
+            const bool hasSelection = currentEdit.caret != currentEdit.anchor;
+            std::size_t next = currentEdit.caret;
+            if (!shiftLeft && hasSelection) {
+              next = std::min(currentEdit.caret, currentEdit.anchor);
+            } else if (keys.controlLeft || keys.controlShiftLeft) {
+              while (next > 0 && std::isspace(static_cast<unsigned char>(node.text[next - 1]))) {
+                next = previousUtf8Boundary(node.text, next);
+              }
+              while (next > 0 && !std::isspace(static_cast<unsigned char>(node.text[next - 1]))) {
+                next = previousUtf8Boundary(node.text, next);
+              }
+            } else {
+              next = previousUtf8Boundary(node.text, next);
+            }
+            moveCaret(next, shiftLeft);
+            currentEdit.preferredColumn = std::numeric_limits<std::size_t>::max();
+          } else if (keys.right) {
+            const bool hasSelection = currentEdit.caret != currentEdit.anchor;
+            std::size_t next = currentEdit.caret;
+            if (!shiftRight && hasSelection) {
+              next = std::max(currentEdit.caret, currentEdit.anchor);
+            } else if (keys.controlRight || keys.controlShiftRight) {
+              while (next < node.text.size() &&
+                     std::isspace(static_cast<unsigned char>(node.text[next]))) {
+                next = nextUtf8Boundary(node.text, next);
+              }
+              while (next < node.text.size() &&
+                     !std::isspace(static_cast<unsigned char>(node.text[next]))) {
+                next = nextUtf8Boundary(node.text, next);
+              }
+            } else {
+              next = nextUtf8Boundary(node.text, next);
+            }
+            moveCaret(next, shiftRight);
+            currentEdit.preferredColumn = std::numeric_limits<std::size_t>::max();
+          }
+
+          if (keys.home || keys.end) {
+            const bool control = keys.controlHome || keys.controlEnd || keys.controlShiftHome ||
+                                 keys.controlShiftEnd;
+            const bool shift = keys.home ? keys.shiftHome || keys.controlShiftHome
+                                         : keys.shiftEnd || keys.controlShiftEnd;
+            const std::size_t position =
+                control ? (keys.home ? 0 : node.text.size())
+                        : kind == Kind::TextArea ? (keys.home ? lineStart(node.text, currentEdit.caret)
+                                                              : lineEnd(node.text, currentEdit.caret))
+                                                 : (keys.home ? 0 : node.text.size());
+            moveCaret(position, shift);
+            currentEdit.preferredColumn = std::numeric_limits<std::size_t>::max();
+          }
+
+          const bool verticalUp = keys.up || keys.pageUp;
+          const bool verticalDown = keys.down || keys.pageDown;
+          if (kind == Kind::TextArea && (verticalUp || verticalDown)) {
+            const bool shift = keys.shiftUp || keys.shiftDown || keys.shiftPageUp || keys.shiftPageDown;
+            if (currentEdit.preferredColumn == std::numeric_limits<std::size_t>::max()) {
+              currentEdit.preferredColumn = lineColumn(node.text, currentEdit.caret);
+            }
+            std::size_t target = currentEdit.caret;
+            std::size_t steps = 1;
+            if (keys.pageUp || keys.pageDown) {
+              const float areaHeight =
+                  currentEdit.viewportHeight > 0.0f
+                      ? currentEdit.viewportHeight
+                      : style.size.height.sizing == Sizing::Fixed ? style.size.height.value : 0.0f;
+              const float innerHeight =
+                  std::max(areaHeight - style.padding.top - style.padding.bottom, 0.0f);
+              const float lineHeight =
+                  std::max(static_cast<float>(pixels(std::max(style.fontSize, 1.0f))), 1.0f);
+              steps = std::max(static_cast<std::size_t>(innerHeight / lineHeight), std::size_t{1});
+            }
+            for (std::size_t index = 0; index < steps; ++index) {
+              target = verticalUp ? previousLineStart(node.text, target) : nextLineStart(node.text, target);
+            }
+            moveCaret(linePosition(node.text, target, currentEdit.preferredColumn), shift);
+          } else if (verticalUp || verticalDown) {
+            currentEdit.preferredColumn = std::numeric_limits<std::size_t>::max();
+          }
+
+          if (keys.backspace) {
+            if (!eraseSelection() && currentEdit.caret > 0) {
+              const std::size_t previous = previousUtf8Boundary(node.text, currentEdit.caret);
+              node.text.erase(previous, currentEdit.caret - previous);
+              currentEdit.caret = previous;
+              currentEdit.anchor = previous;
+              currentEdit.preferredColumn = std::numeric_limits<std::size_t>::max();
+            }
+          } else if (keys.deleteForward) {
+            if (!eraseSelection() && currentEdit.caret < node.text.size()) {
+              const std::size_t next = nextUtf8Boundary(node.text, currentEdit.caret);
+              node.text.erase(currentEdit.caret, next - currentEdit.caret);
+              currentEdit.anchor = currentEdit.caret;
+              currentEdit.preferredColumn = std::numeric_limits<std::size_t>::max();
+            }
+          }
+        }
+
+        if (kind == Kind::TextArea && keys.enter && !suppressCompositionKeys) {
+          insertText("\n");
+        }
+        insertText(inputText);
+        if (!suppressCompositionKeys && keys.paste && clipboardReader) {
+          insertText(clipboardReader());
+        }
+        const bool submitted = keys.enter && kind == Kind::TextField && !suppressCompositionKeys;
+        if (submitted) {
+          node.submitted = true;
+          focusedFieldId.clear();
+          currentEdit.originalValue.clear();
+        }
+        if (std::string_view(node.text) != valueBeforeEdits && !historyAction) {
+          currentEdit.undo.push_back(
+              {std::string(valueBeforeEdits), caretBeforeEdits, anchorBeforeEdits, preferredColumnBeforeEdits});
+          if (currentEdit.undo.size() > 100) {
+            currentEdit.undo.erase(currentEdit.undo.begin());
+          }
+          currentEdit.redo.clear();
+        }
+        if (submitted) {
+          currentEdit.lastValue.clear();
+        }
+      }
+      if (kind == Kind::TextArea &&
+          (!node.preeditText.empty() || currentEdit.caret != caretBeforeEdits ||
+           currentEdit.anchor != anchorBeforeEdits || node.text != value)) {
+        scrollCaretThisStep = true;
+      }
+    }
+
+    value = node.text;
+    if (kind == Kind::TextArea) {
+      bool linesChanged = false;
+      setTextAreaLines(node, node.text, linesChanged);
+    } else {
+      Node& labelNode = append(node, Kind::Text, {});
+      labelNode.text = node.text;
+      if (node.hasPublicId && focusedFieldId == node.id) {
+        edit.lastValue = node.text;
+        edit.displayStart = node.displayStart;
+        edit.displayEnd = node.displayEnd;
+      }
+      labelNode.clipOwner = &node;
+      labelNode.textStyle.size = {Axis::grow(), Axis::fit()};
+      labelNode.textStyle.color = style.textColor;
+      labelNode.textStyle.fontSize = style.fontSize;
+      labelNode.textStyle.wrap = false;
+    }
+    if (kind == Kind::TextArea && node.hasPublicId && focusedFieldId == node.id) {
+      edit.lastValue = node.text;
+      edit.displayStart = node.displayStart;
+      edit.displayEnd = node.displayEnd;
+    }
   }
 
   void drawBorder(render2d::SpriteBatch& batch, const Clay_RenderCommand& command) const {
@@ -826,7 +1436,7 @@ struct Context::Impl final {
                 color = clayColor(node->interaction.pressed ? style.pressedBackground
                                                             : node->interaction.hovered ? style.hoverBackground
                                                                                        : style.background);
-              } else if (node->kind == Kind::TextField) {
+              } else if (node->kind == Kind::TextField || node->kind == Kind::TextArea) {
                 const auto& style = node->textFieldStyle;
                 color = clayColor(node->interaction.focused ? style.focusedBackground
                                                             : node->interaction.hovered ? style.hoverBackground
@@ -841,6 +1451,18 @@ struct Context::Impl final {
                               std::max(textInputArea->height - 2.0f, 1.0f)},
                              node->textFieldStyle.textColor);
               batch.popClipRect();
+            }
+            if (node != nullptr && node->kind == Kind::TextArea && node->id == focusedFieldId) {
+              const float fontSize = static_cast<float>(pixels(std::max(node->textFieldStyle.fontSize, 1.0f)));
+              const float scale = fontSize / std::max(font.lineHeight(), 1.0f);
+              drawTextAreaDecorations(batch, *node, scale);
+              if (textInputArea.has_value()) {
+                batch.pushClipRect(node->clipRect);
+                batch.drawRect({textInputArea->x, textInputArea->y + 1.0f, 1.0f,
+                                std::max(textInputArea->height - 2.0f, 1.0f)},
+                               node->textFieldStyle.textColor);
+                batch.popClipRect();
+              }
             }
           }
           break;
@@ -857,7 +1479,7 @@ struct Context::Impl final {
                                                         clipOwner->displaySelectionStart);
             const std::size_t selectionEnd = std::min(clipOwner->displayEnd,
                                                       clipOwner->displaySelectionEnd);
-            if (selectionStart < selectionEnd) {
+            if (clipOwner->kind != Kind::TextArea && selectionStart < selectionEnd) {
               const std::string_view before(clipOwner->displayText.data() + clipOwner->displayStart,
                                             selectionStart - clipOwner->displayStart);
               const std::string_view selected(clipOwner->displayText.data() + selectionStart,
@@ -874,6 +1496,13 @@ struct Context::Impl final {
                          std::string_view(textData.stringContents.chars,
                                           static_cast<std::size_t>(textData.stringContents.length)),
                          {box.x, box.y}, scale, renderColor(textData.textColor));
+          if (clipOwner != nullptr && clipOwner->kind == Kind::TextArea &&
+              clipOwner->id == focusedFieldId && textInputArea.has_value() && box.height > 0.0f &&
+              std::abs(box.y - textInputArea->y) < 1.0f) {
+            batch.drawRect({textInputArea->x, textInputArea->y + 1.0f, 1.0f,
+                            std::max(textInputArea->height - 2.0f, 1.0f)},
+                           renderColor(textData.textColor));
+          }
           if (clipOwner != nullptr && !clipOwner->preeditText.empty()) {
             const std::size_t compositionStart =
                 std::max(clipOwner->displayStart, clipOwner->displayCompositionStart);
@@ -881,20 +1510,39 @@ struct Context::Impl final {
                 std::min(clipOwner->displayEnd,
                          clipOwner->displayCompositionStart + clipOwner->preeditText.size());
             if (compositionStart < compositionEnd) {
+              const std::size_t lineBegin = clipOwner->kind == Kind::TextArea
+                                                ? lineStart(clipOwner->displayText, compositionStart)
+                                                : clipOwner->displayStart;
+              const std::size_t lineEndValue = clipOwner->kind == Kind::TextArea
+                                                   ? lineEnd(clipOwner->displayText, compositionStart)
+                                                   : compositionEnd;
               const auto prefix = std::string_view(clipOwner->displayText)
-                                      .substr(clipOwner->displayStart,
-                                              compositionStart - clipOwner->displayStart);
+                                      .substr(lineBegin, compositionStart - lineBegin);
               const auto composition = std::string_view(clipOwner->displayText).substr(
-                  compositionStart, compositionEnd - compositionStart);
-              const float underlineX = box.x + font.measureText(prefix, scale).x;
+                  compositionStart, std::min(compositionEnd, lineEndValue) - compositionStart);
+              std::size_t row = 0;
+              if (clipOwner->kind == Kind::TextArea) {
+                row = static_cast<std::size_t>(
+                    std::count(clipOwner->displayText.begin(),
+                               clipOwner->displayText.begin() + static_cast<std::ptrdiff_t>(lineBegin), '\n'));
+              }
+              const float underlineX =
+                  (clipOwner->kind == Kind::TextArea ? clipOwner->textOriginX : box.x) +
+                  font.measureText(prefix, scale).x;
+              const float underlineY =
+                  (clipOwner->kind == Kind::TextArea
+                       ? clipOwner->textOriginY + static_cast<float>(row) * font.lineHeight() * scale
+                       : box.y) +
+                  std::max(box.height - 1.0f, 0.0f);
               const float underlineWidth = font.measureText(composition, scale).x;
               if (underlineWidth > 0.0f) {
-                batch.drawRect({underlineX, box.y + std::max(box.height - 1.0f, 0.0f), underlineWidth, 1.0f},
+                batch.drawRect({underlineX, underlineY, underlineWidth, 1.0f},
                                renderColor(textData.textColor));
               }
             }
           }
-          if (clipOwner != nullptr && clipOwner->id == focusedFieldId && box.height > 0.0f) {
+          if (clipOwner != nullptr && clipOwner->kind != Kind::TextArea &&
+              clipOwner->id == focusedFieldId && box.height > 0.0f) {
             const std::string_view caretPrefix(clipOwner->displayText.data() + clipOwner->displayStart,
                                                clipOwner->displayCaret - clipOwner->displayStart);
             const float caretX = box.x + font.measureText(caretPrefix, scale).x;
@@ -957,6 +1605,7 @@ struct Context::Impl final {
   bool keyboardCaptureThisStep = false;
   bool pointerCaptureThisStep = false;
   bool focusedFieldDeclared = false;
+  bool scrollCaretThisStep = false;
   std::string inputText;
   std::string preeditText;
   std::size_t preeditCaret = 0;
@@ -1012,11 +1661,31 @@ void Context::begin(const core::InputState& input, glm::vec2 viewport, float del
   editInput.shiftRight = input.keyPressed(core::Key::Right, core::Modifier::Shift);
   editInput.shiftHome = input.keyPressed(core::Key::Home, core::Modifier::Shift);
   editInput.shiftEnd = input.keyPressed(core::Key::End, core::Modifier::Shift);
+  editInput.up = input.keyPressed(core::Key::Up);
+  editInput.down = input.keyPressed(core::Key::Down);
+  editInput.pageUp = input.keyPressed(core::Key::PageUp);
+  editInput.pageDown = input.keyPressed(core::Key::PageDown);
+  editInput.shiftUp = input.keyPressed(core::Key::Up, core::Modifier::Shift);
+  editInput.shiftDown = input.keyPressed(core::Key::Down, core::Modifier::Shift);
+  editInput.shiftPageUp = input.keyPressed(core::Key::PageUp, core::Modifier::Shift);
+  editInput.shiftPageDown = input.keyPressed(core::Key::PageDown, core::Modifier::Shift);
+  editInput.controlLeft = input.keyPressed(core::Key::Left, core::Modifier::Control);
+  editInput.controlRight = input.keyPressed(core::Key::Right, core::Modifier::Control);
+  editInput.controlShiftLeft = input.keyPressed(core::Key::Left, core::Modifier::Control | core::Modifier::Shift);
+  editInput.controlShiftRight = input.keyPressed(core::Key::Right, core::Modifier::Control | core::Modifier::Shift);
+  editInput.controlHome = input.keyPressed(core::Key::Home, core::Modifier::Control);
+  editInput.controlEnd = input.keyPressed(core::Key::End, core::Modifier::Control);
+  editInput.controlShiftHome = input.keyPressed(core::Key::Home, core::Modifier::Control | core::Modifier::Shift);
+  editInput.controlShiftEnd = input.keyPressed(core::Key::End, core::Modifier::Control | core::Modifier::Shift);
+  editInput.undo = input.keyPressed(core::Key::Z, core::Modifier::Control);
+  editInput.redo = input.keyPressed(core::Key::Y, core::Modifier::Control) ||
+                   input.keyPressed(core::Key::Z, core::Modifier::Control | core::Modifier::Shift);
   impl_->shiftDown = input.keyDown(core::Key::LeftShift) || input.keyDown(core::Key::RightShift);
   impl_->inputText = input.textInput();
   impl_->keyboardCaptureThisStep = false;
   impl_->pointerCaptureThisStep = false;
   impl_->focusedFieldDeclared = false;
+  impl_->scrollCaretThisStep = false;
   impl_->textInputArea.reset();
   if (impl_->inputCancelled) {
     impl_->capturedId = 0;
@@ -1083,150 +1752,17 @@ void Context::button(std::string_view id, std::string_view label, ButtonStyle st
 }
 
 void Context::textField(std::string_view id, std::string& value, TextFieldStyle style) {
-  if (impl_->panelStack.empty()) {
-    throw std::logic_error("ui::Context::begin must precede textField");
-  }
-  Impl::Node& node = impl_->append(*impl_->panelStack.back(), Impl::Kind::TextField, id);
-  node.textFieldStyle = style;
-  node.text = value;
-  node.displayStart = 0;
-  node.displayEnd = node.text.size();
+  impl_->declareEditor(id, value, style, Impl::Kind::TextField);
+}
 
-  if (node.hasPublicId && impl_->focusedFieldId == node.id) {
-    impl_->focusedFieldDeclared = true;
-    impl_->keyboardCaptureThisStep = true;
-    auto& edit = impl_->edit;
-    if (edit.lastValue != value) {
-      edit.caret = value.size();
-      edit.anchor = edit.caret;
-      edit.displayStart = 0;
-      edit.displayEnd = value.size();
-    }
-    edit.caret = utf8BoundaryAtOrBefore(node.text, edit.caret);
-    edit.anchor = utf8BoundaryAtOrBefore(node.text, edit.anchor);
-    node.preeditText = impl_->preeditText;
-    node.preeditCaret = utf8BoundaryAtOrBefore(node.preeditText, impl_->preeditCaret);
-    node.displayStart = std::min(edit.displayStart, node.text.size());
-    node.displayEnd = std::min(std::max(edit.displayEnd, node.displayStart), node.text.size());
-    const auto& keys = impl_->editInput;
-    if (keys.escape && !impl_->suppressCompositionKeys) {
-      node.text = edit.originalValue;
-      edit.caret = node.text.size();
-      edit.anchor = edit.caret;
-      edit.lastValue.clear();
-      impl_->focusedFieldId.clear();
-      edit.originalValue.clear();
-    } else {
-      const auto selectionRange = [&]() {
-        return std::pair{std::min(edit.caret, edit.anchor), std::max(edit.caret, edit.anchor)};
-      };
-      auto eraseSelection = [&]() {
-        const auto [start, end] = selectionRange();
-        if (start == end) {
-          return false;
-        }
-        node.text.erase(start, end - start);
-        edit.caret = start;
-        edit.anchor = start;
-        return true;
-      };
-      auto insertText = [&](std::string_view text) {
-        std::string filtered;
-        appendSingleLine(filtered, text);
-        if (filtered.empty()) {
-          return;
-        }
-        eraseSelection();
-        node.text.insert(edit.caret, filtered);
-        edit.caret += filtered.size();
-        edit.anchor = edit.caret;
-      };
+void Context::textArea(std::string_view id, std::string& value) {
+  TextAreaStyle style;
+  style.size.height = Axis::fixed(120.0f);
+  textArea(id, value, style);
+}
 
-      if (!impl_->suppressCompositionKeys) {
-        if (keys.selectAll) {
-          edit.anchor = 0;
-          edit.caret = node.text.size();
-        }
-        if (keys.copy || keys.cut) {
-          const auto [start, end] = selectionRange();
-          if (start < end && impl_->clipboardWriter) {
-            impl_->clipboardWriter(std::string_view(node.text).substr(start, end - start));
-            if (keys.cut) {
-              eraseSelection();
-            }
-          }
-        }
-        if (keys.left) {
-          const bool shift = keys.shiftLeft;
-          const bool hasSelection = edit.caret != edit.anchor;
-          if (!shift && hasSelection) {
-            edit.caret = std::min(edit.caret, edit.anchor);
-          } else {
-            edit.caret = previousUtf8Boundary(node.text, edit.caret);
-          }
-          if (!shift) {
-            edit.anchor = edit.caret;
-          }
-        } else if (keys.right) {
-          const bool shift = keys.shiftRight;
-          const bool hasSelection = edit.caret != edit.anchor;
-          if (!shift && hasSelection) {
-            edit.caret = std::max(edit.caret, edit.anchor);
-          } else {
-            edit.caret = nextUtf8Boundary(node.text, edit.caret);
-          }
-          if (!shift) {
-            edit.anchor = edit.caret;
-          }
-        }
-        if (keys.home || keys.end) {
-          const bool shift = keys.home ? keys.shiftHome : keys.shiftEnd;
-          edit.caret = keys.home ? 0 : node.text.size();
-          if (!shift) {
-            edit.anchor = edit.caret;
-          }
-        }
-        if (keys.backspace) {
-          if (!eraseSelection() && edit.caret > 0) {
-            const std::size_t previous = previousUtf8Boundary(node.text, edit.caret);
-            node.text.erase(previous, edit.caret - previous);
-            edit.caret = previous;
-            edit.anchor = previous;
-          }
-        } else if (keys.deleteForward) {
-          if (!eraseSelection() && edit.caret < node.text.size()) {
-            const std::size_t next = nextUtf8Boundary(node.text, edit.caret);
-            node.text.erase(edit.caret, next - edit.caret);
-            edit.anchor = edit.caret;
-          }
-        }
-      }
-      insertText(impl_->inputText);
-      if (!impl_->suppressCompositionKeys && keys.paste && impl_->clipboardReader) {
-        insertText(impl_->clipboardReader());
-      }
-      if (keys.enter && !impl_->suppressCompositionKeys) {
-        node.submitted = true;
-        impl_->focusedFieldId.clear();
-        edit.lastValue.clear();
-        edit.originalValue.clear();
-      }
-    }
-  }
-  value = node.text;
-
-  Impl::Node& labelNode = impl_->append(node, Impl::Kind::Text, {});
-  labelNode.text = node.text;
-  if (node.hasPublicId && impl_->focusedFieldId == node.id) {
-    impl_->edit.lastValue = node.text;
-    impl_->edit.displayStart = node.displayStart;
-    impl_->edit.displayEnd = node.displayEnd;
-  }
-  labelNode.clipOwner = &node;
-  labelNode.textStyle.size = {Axis::grow(), Axis::fit()};
-  labelNode.textStyle.color = style.textColor;
-  labelNode.textStyle.fontSize = style.fontSize;
-  labelNode.textStyle.wrap = false;
+void Context::textArea(std::string_view id, std::string& value, TextAreaStyle style) {
+  impl_->declareEditor(id, value, style, Impl::Kind::TextArea);
 }
 
 void Context::image(std::string_view id, render2d::Texture& texture, ImageStyle style) {
@@ -1306,11 +1842,13 @@ void Context::finish() {
     impl_->capturedPointerControl = false;
     impl_->capturedPointerControl =
         hoveredNode != nullptr &&
-        (hoveredNode->kind == Impl::Kind::Button || hoveredNode->kind == Impl::Kind::TextField);
+        (hoveredNode->kind == Impl::Kind::Button || hoveredNode->kind == Impl::Kind::TextField ||
+         hoveredNode->kind == Impl::Kind::TextArea);
   }
   bool clickedFieldWasAlreadyFocused = false;
   if (impl_->inputPressed) {
-    if (hoveredNode != nullptr && hoveredNode->kind == Impl::Kind::TextField) {
+    if (hoveredNode != nullptr &&
+        (hoveredNode->kind == Impl::Kind::TextField || hoveredNode->kind == Impl::Kind::TextArea)) {
       clickedFieldWasAlreadyFocused = impl_->focusedFieldId == hoveredNode->id;
       if (impl_->focusedFieldId != hoveredNode->id) {
         impl_->preeditText.clear();
@@ -1324,77 +1862,155 @@ void Context::finish() {
         impl_->edit.anchor = impl_->edit.caret;
         impl_->edit.displayStart = 0;
         impl_->edit.displayEnd = hoveredNode->text.size();
+        impl_->edit.preferredColumn = std::numeric_limits<std::size_t>::max();
+        impl_->edit.undo.clear();
+        impl_->edit.redo.clear();
       }
       hoveredNode->preeditText = impl_->preeditText;
       hoveredNode->preeditCaret = utf8BoundaryAtOrBefore(hoveredNode->preeditText, impl_->preeditCaret);
       impl_->focusedFieldDeclared = true;
       impl_->keyboardCaptureThisStep = true;
+      impl_->scrollCaretThisStep = hoveredNode->kind == Impl::Kind::TextArea;
     } else {
       impl_->focusedFieldId.clear();
       impl_->edit.originalValue.clear();
       impl_->edit.lastValue.clear();
+      impl_->edit.undo.clear();
+      impl_->edit.redo.clear();
     }
   }
   if (!impl_->focusedFieldId.empty() && !impl_->focusedFieldDeclared) {
     impl_->focusedFieldId.clear();
     impl_->edit.originalValue.clear();
     impl_->edit.lastValue.clear();
+    impl_->edit.undo.clear();
+    impl_->edit.redo.clear();
   }
   if (impl_->focusedFieldId.empty()) {
     impl_->preeditText.clear();
     impl_->preeditCaret = 0;
     impl_->preeditActive = false;
   }
-  if (impl_->inputPressed && !impl_->preeditActive && hoveredNode != nullptr &&
-      hoveredNode->kind == Impl::Kind::TextField &&
-      impl_->focusedFieldId == hoveredNode->id && !hoveredNode->children.empty()) {
-    const Clay_ElementData textData = Clay_GetElementData(hoveredNode->children.front()->clayId);
+  Impl::Node* pointerEditor = hoveredNode;
+  const std::uint32_t pointerCaptureId =
+      impl_->inputDown ? impl_->capturedId : impl_->inputReleased ? previousCapturedId : 0;
+  if (pointerCaptureId != 0) {
+    for (const auto& result : impl_->results) {
+      if (result.clayId == pointerCaptureId && result.node != nullptr &&
+          (result.node->kind == Impl::Kind::TextField || result.node->kind == Impl::Kind::TextArea)) {
+        pointerEditor = result.node;
+        if (!impl_->inputPressed) {
+          clickedFieldWasAlreadyFocused = true;
+        }
+        break;
+      }
+    }
+  }
+  const bool canPlaceCaret = pointerEditor != nullptr && impl_->focusedFieldId == pointerEditor->id &&
+                             (pointerEditor->kind == Impl::Kind::TextField ||
+                              pointerEditor->kind == Impl::Kind::TextArea) &&
+                             (impl_->inputPressed ||
+                              ((impl_->inputDown || impl_->inputReleased) &&
+                               pointerCaptureId == pointerEditor->clayId.id));
+  if (canPlaceCaret && !impl_->preeditActive &&
+      impl_->focusedFieldId == pointerEditor->id && !pointerEditor->children.empty()) {
+    const Clay_ElementData textData = Clay_GetElementData(pointerEditor->children.front()->clayId);
     if (textData.found) {
-      const float scale = static_cast<float>(pixels(std::max(hoveredNode->textFieldStyle.fontSize, 1.0f))) /
+      const float scale = static_cast<float>(pixels(std::max(pointerEditor->textFieldStyle.fontSize, 1.0f))) /
                           std::max(impl_->font.lineHeight(), 1.0f);
-      std::size_t start = clickedFieldWasAlreadyFocused
-                              ? std::min(hoveredNode->displayStart, hoveredNode->text.size())
-                              : 0;
-      std::size_t end = clickedFieldWasAlreadyFocused
-                            ? std::clamp(hoveredNode->displayEnd, start, hoveredNode->text.size())
-                            : hoveredNode->text.size();
+      const bool multiline = pointerEditor->kind == Impl::Kind::TextArea;
+      std::size_t start = multiline ? 0
+                                    : clickedFieldWasAlreadyFocused
+                                          ? std::min(pointerEditor->displayStart, pointerEditor->text.size())
+                                          : 0;
+      std::size_t end = multiline ? pointerEditor->text.size()
+                                  : clickedFieldWasAlreadyFocused
+                                        ? std::clamp(pointerEditor->displayEnd, start, pointerEditor->text.size())
+                                        : pointerEditor->text.size();
       float availableWidth = std::numeric_limits<float>::max();
-      if (!clickedFieldWasAlreadyFocused &&
-          hoveredNode->textFieldStyle.size.width.sizing != Sizing::Fit) {
-        const Clay_ElementData fieldData = Clay_GetElementData(hoveredNode->clayId);
+      if (!multiline && !clickedFieldWasAlreadyFocused &&
+          pointerEditor->textFieldStyle.size.width.sizing != Sizing::Fit) {
+        const Clay_ElementData fieldData = Clay_GetElementData(pointerEditor->clayId);
         availableWidth = fieldData.found
-                             ? std::max(fieldData.boundingBox.width - hoveredNode->textFieldStyle.padding.left -
-                                            hoveredNode->textFieldStyle.padding.right,
+                             ? std::max(fieldData.boundingBox.width - pointerEditor->textFieldStyle.padding.left -
+                                            pointerEditor->textFieldStyle.padding.right,
                                         0.0f)
                              : 0.0f;
       }
-      const float targetX = impl_->pointer.x - textData.boundingBox.x;
-      std::size_t nearest = start;
-      float nearestDistance = std::abs(targetX);
-      for (std::size_t offset = start; offset < end;) {
-        std::size_t next = offset;
-        decodeUtf8(hoveredNode->text, offset, next);
-        offset = next > offset ? next : offset + 1;
-        const float x = impl_->font.measureText(
-                            std::string_view(hoveredNode->text).substr(start, offset - start), scale)
-                            .x;
-        if (!clickedFieldWasAlreadyFocused && x > availableWidth) {
-          break;
+      if (multiline) {
+        const float lineHeight = std::max(impl_->font.lineHeight() * scale, 1.0f);
+        const float rowFromTop = (impl_->pointer.y - textData.boundingBox.y) / lineHeight;
+        std::size_t row = rowFromTop > 0.0f ? static_cast<std::size_t>(rowFromTop) : 0;
+        start = 0;
+        while (row > 0 && start < pointerEditor->text.size()) {
+          const std::size_t next = nextLineStart(pointerEditor->text, start);
+          if (next == start || next == lineEnd(pointerEditor->text, start)) {
+            break;
+          }
+          start = next;
+          --row;
         }
-        const float distance = std::abs(targetX - x);
-        if (distance < nearestDistance) {
-          nearest = offset;
-          nearestDistance = distance;
+        end = lineEnd(pointerEditor->text, start);
+      }
+      const float targetX = impl_->pointer.x - textData.boundingBox.x;
+      std::vector<std::size_t> boundaries{start};
+      for (std::size_t offset = start; offset < end; offset = nextUtf8Boundary(pointerEditor->text, offset)) {
+        boundaries.push_back(nextUtf8Boundary(pointerEditor->text, offset));
+      }
+      const auto measureBoundary = [&](std::size_t index) {
+        return impl_->font
+            .measureText(std::string_view(pointerEditor->text).substr(start, boundaries[index] - start), scale)
+            .x;
+      };
+      if (!multiline && !clickedFieldWasAlreadyFocused) {
+        std::size_t low = 0;
+        std::size_t high = boundaries.size();
+        while (low < high) {
+          const std::size_t middle = low + (high - low) / 2;
+          if (measureBoundary(middle) <= availableWidth) {
+            low = middle + 1;
+          } else {
+            high = middle;
+          }
+        }
+        boundaries.resize(std::max(low, std::size_t{1}));
+      }
+      std::size_t low = 0;
+      std::size_t high = boundaries.size();
+      while (low < high) {
+        const std::size_t middle = low + (high - low) / 2;
+        if (measureBoundary(middle) < targetX) {
+          low = middle + 1;
+        } else {
+          high = middle;
         }
       }
+      std::size_t nearestIndex = std::min(low, boundaries.size() - 1);
+      if (nearestIndex > 0 &&
+          std::abs(measureBoundary(nearestIndex - 1) - targetX) <
+              std::abs(measureBoundary(nearestIndex) - targetX)) {
+        --nearestIndex;
+      }
+      const std::size_t nearest = boundaries[nearestIndex];
       impl_->edit.caret = nearest;
-      if (!impl_->shiftDown) {
+      if (impl_->inputPressed && !impl_->shiftDown) {
         impl_->edit.anchor = nearest;
       }
+      impl_->edit.preferredColumn = std::numeric_limits<std::size_t>::max();
+      impl_->scrollCaretThisStep = multiline;
     }
   }
   const bool displayChanged = impl_->updateTextFieldDisplays();
   if (displayChanged) {
+    impl_->buildRoot(hasWrappedText);
+    if (!impl_->layoutError.empty()) {
+      throw std::runtime_error("Clay layout failed: " + impl_->layoutError);
+    }
+    Clay_SetPointerState({impl_->pointer.x, impl_->pointer.y}, impl_->inputDown);
+    impl_->results.clear();
+    impl_->gatherResults(impl_->root);
+  }
+  if (impl_->scrollCaretThisStep && impl_->scrollTextAreaCaretIntoView()) {
     impl_->buildRoot(hasWrappedText);
     if (!impl_->layoutError.empty()) {
       throw std::runtime_error("Clay layout failed: " + impl_->layoutError);
@@ -1408,29 +2024,64 @@ void Context::finish() {
     result.node->interaction.pressed = id == impl_->capturedId && impl_->inputDown;
     result.node->interaction.clicked = id == clickedId;
     result.node->interaction.focused =
-        result.node->kind == Impl::Kind::TextField && result.node->id == impl_->focusedFieldId;
+        (result.node->kind == Impl::Kind::TextField || result.node->kind == Impl::Kind::TextArea) &&
+        result.node->id == impl_->focusedFieldId;
     result.node->interaction.submitted = result.node->submitted;
   }
   const bool clickedControl =
       std::any_of(impl_->results.begin(), impl_->results.end(), [clickedId](const auto& result) {
         return result.clayId == clickedId &&
-               (result.node->kind == Impl::Kind::Button || result.node->kind == Impl::Kind::TextField);
+               (result.node->kind == Impl::Kind::Button || result.node->kind == Impl::Kind::TextField ||
+                result.node->kind == Impl::Kind::TextArea);
       });
   impl_->pointerCaptureThisStep =
       capturedThroughStep || (impl_->capturedPointerControl && impl_->inputDown) || clickedControl;
   impl_->textInputArea.reset();
   if (!impl_->focusedFieldId.empty()) {
     for (const auto& result : impl_->results) {
-      const Impl::Node* const node = result.node;
-      if (node == nullptr || node->kind != Impl::Kind::TextField || node->id != impl_->focusedFieldId ||
-          node->children.empty()) {
+      Impl::Node* const node = result.node;
+      if (node == nullptr ||
+          (node->kind != Impl::Kind::TextField && node->kind != Impl::Kind::TextArea) ||
+          node->id != impl_->focusedFieldId || node->children.empty()) {
         continue;
       }
       const Clay_ElementData textData = Clay_GetElementData(node->children.front()->clayId);
-      const std::string_view caretPrefix =
-          std::string_view(node->displayText).substr(node->displayStart, node->displayCaret - node->displayStart);
       const float fontSize = static_cast<float>(pixels(std::max(node->textFieldStyle.fontSize, 1.0f)));
       const float scale = fontSize / std::max(impl_->font.lineHeight(), 1.0f);
+      if (node->kind == Impl::Kind::TextArea) {
+        const Clay_ElementData fieldData = Clay_GetElementData(node->clayId);
+        if (fieldData.found) {
+          impl_->edit.viewportHeight = fieldData.boundingBox.height;
+        }
+        node->textOriginX =
+            textData.found ? textData.boundingBox.x
+                           : fieldData.boundingBox.x + node->textFieldStyle.padding.left;
+        node->textOriginY =
+            textData.found ? textData.boundingBox.y
+                           : fieldData.boundingBox.y + node->textFieldStyle.padding.top;
+        const std::size_t caret = std::min(node->displayCaret, node->displayText.size());
+        const std::size_t start = lineStart(node->displayText, caret);
+        const std::string_view caretPrefix(node->displayText.data() + start, caret - start);
+        std::size_t row = 0;
+        for (std::size_t index = 0; index < start; ++index) {
+          row += node->displayText[index] == '\n' ? 1 : 0;
+        }
+        const float lineHeight = impl_->font.lineHeight() * scale;
+        const float x = node->textOriginX + impl_->font.measureText(caretPrefix, scale).x;
+        const float y = node->textOriginY + static_cast<float>(row) * lineHeight;
+        const float innerHeight =
+            fieldData.found
+                ? std::max(fieldData.boundingBox.height - node->textFieldStyle.padding.top -
+                               node->textFieldStyle.padding.bottom,
+                           0.0f)
+                : lineHeight;
+        impl_->textInputArea = core::TextInputArea{
+            {x, y, 1.0f, std::min(lineHeight, innerHeight)},
+            static_cast<std::uint64_t>(node->clayId.id) + 1};
+        break;
+      }
+      const std::string_view caretPrefix =
+          std::string_view(node->displayText).substr(node->displayStart, node->displayCaret - node->displayStart);
       if (textData.found && textData.boundingBox.height > 0.0f) {
         impl_->textInputArea =
             core::TextInputArea{

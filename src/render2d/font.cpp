@@ -77,6 +77,7 @@ struct Glyph final {
   std::uint32_t height = 0;
   int bearingLeft = 0;
   int bearingTop = 0;
+  std::vector<std::uint8_t> coverage;
 };
 
 struct Cluster final {
@@ -181,6 +182,111 @@ void validatePixelHeight(float pixelHeight) {
   }
 }
 
+void validateImage(const core::ImageData& image) {
+  const std::size_t width = image.width;
+  const std::size_t height = image.height;
+  if (width == 0 || height == 0 || width > std::numeric_limits<std::size_t>::max() / 4U) {
+    throw std::invalid_argument("text image dimensions must be non-zero and fit an RGBA8 buffer");
+  }
+  const std::size_t rowBytes = width * 4U;
+  if (height > std::numeric_limits<std::size_t>::max() / rowBytes ||
+      image.rgba8.size() != rowBytes * height) {
+    throw std::invalid_argument("text image must contain exactly width * height * 4 RGBA8 bytes");
+  }
+}
+
+float sampleCoverage(const Glyph& glyph, double u, double v, bool linear) {
+  const double sourceX = u * glyph.width;
+  const double sourceY = v * glyph.height;
+  if (!linear) {
+    const auto x =
+        static_cast<std::uint32_t>(std::min(sourceX, static_cast<double>(glyph.width - 1U)));
+    const auto y =
+        static_cast<std::uint32_t>(std::min(sourceY, static_cast<double>(glyph.height - 1U)));
+    return glyph.coverage[static_cast<std::size_t>(y) * glyph.width + x];
+  }
+
+  const double x = sourceX - 0.5;
+  const double y = sourceY - 0.5;
+  const auto x0 = static_cast<std::int64_t>(std::floor(x));
+  const auto y0 = static_cast<std::int64_t>(std::floor(y));
+  const double tx = x - static_cast<double>(x0);
+  const double ty = y - static_cast<double>(y0);
+  const auto at = [&glyph](std::int64_t sx, std::int64_t sy) -> double {
+    if (sx < 0 || sy < 0 || sx >= glyph.width || sy >= glyph.height) {
+      return 0.0;
+    }
+    return glyph.coverage[static_cast<std::size_t>(sy) * glyph.width +
+                          static_cast<std::size_t>(sx)];
+  };
+  const double top = at(x0, y0) * (1.0 - tx) + at(x0 + 1, y0) * tx;
+  const double bottom = at(x0, y0 + 1) * (1.0 - tx) + at(x0 + 1, y0 + 1) * tx;
+  return static_cast<float>(top * (1.0 - ty) + bottom * ty);
+}
+
+std::uint8_t toByte(double value) {
+  return static_cast<std::uint8_t>(std::clamp(std::lround(value * 255.0), 0L, 255L));
+}
+
+void drawGlyphToImage(core::ImageData& image, const Glyph& glyph, double x, double y, float scale,
+                      const std::array<double, 4>& tint, bool linearSampling) {
+  if (glyph.width == 0 || glyph.height == 0 || tint[3] <= 0.0 ||
+      !std::isfinite(x) || !std::isfinite(y)) {
+    return;
+  }
+  const std::size_t expectedCoverage = static_cast<std::size_t>(glyph.width) * glyph.height;
+  if (glyph.coverage.size() != expectedCoverage) {
+    throw std::logic_error("font glyph coverage buffer is malformed");
+  }
+  const double width = static_cast<double>(glyph.width) * scale;
+  const double height = static_cast<double>(glyph.height) * scale;
+  const double right = x + width;
+  const double bottom = y + height;
+  if (!std::isfinite(right) || !std::isfinite(bottom)) {
+    return;
+  }
+  const double leftClip = std::max(0.0, x);
+  const double topClip = std::max(0.0, y);
+  const double rightClip = std::min(static_cast<double>(image.width), right);
+  const double bottomClip = std::min(static_cast<double>(image.height), bottom);
+  if (leftClip >= rightClip || topClip >= bottomClip) {
+    return;
+  }
+  const auto firstX = static_cast<std::uint32_t>(
+      std::clamp(std::ceil(leftClip - 0.5), 0.0, static_cast<double>(image.width)));
+  const auto lastX = static_cast<std::uint32_t>(
+      std::clamp(std::ceil(rightClip - 0.5), 0.0, static_cast<double>(image.width)));
+  const auto firstY = static_cast<std::uint32_t>(
+      std::clamp(std::ceil(topClip - 0.5), 0.0, static_cast<double>(image.height)));
+  const auto lastY = static_cast<std::uint32_t>(
+      std::clamp(std::ceil(bottomClip - 0.5), 0.0, static_cast<double>(image.height)));
+
+  for (std::uint32_t py = firstY; py < lastY; ++py) {
+    const double v = (static_cast<double>(py) + 0.5 - y) / height;
+    for (std::uint32_t px = firstX; px < lastX; ++px) {
+      const double u = (static_cast<double>(px) + 0.5 - x) / width;
+      const double sourceAlpha = static_cast<double>(sampleCoverage(glyph, u, v, linearSampling)) /
+                                 255.0 * tint[3];
+      if (sourceAlpha <= 0.0) {
+        continue;
+      }
+      const std::size_t offset = (static_cast<std::size_t>(py) * image.width + px) * 4U;
+      const double destinationAlpha = static_cast<double>(image.rgba8[offset + 3U]) / 255.0;
+      const double inverseSourceAlpha = 1.0 - sourceAlpha;
+      const double outputAlpha = sourceAlpha + destinationAlpha * inverseSourceAlpha;
+      if (outputAlpha > 0.0) {
+        for (std::size_t channel = 0; channel < 3; ++channel) {
+          const double destination = static_cast<double>(image.rgba8[offset + channel]) / 255.0;
+          const double premultiplied =
+              tint[channel] * sourceAlpha + destination * destinationAlpha * inverseSourceAlpha;
+          image.rgba8[offset + channel] = toByte(premultiplied / outputAlpha);
+        }
+      }
+      image.rgba8[offset + 3U] = toByte(outputAlpha);
+    }
+  }
+}
+
 std::string pathToUtf8(const std::filesystem::path& path) {
   const auto value = path.u8string();
   return {reinterpret_cast<const char*>(value.data()), value.size()};
@@ -260,20 +366,20 @@ struct Font::Impl final {
       }
     }
 
-    void initializeBuiltin(graphics::Device& device) {
+    void initializeBuiltin() {
       lineHeightPixels = 8.0f;
       ascender = 7.0f;
-      const core::Extent2D extent{kBuiltinColumns * 8U, kBuiltinRows * 8U};
-      std::vector<graphics::Pixel> pixels(static_cast<std::size_t>(extent.width) * extent.height,
-                                          graphics::Pixel{255, 255, 255, 0});
       for (std::uint32_t codepoint = kBuiltinFirst; codepoint <= kBuiltinLast; ++codepoint) {
         const std::size_t index = codepoint - kBuiltinFirst;
-        const std::uint32_t cellX = static_cast<std::uint32_t>(index % kBuiltinColumns) * 8U;
-        const std::uint32_t cellY = static_cast<std::uint32_t>(index / kBuiltinColumns) * 8U;
         const std::string_view packedRows = kBuiltinGlyphs[index];
         if (packedRows.size() != 14) {
           throw std::logic_error("built-in font glyph table is malformed");
         }
+        Glyph glyph;
+        glyph.width = 8U;
+        glyph.height = 8U;
+        glyph.bearingTop = 7;
+        glyph.coverage.resize(64U);
         for (std::uint32_t y = 0; y < 7U; ++y) {
           const auto digit = [](char ch) -> std::uint8_t {
             if (ch >= '0' && ch <= '9') {
@@ -285,20 +391,39 @@ struct Font::Impl final {
                                                               digit(packedRows[y * 2U + 1U]));
           for (std::uint32_t x = 0; x < 5U; ++x) {
             if ((row & (1U << (4U - x))) != 0) {
-              const std::size_t pixelIndex = static_cast<std::size_t>(cellY + y) * extent.width + cellX + x + 1U;
-              pixels[pixelIndex].a = 255;
+              glyph.coverage[static_cast<std::size_t>(y) * glyph.width + x + 1U] = 255;
             }
           }
         }
-        const Rect source{static_cast<float>(cellX), static_cast<float>(cellY), 8.0f, 8.0f};
-        glyphs.emplace(codepoint, Glyph{nullptr, source, 8U, 8U, 0, 7});
+        glyphs.emplace(codepoint, std::move(glyph));
+      }
+    }
+
+    void initializeBuiltinAtlas(graphics::Device& device) {
+      const core::Extent2D extent{kBuiltinColumns * 8U, kBuiltinRows * 8U};
+      std::vector<graphics::Pixel> pixels(static_cast<std::size_t>(extent.width) * extent.height,
+                                          graphics::Pixel{255, 255, 255, 0});
+      for (std::uint32_t codepoint = kBuiltinFirst; codepoint <= kBuiltinLast; ++codepoint) {
+        const std::size_t index = codepoint - kBuiltinFirst;
+        const std::uint32_t cellX = static_cast<std::uint32_t>(index % kBuiltinColumns) * 8U;
+        const std::uint32_t cellY = static_cast<std::uint32_t>(index / kBuiltinColumns) * 8U;
+        const Glyph& glyph = glyphs.at(codepoint);
+        for (std::uint32_t y = 0; y < glyph.height; ++y) {
+          for (std::uint32_t x = 0; x < glyph.width; ++x) {
+            pixels[static_cast<std::size_t>(cellY + y) * extent.width + cellX + x].a =
+                glyph.coverage[static_cast<std::size_t>(y) * glyph.width + x];
+          }
+        }
       }
       AtlasPage page;
       page.texture = std::make_unique<Texture>(device, extent, pixels, TextureFilter::Nearest);
       pages.push_back(std::move(page));
-      for (auto& [codepoint, glyph] : glyphs) {
-        (void)codepoint;
+      for (std::uint32_t codepoint = kBuiltinFirst; codepoint <= kBuiltinLast; ++codepoint) {
+        const std::size_t index = codepoint - kBuiltinFirst;
+        Glyph& glyph = glyphs.at(codepoint);
         glyph.texture = pages.front().texture.get();
+        glyph.source = {static_cast<float>((index % kBuiltinColumns) * 8U),
+                        static_cast<float>((index / kBuiltinColumns) * 8U), 8.0f, 8.0f};
       }
     }
 
@@ -318,7 +443,7 @@ struct Font::Impl final {
       pages.push_back(std::move(page));
     }
 
-    Glyph rasterize(graphics::Device& device, std::uint32_t glyphId) {
+    Glyph rasterize(std::uint32_t glyphId) {
       if (FT_Load_Glyph(face, static_cast<FT_UInt>(glyphId), FT_LOAD_DEFAULT | FT_LOAD_COLOR) != 0) {
         throw std::runtime_error("FreeType could not load a shaped glyph");
       }
@@ -328,16 +453,23 @@ struct Font::Impl final {
       const FT_Bitmap& bitmap = face->glyph->bitmap;
       const std::uint32_t width = bitmap.width;
       const std::uint32_t height = bitmap.rows;
-      Glyph glyph{nullptr, {}, width, height, face->glyph->bitmap_left, face->glyph->bitmap_top};
+      Glyph glyph;
+      glyph.width = width;
+      glyph.height = height;
+      glyph.bearingLeft = face->glyph->bitmap_left;
+      glyph.bearingTop = face->glyph->bitmap_top;
       if (width == 0 || height == 0) {
         return glyph;
       }
-      if (width + 2U >= kAtlasExtent || height + 2U >= kAtlasExtent) {
+      if (width >= kAtlasExtent - 2U || height >= kAtlasExtent - 2U) {
         throw std::runtime_error("font glyph is too large for the glyph atlas");
       }
+      if (static_cast<std::size_t>(height) >
+          std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(width)) {
+        throw std::length_error("font glyph bitmap is too large");
+      }
 
-      std::vector<graphics::Pixel> pixels(static_cast<std::size_t>(width) * height,
-                                          graphics::Pixel{255, 255, 255, 0});
+      glyph.coverage.resize(static_cast<std::size_t>(width) * height);
       const int pitch = bitmap.pitch;
       const std::size_t rowPitch = static_cast<std::size_t>(pitch < 0 ? -pitch : pitch);
       for (std::uint32_t y = 0; y < height; ++y) {
@@ -363,13 +495,22 @@ struct Font::Impl final {
             default:
               throw std::runtime_error("FreeType returned an unsupported glyph bitmap format");
           }
-          pixels[static_cast<std::size_t>(y) * width + x].a = coverage;
+          glyph.coverage[static_cast<std::size_t>(y) * width + x] = coverage;
         }
       }
+      return glyph;
+    }
 
+    void uploadGlyph(graphics::Device& device, Glyph& glyph) {
+      if (glyph.texture || glyph.width == 0 || glyph.height == 0) {
+        return;
+      }
+      if (glyph.coverage.size() != static_cast<std::size_t>(glyph.width) * glyph.height) {
+        throw std::logic_error("font glyph coverage buffer is malformed");
+      }
       AtlasPage* page = pages.empty() ? nullptr : &pages.back();
-      const std::uint32_t paddedWidth = width + 2U;
-      const std::uint32_t paddedHeight = height + 2U;
+      const std::uint32_t paddedWidth = glyph.width + 2U;
+      const std::uint32_t paddedHeight = glyph.height + 2U;
       if (page && page->cursorX + paddedWidth > kAtlasExtent) {
         page->cursorX = 1;
         page->cursorY += page->rowHeight;
@@ -381,22 +522,34 @@ struct Font::Impl final {
       }
       const std::uint32_t x = page->cursorX + 1U;
       const std::uint32_t y = page->cursorY + 1U;
+      std::vector<graphics::Pixel> pixels(glyph.coverage.size(), graphics::Pixel{255, 255, 255, 0});
+      for (std::size_t i = 0; i < pixels.size(); ++i) {
+        pixels[i].a = glyph.coverage[i];
+      }
       glyph.texture = page->texture.get();
-      glyph.source = {static_cast<float>(x), static_cast<float>(y), static_cast<float>(width),
-                      static_cast<float>(height)};
+      glyph.source = {static_cast<float>(x), static_cast<float>(y), static_cast<float>(glyph.width),
+                      static_cast<float>(glyph.height)};
       page->cursorX += paddedWidth;
       page->rowHeight = std::max(page->rowHeight, paddedHeight);
-      page->texture->queueAtlasRegion({x, y}, {width, height}, pixels);
-      return glyph;
+      page->texture->queueAtlasRegion({x, y}, {glyph.width, glyph.height}, pixels);
     }
 
-    Glyph& glyph(graphics::Device& device, std::uint32_t glyphId) {
+    Glyph& glyph(std::uint32_t glyphId) {
       auto it = glyphs.find(glyphId);
       if (it == glyphs.end()) {
-        Glyph info = face ? rasterize(device, glyphId) : glyphs.at('?');
-        it = glyphs.emplace(glyphId, info).first;
+        if (!face) {
+          return glyphs.at('?');
+        }
+        it = glyphs.emplace(glyphId, rasterize(glyphId)).first;
       }
       return it->second;
+    }
+
+    void prepareGlyphForGpu(graphics::Device& device, Glyph& glyph) {
+      if (!face && pages.empty()) {
+        initializeBuiltinAtlas(device);
+      }
+      uploadGlyph(device, glyph);
     }
 
 #ifdef _WIN32
@@ -561,6 +714,36 @@ struct Font::Impl final {
     return shaped;
   }
 
+  template <typename DrawGlyph>
+  void forEachPositionedGlyph(std::string_view utf8, glm::vec2 position, float scale,
+                              DrawGlyph&& drawGlyph) {
+    const float baselineOffset = faces.front()->ascender * scale;
+    float lineOffset = 0.0f;
+    std::size_t lineStart = 0;
+    for (std::size_t i = 0; i <= utf8.size(); ++i) {
+      if (i < utf8.size() && utf8[i] != '\n' && utf8[i] != '\r') {
+        continue;
+      }
+      const ShapedLine line = shapeLine(utf8.substr(lineStart, i - lineStart));
+      for (const ShapeGlyph& shapedGlyph : line.glyphs) {
+        auto& face = *faces[shapedGlyph.face];
+        Glyph& glyph = face.glyph(shapedGlyph.id);
+        const float x = position.x + (shapedGlyph.x + static_cast<float>(glyph.bearingLeft)) * scale;
+        const float y = position.y + lineOffset + baselineOffset -
+                        (shapedGlyph.yOffset + static_cast<float>(glyph.bearingTop)) * scale;
+        drawGlyph(face, glyph, x, y);
+      }
+      lineOffset += faces.front()->lineHeightPixels * scale;
+      if (i == utf8.size()) {
+        break;
+      }
+      if (utf8[i] == '\r' && i + 1 < utf8.size() && utf8[i + 1] == '\n') {
+        ++i;
+      }
+      lineStart = i + 1;
+    }
+  }
+
   graphics::Device* device;
   float pixelHeight = 0.0f;
   std::vector<std::unique_ptr<Face>> faces;
@@ -575,7 +758,7 @@ Font Font::builtin(graphics::Device& device) {
   auto impl = std::make_unique<Impl>(device);
   impl->pixelHeight = 8.0f;
   auto face = std::make_unique<Impl::Face>();
-  face->initializeBuiltin(device);
+  face->initializeBuiltin();
   impl->faces.push_back(std::move(face));
   return Font(std::move(impl));
 }
@@ -645,42 +828,50 @@ bool Font::hasGlyph(char32_t codepoint) const noexcept {
   return false;
 }
 
+void Font::drawText(core::ImageData& image, std::string_view utf8, glm::vec2 position, Color tint,
+                    float scale) {
+  if (!impl_) {
+    throw std::logic_error("cannot draw text with a moved-from font");
+  }
+  validateImage(image);
+  validateScale(scale);
+  if (!std::isfinite(position.x) || !std::isfinite(position.y)) {
+    throw std::invalid_argument("font text position must be finite");
+  }
+
+  std::array<double, 4> tintChannels{tint.r, tint.g, tint.b, tint.a};
+  for (double& channel : tintChannels) {
+    if (!std::isfinite(channel)) {
+      throw std::invalid_argument("font text color components must be finite");
+    }
+    channel = std::clamp(channel, 0.0, 1.0);
+  }
+  if (tintChannels[3] == 0.0) {
+    return;
+  }
+
+  impl_->forEachPositionedGlyph(
+      utf8, position, scale, [&](auto& face, Glyph& glyph, float x, float y) {
+        drawGlyphToImage(image, glyph, x, y, scale, tintChannels, face.face != nullptr);
+      });
+}
+
 void SpriteBatch::drawText(Font& font, std::string_view utf8, glm::vec2 position, float scale, Color tint) {
   if (!font.impl_) {
     throw std::logic_error("cannot draw text with a moved-from font");
   }
   validateScale(scale);
 
-  const float baselineOffset = font.impl_->faces.front()->ascender * scale;
-  float lineOffset = 0.0f;
-  std::size_t lineStart = 0;
-  for (std::size_t i = 0; i <= utf8.size(); ++i) {
-    if (i < utf8.size() && utf8[i] != '\n' && utf8[i] != '\r') {
-      continue;
-    }
-    const ShapedLine line = font.impl_->shapeLine(utf8.substr(lineStart, i - lineStart));
-    for (const ShapeGlyph& shapedGlyph : line.glyphs) {
-      auto& face = *font.impl_->faces[shapedGlyph.face];
-      Glyph& glyph = face.glyph(*font.impl_->device, shapedGlyph.id);
-      if (!glyph.texture || glyph.width == 0 || glyph.height == 0) {
-        continue;
-      }
-      const float x = position.x + (shapedGlyph.x + static_cast<float>(glyph.bearingLeft)) * scale;
-      const float y = position.y + lineOffset + baselineOffset -
-                      (shapedGlyph.yOffset + static_cast<float>(glyph.bearingTop)) * scale;
-      draw(*glyph.texture,
-           {x, y, static_cast<float>(glyph.width) * scale, static_cast<float>(glyph.height) * scale},
-           glyph.source, tint);
-    }
-    lineOffset += font.impl_->faces.front()->lineHeightPixels * scale;
-    if (i == utf8.size()) {
-      break;
-    }
-    if (utf8[i] == '\r' && i + 1 < utf8.size() && utf8[i + 1] == '\n') {
-      ++i;
-    }
-    lineStart = i + 1;
-  }
+  font.impl_->forEachPositionedGlyph(
+      utf8, position, scale, [&](auto& face, Glyph& glyph, float x, float y) {
+        face.prepareGlyphForGpu(*font.impl_->device, glyph);
+        if (!glyph.texture || glyph.width == 0 || glyph.height == 0) {
+          return;
+        }
+        draw(*glyph.texture,
+             {x, y, static_cast<float>(glyph.width) * scale, static_cast<float>(glyph.height) * scale},
+             glyph.source, tint);
+      });
 }
 
 }  // namespace wyrm::render2d

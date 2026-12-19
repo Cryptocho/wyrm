@@ -1,5 +1,4 @@
 add_library(wyrm_render3d STATIC
-  "${_WYRM_SOURCE_DIR}/src/render3d/animation.cpp"
   "${_WYRM_SOURCE_DIR}/src/render3d/ibl.cpp"
   "${_WYRM_SOURCE_DIR}/src/render3d/lines.cpp"
   "${_WYRM_SOURCE_DIR}/src/render3d/post.cpp"
@@ -7,9 +6,12 @@ add_library(wyrm_render3d STATIC
   "${_WYRM_SOURCE_DIR}/src/render3d/resources.cpp"
   "${_WYRM_SOURCE_DIR}/src/render3d/scene.cpp"
   "${_WYRM_SOURCE_DIR}/src/render3d/renderer.cpp")
+if("assets" IN_LIST _WYRM_MODULES)
+  target_sources(wyrm_render3d PRIVATE "${_WYRM_SOURCE_DIR}/src/assets/upload.cpp")
+endif()
 add_library(wyrm::render3d ALIAS wyrm_render3d)
 wyrm_add_render_module(wyrm_render3d)
-target_link_libraries(wyrm_render3d PUBLIC wyrm::graphics glm::glm)
+target_link_libraries(wyrm_render3d PUBLIC wyrm::graphics wyrm_render3d_animation)
 
 wyrm_compile_slang_shader(wyrm_render3d "${_WYRM_SOURCE_DIR}/shaders/render3d/scene.slang"
   scene_vertex vertex WYRM_RENDER3D_VERTEX_SPIRV)

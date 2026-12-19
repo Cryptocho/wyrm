@@ -80,11 +80,11 @@ Set `WYRM_MODULES` before `add_subdirectory`, then link `wyrm::<name>` for each 
 | [`core`](include/wyrm/core/) | Input, fixed steps, math |
 | [`graphics`](include/wyrm/graphics/device.hpp) | Device, readback |
 | [`platform`](include/wyrm/platform/desktop.hpp) | Window, events, presentation |
-| [`render2d`](include/wyrm/render2d.hpp) | Sprites, shapes, text |
-| [`render3d`](include/wyrm/render3d.hpp) | Scenes, materials, animation |
-| [`ui`](include/wyrm/ui.hpp) | Game UI |
+| [`render2d`](include/wyrm/render2d.hpp) | Sprites, shapes, UTF-8 text on screen or in RGBA8 images |
+| [`render3d`](include/wyrm/render3d.hpp) | Scenes, materials, animation, per-frame render settings |
+| [`ui`](include/wyrm/ui.hpp) | Game UI, including multiline text editing |
 | [`imgui`](include/wyrm/imgui.hpp) | Debug overlay |
-| [`assets`](include/wyrm/assets.hpp) | GLB import |
+| [`assets`](include/wyrm/assets.hpp) | CPU-only GLB import. To upload models, select `assets` and `render3d` and link `wyrm::assets` and `wyrm::render3d`. |
 | [`audio`](include/wyrm/audio.hpp) | Sound and music |
 | [`physics2d`](include/wyrm/physics2d.hpp) | 2D bodies and queries |
 | [`physics3d`](include/wyrm/physics3d.hpp) | 3D bodies and queries |

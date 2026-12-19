@@ -2,6 +2,7 @@
 
 #include <wyrm/core/extent.hpp>
 #include <wyrm/core/geometry.hpp>
+#include <wyrm/core/image.hpp>
 #include <wyrm/render3d/primitives.hpp>
 
 #include <glm/glm.hpp>
@@ -34,7 +35,8 @@ struct MeshData final {
   std::vector<std::uint32_t> indices{};
 };
 
-enum class ImageColorSpace : std::uint8_t { Linear, SRGB };
+using core::ImageColorSpace;
+using core::ImageData;
 
 enum class TextureFilter : std::uint8_t { Nearest, Linear };
 enum class TextureAddressMode : std::uint8_t { ClampToEdge, Repeat };
@@ -46,13 +48,6 @@ struct TextureOptions final {
   TextureFilter mipFilter = TextureFilter::Linear;
   TextureAddressMode addressMode = TextureAddressMode::Repeat;
   bool generateMipmaps = true;
-};
-
-struct ImageData final {
-  std::uint32_t width = 0;
-  std::uint32_t height = 0;
-  std::vector<std::uint8_t> rgba8{};
-  ImageColorSpace colorSpace = ImageColorSpace::Linear;
 };
 
 struct Mesh;
@@ -231,6 +226,8 @@ class Renderer final {
   void updateTexture(const TextureHandle& texture, std::span<const std::uint8_t> rgba8);
 
   void renderFrame(const wyrm::Scene& scene);
+  // Uses these settings for this frame only; stored settings are unchanged.
+  void renderFrame(const wyrm::Scene& scene, const RenderSettings& settings);
   void setSettings(const RenderSettings& settings);
   [[nodiscard]] const RenderSettings& settings() const noexcept;
 

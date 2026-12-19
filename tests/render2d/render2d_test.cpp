@@ -432,6 +432,50 @@ int main(int argc, char** argv) {
     require(builtin.hasGlyph(U'A') && builtin.hasGlyph(U'~') && !builtin.hasGlyph(U'中') &&
                 !builtin.hasGlyph(U'\n'),
             "built-in font must report only printable ASCII glyph coverage");
+
+    wyrm::core::ImageData cpuTextImage;
+    cpuTextImage.width = 24;
+    cpuTextImage.height = 32;
+    cpuTextImage.rgba8.resize(static_cast<std::size_t>(cpuTextImage.width) * cpuTextImage.height * 4U);
+    for (std::size_t i = 0; i < cpuTextImage.rgba8.size(); i += 4) {
+      cpuTextImage.rgba8[i] = 0;
+      cpuTextImage.rgba8[i + 1U] = 0;
+      cpuTextImage.rgba8[i + 2U] = 255;
+      cpuTextImage.rgba8[i + 3U] = 128;
+    }
+    builtin.drawText(cpuTextImage, "A\r\nA", {16, 16}, {1, 0, 0, 0.5f});
+    const auto cpuPixel = [&cpuTextImage](std::uint32_t x, std::uint32_t y) {
+      const std::size_t offset = (static_cast<std::size_t>(y) * cpuTextImage.width + x) * 4U;
+      return std::array<std::uint8_t, 4>{cpuTextImage.rgba8[offset], cpuTextImage.rgba8[offset + 1U],
+                                         cpuTextImage.rgba8[offset + 2U], cpuTextImage.rgba8[offset + 3U]};
+    };
+    const auto compositedGlyph = cpuPixel(18, 16);
+    require(near(compositedGlyph[0], 170, 1) && compositedGlyph[1] == 0 &&
+                near(compositedGlyph[2], 85, 1) && near(compositedGlyph[3], 192, 1),
+            "CPU text drawing must composite straight-alpha glyph coverage over existing RGBA pixels");
+    require(cpuPixel(16, 16) == std::array<std::uint8_t, 4>{0, 0, 255, 128},
+            "CPU text drawing must leave transparent glyph texels unchanged");
+    require(cpuPixel(18, 24)[0] > 0,
+            "CPU text drawing must preserve multiline layout and CRLF handling");
+
+    wyrm::core::ImageData clippedTextImage{4, 8, std::vector<std::uint8_t>(4U * 8U * 4U, 0)};
+    builtin.drawText(clippedTextImage, "A", {-4, 0}, {0, 1, 0, 1});
+    const std::size_t clippedPixelOffset = (3U * clippedTextImage.width) * 4U;
+    const std::size_t clippedBlankPixelOffset = clippedTextImage.width * 4U + 3U;
+    require(clippedTextImage.rgba8[clippedPixelOffset + 1U] == 255 &&
+                clippedTextImage.rgba8[clippedPixelOffset + 3U] == 255 &&
+                clippedTextImage.rgba8[clippedBlankPixelOffset] == 0,
+            "CPU text drawing must clip glyphs to image bounds");
+
+    wyrm::core::ImageData malformedTextImage{2, 2, std::vector<std::uint8_t>(15)};
+    bool malformedImageRejected = false;
+    try {
+      builtin.drawText(malformedTextImage, "A", {0, 0}, {1, 1, 1, 1});
+    } catch (const std::invalid_argument&) {
+      malformedImageRejected = true;
+    }
+    require(malformedImageRejected, "CPU text drawing must reject malformed RGBA8 image buffers");
+
     const std::array<std::pair<std::string, std::string>, 4> truncatedUtf8{{
         {std::string("\xC2", 1), std::string("\xEF\xBF\xBD", 3)},
         {std::string("\xE2\x82", 2), std::string("\xEF\xBF\xBD", 3)},

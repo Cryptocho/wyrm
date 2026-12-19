@@ -252,6 +252,15 @@ void declareTextField(Context& ui, const wyrm::core::InputState& input, std::str
   ui.finish();
 }
 
+void declareTextArea(Context& ui, const wyrm::core::InputState& input, std::string& value,
+                     float width = 112.0f, float height = 76.0f) {
+  ui.begin(input, {128.0f, 128.0f});
+  wyrm::ui::TextAreaStyle style;
+  style.size = {Axis::fixed(width), Axis::fixed(height)};
+  ui.textArea("source", value, style);
+  ui.finish();
+}
+
 void declareTwoTextFields(Context& ui, const wyrm::core::InputState& input, std::string& first,
                           std::string& second) {
   PanelStyle root;
@@ -682,6 +691,330 @@ void runTextFieldChecks(wyrm::render2d::Font& font) {
   declareScrollableTextField(scrollUi, scrollInput, scrollValue);
   require(scrollUi.bounds("scroll-field").rect.y < initialFieldY,
           "A text field must not swallow vertical wheel input from its scrollable parent");
+}
+
+void runTextAreaChecks(wyrm::render2d::Font& font) {
+  Context ui(font);
+  wyrm::core::InputState input;
+  std::string value = "ab\n中d\nxyz";
+  std::string clipboard;
+  ui.setClipboardWriter([&clipboard](std::string_view text) { clipboard.assign(text); });
+  ui.setClipboardReader([&clipboard] { return clipboard; });
+  input.beginStep();
+  declareTextArea(ui, input, value);
+  const auto bounds = ui.bounds("source").rect;
+  const float scale = 16.0f / std::max(font.lineHeight(), 1.0f);
+  const float lineHeight = font.lineHeight() * scale;
+  const float secondLineX = bounds.x + 8.0f + font.measureText("中", scale).x;
+  input.setMousePosition({secondLineX, bounds.y + 5.0f + lineHeight * 1.5f});
+  input.setMouseButton(wyrm::core::MouseButton::Left, true);
+  input.setMouseButton(wyrm::core::MouseButton::Left, false);
+  input.beginStep();
+  declareTextArea(ui, input, value);
+  require(ui.interaction("source").focused && ui.capturesKeyboard() && ui.textInputArea().has_value() &&
+              std::abs(ui.textInputArea()->y - (bounds.y + 5.0f + lineHeight)) < 1.0f,
+          "A multiline text area must focus and place its caret on the clicked UTF-8 line");
+
+  const auto tap = [&](wyrm::core::Key key) {
+    input.setKey(key, true);
+    input.beginStep();
+    declareTextArea(ui, input, value);
+    input.setKey(key, false);
+    input.beginStep();
+    declareTextArea(ui, input, value);
+  };
+  const auto chord = [&](wyrm::core::Key key, bool shift = false) {
+    input.setKey(wyrm::core::Key::LeftControl, true);
+    if (shift) {
+      input.setKey(wyrm::core::Key::LeftShift, true);
+    }
+    input.setKey(key, true);
+    input.beginStep();
+    declareTextArea(ui, input, value);
+    input.setKey(key, false);
+    if (shift) {
+      input.setKey(wyrm::core::Key::LeftShift, false);
+    }
+    input.setKey(wyrm::core::Key::LeftControl, false);
+    input.beginStep();
+    declareTextArea(ui, input, value);
+  };
+
+  tap(wyrm::core::Key::Down);
+  input.pushText("字");
+  input.beginStep();
+  declareTextArea(ui, input, value);
+  require(value == "ab\n中d\nx字yz",
+          "Up and Down must preserve the UTF-8 caret column when moving between lines");
+  chord(wyrm::core::Key::Z);
+  require(value == "ab\n中d\nxyz" && ui.textInputArea().has_value() &&
+              std::abs(ui.textInputArea()->x - (bounds.x + 8.0f + font.measureText("x", scale).x)) < 0.5f,
+          "Ctrl+Z must undo multiline edits and restore the pre-edit UTF-8 caret");
+  chord(wyrm::core::Key::Y);
+  require(value == "ab\n中d\nx字yz" && ui.textInputArea().has_value() &&
+              std::abs(ui.textInputArea()->x -
+                       (bounds.x + 8.0f + font.measureText("x字", scale).x)) < 0.5f,
+          "Ctrl+Y must redo multiline edits and restore the post-edit caret");
+
+  tap(wyrm::core::Key::Home);
+  input.setKey(wyrm::core::Key::LeftShift, true);
+  input.setKey(wyrm::core::Key::End, true);
+  input.beginStep();
+  declareTextArea(ui, input, value);
+  input.setKey(wyrm::core::Key::End, false);
+  input.setKey(wyrm::core::Key::LeftShift, false);
+  input.beginStep();
+  declareTextArea(ui, input, value);
+  input.pushText("尾");
+  input.beginStep();
+  declareTextArea(ui, input, value);
+  require(value == "ab\n中d\n尾", "Shift+End must replace a complete line without changing other lines");
+  chord(wyrm::core::Key::Z);
+  require(value == "ab\n中d\nx字yz", "Undo must restore the selection anchor as well as the caret");
+  input.pushText("末");
+  input.beginStep();
+  declareTextArea(ui, input, value);
+  require(value == "ab\n中d\n末", "A restored undo selection must remain replaceable");
+  chord(wyrm::core::Key::Z);
+  chord(wyrm::core::Key::Y);
+  require(value == "ab\n中d\n末", "Redo must restore the caret and anchor around replacement edits");
+  tap(wyrm::core::Key::Home);
+  chord(wyrm::core::Key::End, true);
+  chord(wyrm::core::Key::C);
+  require(clipboard == "末", "Shift+End selection must be available to the clipboard");
+
+  chord(wyrm::core::Key::A);
+  chord(wyrm::core::Key::C);
+  require(clipboard == "ab\n中d\n末", "Copying a selection across lines must preserve newline bytes");
+  chord(wyrm::core::Key::X);
+  require(value.empty(), "Cut must remove selected text across line boundaries");
+  chord(wyrm::core::Key::V);
+  require(value == "ab\n中d\n末", "Paste must preserve multiline clipboard contents");
+  tap(wyrm::core::Key::Home);
+  tap(wyrm::core::Key::Backspace);
+  require(value == "ab\n中d末", "Backspace at a line start must merge with the preceding line");
+  chord(wyrm::core::Key::Z);
+  chord(wyrm::core::Key::Home);
+  tap(wyrm::core::Key::Down);
+  tap(wyrm::core::Key::End);
+  tap(wyrm::core::Key::Delete);
+  require(value == "ab\n中d末", "Delete at a line end must merge with the following line");
+  chord(wyrm::core::Key::Z);
+
+  input.setMousePosition(
+      {bounds.x + 8.0f + font.measureText("a", scale).x, bounds.y + 5.0f + lineHeight * 0.5f});
+  input.setMouseButton(wyrm::core::MouseButton::Left, true);
+  input.beginStep();
+  declareTextArea(ui, input, value);
+  input.setMousePosition({secondLineX, bounds.y + 5.0f + lineHeight * 1.5f});
+  input.beginStep();
+  declareTextArea(ui, input, value);
+  input.setMouseButton(wyrm::core::MouseButton::Left, false);
+  input.beginStep();
+  declareTextArea(ui, input, value);
+  chord(wyrm::core::Key::C);
+  require(clipboard == "b\n中", "Dragging the mouse must select text across multiline boundaries");
+
+  chord(wyrm::core::Key::End);
+  tap(wyrm::core::Key::Enter);
+  input.pushText("末\r\n行");
+  input.beginStep();
+  declareTextArea(ui, input, value);
+  require(value == "ab\n中d\n末\n末\n行", "Enter and committed text must insert normalized multiline UTF-8");
+  chord(wyrm::core::Key::Z);
+  require(value == "ab\n中d\n末\n", "Undo must revert multiline committed text as one edit");
+  chord(wyrm::core::Key::Y);
+  require(value == "ab\n中d\n末\n末\n行", "Redo must restore multiline committed text");
+
+  input.setPreedit(U"かな", 1);
+  input.beginStep();
+  declareTextArea(ui, input, value);
+  const auto compositionCaret = ui.textInputArea();
+  require(value == "ab\n中d\n末\n末\n行" && compositionCaret.has_value() &&
+              compositionCaret->y > bounds.y + bounds.height * 0.5f,
+          "IME preview must leave committed text intact and expose the caret on its actual line");
+  input.setPreedit(U"", 0);
+  input.pushText("仮名");
+  input.beginStep();
+  declareTextArea(ui, input, value);
+  require(value == "ab\n中d\n末\n末\n行仮名",
+          "IME commit must insert UTF-8 text at the multiline caret without consuming Enter");
+
+  {
+    Context leadingUi(font);
+    wyrm::core::InputState leadingInput;
+    std::string leadingValue = "\na";
+    wyrm::ui::TextAreaStyle style;
+    style.size = {Axis::fixed(80.0f), Axis::fixed(48.0f)};
+    const auto declare = [&] {
+      leadingUi.begin(leadingInput, {128.0f, 128.0f});
+      leadingUi.textArea("leading", leadingValue, style);
+      leadingUi.finish();
+    };
+    leadingInput.beginStep();
+    declare();
+    require(leadingValue == "\na" && leadingUi.bounds("leading").found,
+            "A leading newline must create an empty first line without invalid Clay text ranges");
+  }
+
+  {
+    Context pageUi(font);
+    wyrm::core::InputState pageInput;
+    std::string pageValue = "a\na\na\na\na\na\na\na";
+    wyrm::ui::TextAreaStyle style;
+    style.size = {Axis::fixed(80.0f), Axis::percent(0.5f)};
+    style.padding = {};
+    const auto declare = [&] {
+      pageUi.begin(pageInput, {128.0f, 128.0f});
+      pageUi.textArea("page", pageValue, style);
+      pageUi.finish();
+    };
+    pageInput.setMousePosition({0.0f, 8.0f});
+    pageInput.setMouseButton(wyrm::core::MouseButton::Left, true);
+    pageInput.setMouseButton(wyrm::core::MouseButton::Left, false);
+    pageInput.beginStep();
+    declare();
+    pageInput.setKey(wyrm::core::Key::PageDown, true);
+    pageInput.beginStep();
+    declare();
+    const auto pageCaret = pageUi.textInputArea();
+    const auto pageBounds = pageUi.bounds("page").rect;
+    require(pageCaret.has_value() &&
+                std::abs(pageCaret->y - (pageBounds.y + pageBounds.height - lineHeight)) < 1.0f,
+            "PageDown must use the resolved percent-sized text-area height");
+  }
+
+  Context scrollUi(font);
+  wyrm::core::InputState scrollInput;
+  std::string scrollValue = "one\ntwo\nthree\nfour\nfive\nsix\nseven";
+  scrollInput.setMousePosition({30.0f, 20.0f});
+  scrollInput.setMouseButton(wyrm::core::MouseButton::Left, true);
+  scrollInput.setMouseButton(wyrm::core::MouseButton::Left, false);
+  scrollInput.beginStep();
+  declareTextArea(scrollUi, scrollInput, scrollValue, 80.0f, 44.0f);
+  scrollInput.setKey(wyrm::core::Key::LeftControl, true);
+  scrollInput.setKey(wyrm::core::Key::End, true);
+  scrollInput.beginStep();
+  declareTextArea(scrollUi, scrollInput, scrollValue, 80.0f, 44.0f);
+  const auto scrolledCaret = scrollUi.textInputArea();
+  const auto scrollBounds = scrollUi.bounds("source").rect;
+  require(scrolledCaret.has_value() && scrolledCaret->y + scrolledCaret->height <=
+                                           scrollBounds.y + scrollBounds.height - 3.0f,
+          "Moving to the document end must scroll the caret into the visible text-area viewport");
+  const float caretY = scrolledCaret->y;
+  scrollInput.setMousePosition({scrollBounds.x + 20.0f, scrollBounds.y + 15.0f});
+  scrollInput.addScroll({0.0f, 10.0f});
+  scrollInput.beginStep();
+  declareTextArea(scrollUi, scrollInput, scrollValue, 80.0f, 44.0f);
+  require(scrollUi.textInputArea().has_value() && std::abs(scrollUi.textInputArea()->y - caretY) > 0.5f,
+          "A text area must also allow the user to scroll its viewport manually");
+  scrollInput.setPreedit(U"かな", 1);
+  scrollInput.beginStep();
+  declareTextArea(scrollUi, scrollInput, scrollValue, 80.0f, 44.0f);
+  const auto preeditCaret = scrollUi.textInputArea();
+  require(preeditCaret.has_value() && scrollValue == "one\ntwo\nthree\nfour\nfive\nsix\nseven" &&
+              preeditCaret->y >= scrollBounds.y &&
+              preeditCaret->y + preeditCaret->height <= scrollBounds.y + scrollBounds.height,
+          "An IME caret must scroll into view even when committed text and caret are unchanged");
+
+  {
+    Context trailingUi(font);
+    wyrm::core::InputState trailingInput;
+    std::string trailingValue = "a\nb\n";
+    wyrm::ui::TextAreaStyle style;
+    style.size = {Axis::fixed(80.0f), Axis::fixed(32.0f)};
+    style.padding = {};
+    const auto declare = [&] {
+      trailingUi.begin(trailingInput, {128.0f, 128.0f});
+      trailingUi.textArea("trailing", trailingValue, style);
+      trailingUi.finish();
+    };
+    trailingInput.setMousePosition({2.0f, 8.0f});
+    trailingInput.setMouseButton(wyrm::core::MouseButton::Left, true);
+    trailingInput.setMouseButton(wyrm::core::MouseButton::Left, false);
+    trailingInput.beginStep();
+    declare();
+    trailingInput.setKey(wyrm::core::Key::LeftControl, true);
+    trailingInput.setKey(wyrm::core::Key::End, true);
+    trailingInput.beginStep();
+    declare();
+    const auto endCaret = trailingUi.textInputArea();
+    trailingInput.setKey(wyrm::core::Key::End, false);
+    trailingInput.setKey(wyrm::core::Key::LeftControl, false);
+    trailingInput.beginStep();
+    declare();
+    require(endCaret.has_value() && trailingUi.textInputArea().has_value() &&
+                std::abs(trailingUi.textInputArea()->y - endCaret->y) < 0.5f &&
+                trailingUi.textInputArea()->y + trailingUi.textInputArea()->height <=
+                    trailingUi.bounds("trailing").rect.y + style.size.height.value,
+            "An empty final line must remain visible after the editor becomes idle");
+  }
+
+  {
+    Context rightEdgeUi(font);
+    wyrm::core::InputState rightEdgeInput;
+    std::string rightEdgeValue = "a very long source line that exceeds this tiny editor";
+    wyrm::ui::TextAreaStyle style;
+    style.size = {Axis::fixed(32.0f), Axis::fixed(32.0f)};
+    style.padding = {};
+    const auto declare = [&] {
+      rightEdgeUi.begin(rightEdgeInput, {128.0f, 128.0f});
+      rightEdgeUi.textArea("right-edge", rightEdgeValue, style);
+      rightEdgeUi.finish();
+    };
+    rightEdgeInput.setMousePosition({8.0f, 8.0f});
+    rightEdgeInput.setMouseButton(wyrm::core::MouseButton::Left, true);
+    rightEdgeInput.setMouseButton(wyrm::core::MouseButton::Left, false);
+    rightEdgeInput.beginStep();
+    declare();
+    rightEdgeInput.setKey(wyrm::core::Key::LeftControl, true);
+    rightEdgeInput.setKey(wyrm::core::Key::End, true);
+    rightEdgeInput.beginStep();
+    declare();
+    const auto endCaret = rightEdgeUi.textInputArea();
+    rightEdgeInput.setKey(wyrm::core::Key::End, false);
+    rightEdgeInput.setKey(wyrm::core::Key::LeftControl, false);
+    rightEdgeInput.beginStep();
+    declare();
+    const auto idleCaret = rightEdgeUi.textInputArea();
+    const auto areaBounds = rightEdgeUi.bounds("right-edge").rect;
+    require(endCaret.has_value() && idleCaret.has_value() &&
+                std::abs(idleCaret->x - endCaret->x) < 0.5f &&
+                idleCaret->x + idleCaret->width <= areaBounds.x + areaBounds.width + 0.5f,
+            "Horizontal scrolling must retain the caret width at the end of an overflowing line");
+  }
+
+  {
+    Context parentScrollUi(font);
+    wyrm::core::InputState parentScrollInput;
+    std::string shortValue = "a";
+    const auto declare = [&] {
+      parentScrollUi.begin(parentScrollInput, {128.0f, 128.0f});
+      PanelStyle scrolling;
+      scrolling.size = {Axis::fixed(80.0f), Axis::fixed(40.0f)};
+      scrolling.scrollY = true;
+      parentScrollUi.panel("parent-scroll", scrolling);
+      wyrm::ui::TextAreaStyle style;
+      style.size = {Axis::fixed(80.0f), Axis::fixed(28.0f)};
+      style.padding = {};
+      parentScrollUi.textArea("short", shortValue, style);
+      PanelStyle overflow;
+      overflow.size = {Axis::fixed(80.0f), Axis::fixed(80.0f)};
+      parentScrollUi.panel("overflow", overflow);
+      parentScrollUi.endPanel();
+      parentScrollUi.endPanel();
+      parentScrollUi.finish();
+    };
+    parentScrollInput.setMousePosition({20.0f, 10.0f});
+    parentScrollInput.beginStep();
+    declare();
+    const float originalY = parentScrollUi.bounds("short").rect.y;
+    parentScrollInput.addScroll({0.0f, -1.0f});
+    parentScrollInput.beginStep();
+    declare();
+    require(parentScrollUi.bounds("short").rect.y < originalY,
+            "A text area without overflowing content must leave wheel scrolling to its parent");
+  }
 }
 
 void runPreeditChecks(wyrm::graphics::Device& device, wyrm::render2d::Font& font,
@@ -1269,6 +1602,7 @@ void run(const std::filesystem::path& fontPath, bool validation) {
   runInteractionChecks(device, font, batch);
   runTransparentTextFieldChecks(device, font, batch);
   runTextFieldChecks(font);
+  runTextAreaChecks(font);
   runPreeditChecks(device, font, batch, wyrm::core::Key::Enter);
   runPreeditChecks(device, font, batch, wyrm::core::Key::KeypadEnter);
   runFieldOverflowCheck(device, font, batch);

@@ -24,13 +24,6 @@ struct Rect final {
   float height = 0.0f;
 };
 
-struct Color final {
-  float r = 1.0f;
-  float g = 1.0f;
-  float b = 1.0f;
-  float a = 1.0f;
-};
-
 enum class TextureFilter : std::uint8_t {
   Nearest,
   Linear,

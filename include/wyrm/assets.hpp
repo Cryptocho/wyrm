@@ -1,5 +1,6 @@
 #pragma once
 
+#include <wyrm/core/image.hpp>
 #include <wyrm/render3d.hpp>
 #include <wyrm/render3d/animation.hpp>
 
@@ -54,7 +55,7 @@ struct MaterialData final {
 // selected scene. sceneRoots selects the scene used to make draw instances.
 struct ModelData final {
   std::filesystem::path source;
-  std::vector<render3d::ImageData> images;
+  std::vector<core::ImageData> images;
   std::vector<MaterialData> materials;
   std::vector<PrimitiveData> primitives;
   render3d::Skeleton skeleton;
@@ -100,6 +101,8 @@ struct UploadedModel final {
 // global resource cache is involved.
 [[nodiscard]] ModelData loadGlb(const std::filesystem::path& path);
 
+// GPU upload helpers are implemented by wyrm::render3d when both assets and
+// render3d are selected. Callers using these functions must link both targets.
 // Uploads each model resource once per call, then creates one SceneObject per
 // selected-scene node primitive instance.
 [[nodiscard]] UploadedModel uploadModel(render3d::Renderer& renderer,

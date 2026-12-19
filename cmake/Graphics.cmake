@@ -372,4 +372,5 @@ add_library(wyrm_graphics STATIC
   "${_WYRM_SOURCE_DIR}/src/graphics/png_writer.cpp")
 add_library(wyrm::graphics ALIAS wyrm_graphics)
 target_link_libraries(wyrm_graphics PUBLIC wyrm::core)
+target_link_libraries(wyrm_graphics PRIVATE wyrm_stb_image)
 wyrm_add_render_module(wyrm_graphics)

@@ -136,6 +136,30 @@ void addMaterialSamples(std::vector<lvk::TextureHandle>& images,
   }
 }
 
+void validateSettings(const RenderSettings& settings) {
+  const auto finite = [](float value) { return std::isfinite(value); };
+  if (!finite(settings.exposureEV) || !finite(settings.iblRotationRadians) ||
+      !finite(settings.bloomThreshold) || !finite(settings.bloomSoftKnee) ||
+      !finite(settings.bloomIntensity) || !finite(settings.aoRadius) ||
+      !finite(settings.aoIntensity) || !finite(settings.volumeDensity) ||
+      !finite(settings.volumeStart) || !finite(settings.volumeDistance)) {
+    throw std::invalid_argument("Render3D settings must be finite");
+  }
+  if (settings.exposureEV < -16.0f || settings.exposureEV > 16.0f) {
+    throw std::invalid_argument("Render3D exposureEV must be within [-16,16]");
+  }
+  if (settings.toneMap != ToneMap::ACES && settings.toneMap != ToneMap::Linear) {
+    throw std::invalid_argument("Render3D settings contain an unknown tone mapper");
+  }
+  if (settings.bloomThreshold < 0.0f || settings.bloomSoftKnee < 0.0f ||
+      settings.bloomSoftKnee > 1.0f || settings.bloomIntensity < 0.0f ||
+      settings.aoRadius <= 0.0f || settings.aoIntensity < 0.0f ||
+      settings.volumeDensity < 0.0f || settings.volumeStart < 0.0f ||
+      settings.volumeSteps < 4 || settings.volumeSteps > 12 || settings.volumeDistance <= 0.0f) {
+    throw std::invalid_argument("Render3D effect tuning values are outside their supported ranges");
+  }
+}
+
 }  // namespace
 
 struct Renderer::Impl final {
@@ -628,7 +652,8 @@ struct Renderer::Impl final {
                          float aspect, const Cascades& cascades,
                          const std::array<lvk::TextureHandle, kMaxShadowCascades>& shadows,
                          core::Extent2D extent, std::uint32_t aoId, std::uint32_t depthId,
-                         std::uint32_t normalId, FrameSlot& slot) const {
+                         std::uint32_t normalId, FrameSlot& slot,
+                         const RenderSettings& settings) const {
     const DirectionalLight& directional = scene.lighting.directional;
     const glm::vec3 direction = safeNormalize(directional.direction, "directional light direction");
     FrameGpu frame;
@@ -651,31 +676,31 @@ struct Renderer::Impl final {
     frame.shadowMapSize = checkedTextureSize(directional.shadowMapSize);
     const float fogDensity = std::max(scene.sky.fogDensity, 0.0f);
     frame.environmentFogDensity = glm::vec4(scene.sky.fogColor, fogDensity);
-    const bool useIbl = renderSettings.ibl && slot.environment != nullptr;
+    const bool useIbl = settings.ibl && slot.environment != nullptr;
     if (useIbl) {
       frame.iblTextureIds = glm::uvec4(slot.environment->irradiance.index(),
                                       slot.environment->prefilteredSpecular.index(),
                                       iblBaker->brdfLut.index(), kNoTexture);
     }
     frame.iblParameters = glm::vec4(useIbl ? static_cast<float>(detail::ibl::Probe::mipCount) : 0.0f,
-                                    renderSettings.iblRotationRadians, 1.0f,
+                                    settings.iblRotationRadians, 1.0f,
                                     static_cast<float>(useIbl ? iblBaker->sampler.index()
                                                               : materialSamplers[0].index()));
     frame.effectFlags = glm::uvec4(static_cast<std::uint32_t>(useIbl),
-        static_cast<std::uint32_t>(renderSettings.ao), static_cast<std::uint32_t>(renderSettings.volume),
-        static_cast<std::uint32_t>(renderSettings.bloom));
-    frame.renderFlags = glm::uvec4(static_cast<std::uint32_t>(renderSettings.aa),
-        static_cast<std::uint32_t>(renderSettings.pointGlow), static_cast<std::uint32_t>(renderSettings.fog), 0U);
-    frame.outputParams = glm::vec4(renderSettings.exposureEV, static_cast<float>(renderSettings.toneMap), 0.0f, 0.0f);
+        static_cast<std::uint32_t>(settings.ao), static_cast<std::uint32_t>(settings.volume),
+        static_cast<std::uint32_t>(settings.bloom));
+    frame.renderFlags = glm::uvec4(static_cast<std::uint32_t>(settings.aa),
+        static_cast<std::uint32_t>(settings.pointGlow), static_cast<std::uint32_t>(settings.fog), 0U);
+    frame.outputParams = glm::vec4(settings.exposureEV, static_cast<float>(settings.toneMap), 0.0f, 0.0f);
     frame.cameraPlanes = glm::vec4(scene.camera.nearPlane, scene.camera.farPlane,
                                    static_cast<float>(extent.width), static_cast<float>(extent.height));
-    frame.bloomParameters = glm::vec4(renderSettings.bloomThreshold, renderSettings.bloomSoftKnee,
-                                      renderSettings.bloomIntensity, 0.0f);
-    frame.aoParameters = glm::vec4(renderSettings.aoRadius, renderSettings.aoIntensity,
+    frame.bloomParameters = glm::vec4(settings.bloomThreshold, settings.bloomSoftKnee,
+                                      settings.bloomIntensity, 0.0f);
+    frame.aoParameters = glm::vec4(settings.aoRadius, settings.aoIntensity,
                                    kAoDepthBias, kAoDenoiseStrength);
-    frame.volumeParameters = glm::vec4(renderSettings.volumeDensity, renderSettings.volumeStart,
-                                       static_cast<float>(renderSettings.volumeSteps),
-                                       renderSettings.volumeDistance);
+    frame.volumeParameters = glm::vec4(settings.volumeDensity, settings.volumeStart,
+                                       static_cast<float>(settings.volumeSteps),
+                                       settings.volumeDistance);
     frame.screenTextureIds = glm::uvec4(aoId, depthId, normalId, kNoTexture);
     for (std::uint32_t variant = 0; variant < materialSamplers.size(); ++variant) {
       frame.materialSamplers[variant] = materialSamplers[variant].index();
@@ -903,7 +928,7 @@ struct Renderer::Impl final {
     commands.cmdEndRendering();
   }
 
-  void renderFrame(const Scene& scene) {
+  void renderFrame(const Scene& scene, const RenderSettings& settings) {
     validateEnvironment(scene);
     const std::uint32_t slotIndex = graphics::beginFrame(device);
     FrameSlot& slot = frameSlots.at(slotIndex);
@@ -977,7 +1002,7 @@ struct Renderer::Impl final {
     }
 
     glm::vec3 sunDirection{};
-    if (renderSettings.ibl) {
+    if (settings.ibl) {
       sunDirection = ensureEnvironment(slot, scene);
     } else {
       slot.environment.reset();
@@ -1001,14 +1026,14 @@ struct Renderer::Impl final {
     lvk::TextureHandle ao{};
     const core::Extent2D halfExtent{extent.width / 2U + extent.width % 2U,
                                     extent.height / 2U + extent.height % 2U};
-    if (renderSettings.ao) {
+    if (settings.ao) {
       normal = ensureTarget(slot, slot.normal, "Prepass.Normal", extent, lvk::Format_RGBA_F16);
       aoRaw = ensureTarget(slot, slot.aoRaw, "AO.Raw", halfExtent, lvk::Format_R_UN8);
       ao = ensureTarget(slot, slot.ao, "AO", extent, lvk::Format_R_UN8);
     }
     lvk::TextureHandle scatter{};
     lvk::TextureHandle scatteredHdr{};
-    if (renderSettings.volume) {
+    if (settings.volume) {
       scatter = ensureTarget(slot, slot.scatter, "Scatter", halfExtent, lvk::Format_RGBA_F16);
       scatteredHdr = ensureTarget(slot, slot.scatteredHdr, "Scattered.HDR",
                                   extent, lvk::Format_RGBA_F16);
@@ -1020,7 +1045,7 @@ struct Renderer::Impl final {
         "Bloom.Up.0", "Bloom.Up.1", "Bloom.Up.2",
         "Bloom.Up.3", "Bloom.Up.4", "Bloom.Up.5"};
     std::size_t bloomLevelCount = 0;
-    if (renderSettings.bloom) {
+    if (settings.bloom) {
       core::Extent2D bloomExtent = halfExtent;
       while (bloomLevelCount < slot.bloomDown.size()) {
         (void)ensureTarget(slot, slot.bloomDown[bloomLevelCount], bloomDownNames[bloomLevelCount],
@@ -1037,11 +1062,11 @@ struct Renderer::Impl final {
       }
     }
     const lvk::TextureHandle finalTarget = graphics::colorTarget(device);
-    const lvk::TextureHandle toneTarget = renderSettings.aa
+    const lvk::TextureHandle toneTarget = settings.aa
         ? ensureTarget(slot, slot.toneMapped, "Post.ToneMapped", extent, lvk::Format_RGBA_UN8) : finalTarget;
-    const std::uint32_t aoId = renderSettings.ao ? ao.index() : kNoTexture;
+    const std::uint32_t aoId = settings.ao ? ao.index() : kNoTexture;
     const FrameGpu frame = makeFrameData(scene, viewProjection, aspect, cascades, shadows, extent, aoId,
-                                         depth.index(), renderSettings.ao ? normal.index() : kNoTexture, slot);
+                                         depth.index(), settings.ao ? normal.index() : kNoTexture, slot, settings);
     requireResult(context.upload(slot.frameBuffer, &frame, sizeof(frame)), "LVK upload frame-slot data");
 
     lvk::ICommandBuffer& commands = context.acquireCommandBuffer();
@@ -1053,7 +1078,7 @@ struct Renderer::Impl final {
       drawShadowPass(commands, slot, shadows[cascade], cascade, shadowSize, frameAddress);
     }
 
-    if (renderSettings.ao) {
+    if (settings.ao) {
       drawPrepass(commands, slot, extent, depth, normal, frameAddress);
       slot.sampledImages = {depth, normal};
       const auto aoPush = fullscreenPush(frameAddress, gpu::FullscreenOp::AO, 0,
@@ -1065,11 +1090,11 @@ struct Renderer::Impl final {
       drawAirPass(commands, aoDenoisePipeline, ao, extent, slot.sampledImages, denoisePush);
     }
 
-    drawSkyOpaque(commands, slot, extent, hdr, depth, renderSettings.ao, frameAddress,
+    drawSkyOpaque(commands, slot, extent, hdr, depth, settings.ao, frameAddress,
                   shadows, cascades.count, ao, scene.sky.enabled);
 
     lvk::TextureHandle resolvedHdr = hdr;
-    if (renderSettings.volume) {
+    if (settings.volume) {
       slot.sampledImages = {depth};
       for (std::uint32_t i = 0; i < cascades.count; ++i) addSampled(slot.sampledImages, shadows[i]);
       const auto scatterPush = fullscreenPush(frameAddress, gpu::FullscreenOp::Scatter, 0,
@@ -1088,7 +1113,7 @@ struct Renderer::Impl final {
                       shadows, cascades.count, ao);
 
     lvk::TextureHandle bloomOutput{};
-    if (renderSettings.bloom) {
+    if (settings.bloom) {
       lvk::TextureHandle previous = resolvedHdr;
       core::Extent2D previousExtent = extent;
       for (std::size_t level = 0; level < bloomLevelCount; ++level) {
@@ -1126,15 +1151,15 @@ struct Renderer::Impl final {
 
     slot.sampledImages.clear();
     addSampled(slot.sampledImages, resolvedHdr);
-    if (renderSettings.bloom) addSampled(slot.sampledImages, bloomOutput);
-    const glm::uvec4 toneSources{resolvedHdr.index(), renderSettings.bloom ? bloomOutput.index() : kNoTexture,
+    if (settings.bloom) addSampled(slot.sampledImages, bloomOutput);
+    const glm::uvec4 toneSources{resolvedHdr.index(), settings.bloom ? bloomOutput.index() : kNoTexture,
                                  kNoTexture, kNoTexture};
     const auto tonePush = fullscreenPush(frameAddress, gpu::FullscreenOp::ToneMap, 0,
                                          toneSources, extent, extent);
     drawPost(commands, detail::PostPass::ToneMap, toneTarget, lvk::Format_RGBA_UN8,
              extent, slot.sampledImages, tonePush);
 
-    if (renderSettings.aa) {
+    if (settings.aa) {
       slot.sampledImages = {toneTarget};
       const auto fxaaPush = fullscreenPush(frameAddress, gpu::FullscreenOp::FXAA, 0,
           glm::uvec4(toneTarget.index(), kNoTexture, kNoTexture, kNoTexture), extent, extent);
@@ -1205,31 +1230,16 @@ void Renderer::updateTexture(const TextureHandle& texture, std::span<const std::
 }
 
 void Renderer::renderFrame(const wyrm::Scene& scene) {
-  impl_->renderFrame(scene);
+  impl_->renderFrame(scene, impl_->renderSettings);
+}
+
+void Renderer::renderFrame(const wyrm::Scene& scene, const RenderSettings& settings) {
+  validateSettings(settings);
+  impl_->renderFrame(scene, settings);
 }
 
 void Renderer::setSettings(const RenderSettings& settings) {
-  const auto finite = [](float value) { return std::isfinite(value); };
-  if (!finite(settings.exposureEV) || !finite(settings.iblRotationRadians) ||
-      !finite(settings.bloomThreshold) || !finite(settings.bloomSoftKnee) ||
-      !finite(settings.bloomIntensity) || !finite(settings.aoRadius) ||
-      !finite(settings.aoIntensity) || !finite(settings.volumeDensity) ||
-      !finite(settings.volumeStart) || !finite(settings.volumeDistance)) {
-    throw std::invalid_argument("Render3D settings must be finite");
-  }
-  if (settings.exposureEV < -16.0f || settings.exposureEV > 16.0f) {
-    throw std::invalid_argument("Render3D exposureEV must be within [-16,16]");
-  }
-  if (settings.toneMap != ToneMap::ACES && settings.toneMap != ToneMap::Linear) {
-    throw std::invalid_argument("Render3D settings contain an unknown tone mapper");
-  }
-  if (settings.bloomThreshold < 0.0f || settings.bloomSoftKnee < 0.0f ||
-      settings.bloomSoftKnee > 1.0f || settings.bloomIntensity < 0.0f ||
-      settings.aoRadius <= 0.0f || settings.aoIntensity < 0.0f ||
-      settings.volumeDensity < 0.0f || settings.volumeStart < 0.0f ||
-      settings.volumeSteps < 4 || settings.volumeSteps > 12 || settings.volumeDistance <= 0.0f) {
-    throw std::invalid_argument("Render3D effect tuning values are outside their supported ranges");
-  }
+  validateSettings(settings);
   impl_->renderSettings = settings;
 }
 
