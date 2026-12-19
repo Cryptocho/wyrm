@@ -71,9 +71,14 @@ if(TARGET wyrm::graphics)
   wyrm_add_test(graphics_device "$<TARGET_FILE:wyrm_graphics_test>"
     ${_wyrm_validation_argument})
   set(_wyrm_missing_vulkan_driver "${CMAKE_CURRENT_BINARY_DIR}/wyrm-missing-vulkan-driver.json")
+  set(_wyrm_no_vulkan_environment
+    "VK_DRIVER_FILES=${_wyrm_missing_vulkan_driver}"
+    "VK_ICD_FILENAMES=${_wyrm_missing_vulkan_driver}"
+    "VK_LOADER_DRIVERS_DISABLE=*"
+    "VK_LOADER_DRIVERS_SELECT=")
   wyrm_add_test(graphics_no_vulkan_device "$<TARGET_FILE:wyrm_graphics_test>" --no-vulkan-device)
-  set_tests_properties(graphics_no_vulkan_device PROPERTIES ENVIRONMENT
-    "VK_DRIVER_FILES=${_wyrm_missing_vulkan_driver};VK_ICD_FILENAMES=${_wyrm_missing_vulkan_driver}")
+  set_tests_properties(graphics_no_vulkan_device PROPERTIES
+    ENVIRONMENT "${_wyrm_no_vulkan_environment}")
 
   add_executable(wyrm_graphics_triangle_test graphics/triangle_test.cpp)
   target_link_libraries(wyrm_graphics_triangle_test PRIVATE wyrm::graphics)
