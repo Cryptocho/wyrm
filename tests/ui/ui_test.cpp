@@ -195,6 +195,117 @@ void runInteractionChecks(wyrm::graphics::Device& device, wyrm::render2d::Font& 
   declareButtons(ui, input, style);
   require(!ui.capturesPointer() && !ui.clicked("first") && !ui.clicked("second"),
           "Input cancellation must abandon pointer capture without clicking");
+
+  const auto makeGestureInput = [&](wyrm::ui::Context& gestureUi, wyrm::core::InputState& gestureInput) {
+    gestureInput.setMousePosition({120.0f, 120.0f});
+    gestureInput.beginStep();
+    declareButtons(gestureUi, gestureInput, style);
+  };
+
+  {
+    Context gestureUi(font);
+    wyrm::core::InputState gestureInput;
+    makeGestureInput(gestureUi, gestureInput);
+    const auto gestureButton = gestureUi.bounds("first").rect;
+    const glm::vec2 gestureCenter{gestureButton.x + gestureButton.width * 0.5f,
+                                  gestureButton.y + gestureButton.height * 0.5f};
+
+    gestureInput.setMousePosition(gestureCenter);
+    gestureInput.setMouseButton(wyrm::core::MouseButton::Left, true);
+    gestureInput.setMousePosition({120.0f, 120.0f});
+    gestureInput.setMouseButton(wyrm::core::MouseButton::Left, false);
+    gestureInput.beginStep();
+    declareButtons(gestureUi, gestureInput, style);
+    require(gestureUi.capturesPointer() && !gestureUi.clicked("first"),
+            "A UI-origin gesture released outside before beginStep must capture through release without clicking");
+
+    gestureInput.beginStep();
+    declareButtons(gestureUi, gestureInput, style);
+    require(!gestureUi.capturesPointer(), "A same-step UI-origin release must end pointer capture on the next step");
+  }
+
+  {
+    Context gestureUi(font);
+    wyrm::core::InputState gestureInput;
+    makeGestureInput(gestureUi, gestureInput);
+    const auto gestureButton = gestureUi.bounds("first").rect;
+    const glm::vec2 gestureCenter{gestureButton.x + gestureButton.width * 0.5f,
+                                  gestureButton.y + gestureButton.height * 0.5f};
+
+    gestureInput.setMousePosition({120.0f, 120.0f});
+    gestureInput.setMouseButton(wyrm::core::MouseButton::Left, true);
+    gestureInput.setMousePosition(gestureCenter);
+    gestureInput.setMouseButton(wyrm::core::MouseButton::Left, false);
+    gestureInput.beginStep();
+    declareButtons(gestureUi, gestureInput, style);
+    require(!gestureUi.capturesPointer() && !gestureUi.clicked("first"),
+            "A gesture started outside must not be captured or activated after moving inside before beginStep");
+  }
+
+  {
+    Context gestureUi(font);
+    wyrm::core::InputState gestureInput;
+    makeGestureInput(gestureUi, gestureInput);
+    const auto gestureButton = gestureUi.bounds("first").rect;
+    const glm::vec2 gestureCenter{gestureButton.x + gestureButton.width * 0.5f,
+                                  gestureButton.y + gestureButton.height * 0.5f};
+
+    gestureInput.setMousePosition(gestureCenter);
+    gestureInput.setMouseButton(wyrm::core::MouseButton::Left, true);
+    gestureInput.setMousePosition({120.0f, 120.0f});
+    gestureInput.beginStep();
+    declareButtons(gestureUi, gestureInput, style);
+    require(gestureUi.capturesPointer() && gestureUi.interaction("first").pressed &&
+                !gestureUi.interaction("first").hovered,
+            "A UI-origin held gesture must capture the pressed control even when it moves before beginStep");
+    gestureInput.setMouseButton(wyrm::core::MouseButton::Left, false);
+    gestureInput.beginStep();
+    declareButtons(gestureUi, gestureInput, style);
+    require(gestureUi.capturesPointer() && !gestureUi.clicked("first"),
+            "A held UI-origin gesture released outside must retain capture through release without clicking");
+    gestureInput.beginStep();
+    declareButtons(gestureUi, gestureInput, style);
+    require(!gestureUi.capturesPointer(), "A captured release must not repeat on a catch-up step");
+  }
+
+  {
+    Context gestureUi(font);
+    wyrm::core::InputState gestureInput;
+    makeGestureInput(gestureUi, gestureInput);
+    const auto gestureButton = gestureUi.bounds("first").rect;
+    const glm::vec2 gestureCenter{gestureButton.x + gestureButton.width * 0.5f,
+                                  gestureButton.y + gestureButton.height * 0.5f};
+
+    gestureInput.setMousePosition({120.0f, 120.0f});
+    gestureInput.setMouseButton(wyrm::core::MouseButton::Left, true);
+    gestureInput.setMousePosition(gestureCenter);
+    gestureInput.beginStep();
+    declareButtons(gestureUi, gestureInput, style);
+    require(!gestureUi.capturesPointer() && !gestureUi.interaction("first").pressed,
+            "A held gesture started outside must not be stolen by a UI control after moving inside before beginStep");
+    gestureInput.setMouseButton(wyrm::core::MouseButton::Left, false);
+    gestureInput.beginStep();
+    declareButtons(gestureUi, gestureInput, style);
+    require(!gestureUi.capturesPointer() && !gestureUi.clicked("first"),
+            "A gesture started outside must not activate the UI on release inside");
+  }
+
+  {
+    Context gestureUi(font);
+    wyrm::core::InputState gestureInput;
+    makeGestureInput(gestureUi, gestureInput);
+    const auto gestureButton = gestureUi.bounds("first").rect;
+    const glm::vec2 gestureCenter{gestureButton.x + gestureButton.width * 0.5f,
+                                  gestureButton.y + gestureButton.height * 0.5f};
+
+    gestureInput.setMousePosition(gestureCenter);
+    gestureInput.setMouseButton(wyrm::core::MouseButton::Left, true);
+    gestureInput.setMouseButton(wyrm::core::MouseButton::Left, false);
+    gestureInput.beginStep();
+    declareButtons(gestureUi, gestureInput, style);
+    require(gestureUi.clicked("first") && gestureUi.capturesPointer(),
+            "A same-step press and release on a UI button must still click normally");
+  }
 }
 
 void runTransparentTextFieldChecks(wyrm::graphics::Device& device, wyrm::render2d::Font& font,

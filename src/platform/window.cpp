@@ -176,6 +176,7 @@ struct Window::Impl final {
   struct ButtonChange final {
     core::MouseButton button;
     bool down;
+    glm::vec2 position;
   };
 
   GLFWwindow* window = nullptr;
@@ -265,8 +266,13 @@ void Window::Impl::mouseButtonCallback(GLFWwindow* window, int button, int actio
   if (!impl || (action != GLFW_PRESS && action != GLFW_RELEASE)) return;
   const auto mapped = coreMouseButton(button);
   if (!mapped) return;
+  double cursorX = 0.0;
+  double cursorY = 0.0;
+  glfwGetCursorPos(window, &cursorX, &cursorY);
+  const auto scale = windowFramebufferScale(window);
+  const glm::vec2 position{static_cast<float>(cursorX) * scale.x, static_cast<float>(cursorY) * scale.y};
   captureCallbackError(*impl, [&] {
-    impl->pendingButtons.push_back({*mapped, action == GLFW_PRESS});
+    impl->pendingButtons.push_back({*mapped, action == GLFW_PRESS, position});
   });
 }
 
@@ -409,6 +415,7 @@ void Window::pollEvents(core::InputState& input) const {
   }
   impl_->pendingKeys.clear();
   for (const auto& change : impl_->pendingButtons) {
+    input.setMousePosition(change.position);
     input.setMouseButton(change.button, change.down);
   }
   impl_->pendingButtons.clear();

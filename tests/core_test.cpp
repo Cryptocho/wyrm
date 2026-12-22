@@ -142,6 +142,20 @@ void testInputState() {
          "mouse position or accumulated transient input was incorrect");
   expect(input.textInput() == std::string{"\xe4\xbd\xa0!"}, "UTF-8 text input was not preserved");
 
+  InputState pointerEvents;
+  pointerEvents.setMousePosition({10.0f, 20.0f});
+  pointerEvents.setMouseButton(MouseButton::Left, true);
+  pointerEvents.setMousePosition({80.0f, 90.0f});
+  pointerEvents.setMouseButton(MouseButton::Left, false);
+  pointerEvents.beginStep();
+  expect(near(pointerEvents.mousePressPosition(MouseButton::Left), {10.0f, 20.0f}) &&
+             near(pointerEvents.mousePosition(), {80.0f, 90.0f}),
+         "mouse press position did not preserve the press edge independently from the final pointer position");
+  pointerEvents.beginStep();
+  expect(!pointerEvents.mousePressed(MouseButton::Left) &&
+             near(pointerEvents.mousePressPosition(MouseButton::Left), {}),
+         "mouse press position repeated after its edge was consumed");
+
   input.beginStep();
   expect(!input.keyPressed(Key::B) && !input.keyReleased(Key::B) && !input.mousePressed(MouseButton::Left) &&
              !input.mouseReleased(MouseButton::Left) && near(input.mouseDelta(), {}) && near(input.scrollDelta(), {}) &&

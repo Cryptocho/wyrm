@@ -1592,6 +1592,7 @@ struct Context::Impl final {
   std::vector<Result> results;
   Clay_RenderCommandArray commands{};
   glm::vec2 pointer{};
+  glm::vec2 inputPressPosition{};
   glm::vec2 scroll{};
   float deltaTime = 1.0f / 60.0f;
   bool inputDown = false;
@@ -1630,6 +1631,7 @@ void Context::begin(const core::InputState& input, glm::vec2 viewport, float del
   impl_->setCurrent();
   const bool previousPreeditActive = impl_->preeditActive;
   impl_->pointer = input.mousePosition();
+  impl_->inputPressPosition = input.mousePressPosition(core::MouseButton::Left);
   impl_->scroll = input.scrollDelta();
   impl_->deltaTime = std::max(deltaTime, 0.0f);
   impl_->inputCancelled = input.cancelled();
@@ -1818,11 +1820,27 @@ void Context::finish() {
       hoveredNode = result.node;
     }
   }
+  std::uint32_t pressedId = 0;
+  Impl::Node* pressedNode = nullptr;
+  if (impl_->inputPressed) {
+    Clay_SetPointerState({impl_->inputPressPosition.x, impl_->inputPressPosition.y}, true);
+    for (const auto& result : impl_->results) {
+      if (Clay_PointerOver(result.node->clayId)) {
+        pressedId = result.clayId;
+        pressedNode = result.node;
+      }
+    }
+    Clay_SetPointerState({impl_->pointer.x, impl_->pointer.y}, impl_->inputDown);
+  }
   const std::uint32_t previousCapturedId = impl_->capturedId;
   const bool previousCapturedControl = impl_->capturedPointerControl;
   std::uint32_t clickedId = 0;
   const bool capturedThroughStep =
       previousCapturedControl && (impl_->inputDown || impl_->inputReleased);
+  const bool pressedPointerControl =
+      pressedNode != nullptr &&
+      (pressedNode->kind == Impl::Kind::Button || pressedNode->kind == Impl::Kind::TextField ||
+       pressedNode->kind == Impl::Kind::TextArea);
   if (impl_->inputReleased) {
     if (previousCapturedId != 0) {
       for (const auto& result : impl_->results) {
@@ -1831,46 +1849,42 @@ void Context::finish() {
           break;
         }
       }
-    } else if (impl_->inputPressed && !impl_->inputDown) {
-      clickedId = hoveredId;
+    } else if (impl_->inputPressed && !impl_->inputDown && pressedId != 0 && pressedId == hoveredId) {
+      clickedId = pressedId;
     }
     impl_->capturedId = 0;
     impl_->capturedPointerControl = false;
   }
   if (impl_->inputPressed && impl_->inputDown) {
-    impl_->capturedId = hoveredId;
-    impl_->capturedPointerControl = false;
-    impl_->capturedPointerControl =
-        hoveredNode != nullptr &&
-        (hoveredNode->kind == Impl::Kind::Button || hoveredNode->kind == Impl::Kind::TextField ||
-         hoveredNode->kind == Impl::Kind::TextArea);
+    impl_->capturedId = pressedId;
+    impl_->capturedPointerControl = pressedPointerControl;
   }
   bool clickedFieldWasAlreadyFocused = false;
   if (impl_->inputPressed) {
-    if (hoveredNode != nullptr &&
-        (hoveredNode->kind == Impl::Kind::TextField || hoveredNode->kind == Impl::Kind::TextArea)) {
-      clickedFieldWasAlreadyFocused = impl_->focusedFieldId == hoveredNode->id;
-      if (impl_->focusedFieldId != hoveredNode->id) {
+    if (pressedNode != nullptr &&
+        (pressedNode->kind == Impl::Kind::TextField || pressedNode->kind == Impl::Kind::TextArea)) {
+      clickedFieldWasAlreadyFocused = impl_->focusedFieldId == pressedNode->id;
+      if (impl_->focusedFieldId != pressedNode->id) {
         impl_->preeditText.clear();
         impl_->preeditCaret = 0;
         impl_->preeditActive = false;
         impl_->suppressCompositionKeys = false;
-        impl_->focusedFieldId = hoveredNode->id;
-        impl_->edit.originalValue = hoveredNode->text;
-        impl_->edit.lastValue = hoveredNode->text;
-        impl_->edit.caret = hoveredNode->text.size();
+        impl_->focusedFieldId = pressedNode->id;
+        impl_->edit.originalValue = pressedNode->text;
+        impl_->edit.lastValue = pressedNode->text;
+        impl_->edit.caret = pressedNode->text.size();
         impl_->edit.anchor = impl_->edit.caret;
         impl_->edit.displayStart = 0;
-        impl_->edit.displayEnd = hoveredNode->text.size();
+        impl_->edit.displayEnd = pressedNode->text.size();
         impl_->edit.preferredColumn = std::numeric_limits<std::size_t>::max();
         impl_->edit.undo.clear();
         impl_->edit.redo.clear();
       }
-      hoveredNode->preeditText = impl_->preeditText;
-      hoveredNode->preeditCaret = utf8BoundaryAtOrBefore(hoveredNode->preeditText, impl_->preeditCaret);
+      pressedNode->preeditText = impl_->preeditText;
+      pressedNode->preeditCaret = utf8BoundaryAtOrBefore(pressedNode->preeditText, impl_->preeditCaret);
       impl_->focusedFieldDeclared = true;
       impl_->keyboardCaptureThisStep = true;
-      impl_->scrollCaretThisStep = hoveredNode->kind == Impl::Kind::TextArea;
+      impl_->scrollCaretThisStep = pressedNode->kind == Impl::Kind::TextArea;
     } else {
       impl_->focusedFieldId.clear();
       impl_->edit.originalValue.clear();
@@ -2035,7 +2049,9 @@ void Context::finish() {
                 result.node->kind == Impl::Kind::TextArea);
       });
   impl_->pointerCaptureThisStep =
-      capturedThroughStep || (impl_->capturedPointerControl && impl_->inputDown) || clickedControl;
+      capturedThroughStep ||
+      (impl_->inputPressed && impl_->inputReleased && pressedPointerControl) ||
+      (impl_->capturedPointerControl && impl_->inputDown) || clickedControl;
   impl_->textInputArea.reset();
   if (!impl_->focusedFieldId.empty()) {
     for (const auto& result : impl_->results) {
