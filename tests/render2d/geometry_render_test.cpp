@@ -77,6 +77,8 @@ int main(int argc, char** argv) {
                  "rounded rectangle should leave its clipped corner transparent");
     requirePixel(pixelAt(pixels, extent, 49, 12), {128, 0, 0, 255},
                  "translucent polyline join should composite once without an overlapping segment");
+    requirePixel(pixelAt(pixels, extent, 51, 10), {128, 0, 0, 255},
+                 "translucent polyline join should render its outer miter exactly once");
     return 0;
   } catch (const std::exception& error) {
     std::cerr << "render2d geometry render test failed: " << error.what() << '\n';

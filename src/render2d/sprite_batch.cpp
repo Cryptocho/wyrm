@@ -57,12 +57,13 @@ struct PushConstants final {
 static_assert(sizeof(PushConstants) == 28);
 static_assert(offsetof(PushConstants, sourcePremultiplied) == 24);
 
-struct LegacyPushConstants final {
+struct BasePushConstants final {
   std::uint32_t textureId;
   std::uint32_t samplerId;
   float extentWidth;
   float extentHeight;
 };
+static_assert(sizeof(BasePushConstants) == 16);
 
 struct EffectPushConstants final {
   std::uint32_t textureId;
@@ -797,7 +798,7 @@ struct SpriteBatch::Impl final {
       const std::uint32_t samplerId = run.texture.filter() == TextureFilter::Nearest
                                           ? nearestSampler.index()
                                           : linearSampler.index();
-      if (run.effect) {
+      if (run.effect && run.effect->usesEffectPushConstants) {
         const EffectPushConstants pushConstants{
             .textureId = textureId,
             .samplerId = samplerId,
@@ -812,8 +813,8 @@ struct SpriteBatch::Impl final {
             .parameters = run.parameters,
         };
         commandBuffer.cmdPushConstants(pushConstants);
-      } else if (legacyPushConstants) {
-        const LegacyPushConstants pushConstants{
+      } else if (run.effect || legacyPushConstants) {
+        const BasePushConstants pushConstants{
             .textureId = textureId,
             .samplerId = samplerId,
             .extentWidth = static_cast<float>(targetExtent.width),

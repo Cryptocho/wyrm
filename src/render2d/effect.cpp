@@ -227,7 +227,7 @@ void validateEffectInput(const SpvReflectInterfaceVariable& input) {
   }
 }
 
-void validateEffectShaderInterface(std::span<const std::uint32_t> fragmentSpirv) {
+bool validateEffectShaderInterface(std::span<const std::uint32_t> fragmentSpirv) {
   const ReflectedShader reflected(fragmentSpirv, "render2d effect fragment SPIR-V");
   const SpvReflectShaderModule& module = reflected.module();
   if (module.shader_stage != SPV_REFLECT_SHADER_STAGE_FRAGMENT_BIT) {
@@ -274,8 +274,11 @@ void validateEffectShaderInterface(std::span<const std::uint32_t> fragmentSpirv)
     }
   }
 
-  if (module.push_constant_block_count != 1) {
-    effectInterfaceError("the fragment shader must declare exactly one Wyrm effect push block");
+  if (module.push_constant_block_count > 1) {
+    effectInterfaceError("the fragment shader must declare at most one Wyrm effect push block");
+  }
+  if (module.push_constant_block_count == 0) {
+    return false;
   }
   const SpvReflectBlockVariable& push = module.push_constant_blocks[0];
   if (push.offset != 0 || push.size < 96) {
@@ -290,6 +293,7 @@ void validateEffectShaderInterface(std::span<const std::uint32_t> fragmentSpirv)
   requirePushMember(push, "sourcePremultiplied", 24, 4, "uint32", isUnsigned32);
   requirePushMember(push, "additionalPremultiplied", 28, 4, "uint32", isUnsigned32);
   requirePushMember(push, "parameters", 32, 64, "float[16]", isFloatParameterArray);
+  return true;
 }
 
 }  // namespace
@@ -297,7 +301,7 @@ void validateEffectShaderInterface(std::span<const std::uint32_t> fragmentSpirv)
 Effect::Impl::Impl(graphics::Device& device, std::span<const std::uint32_t> fragmentSpirv,
                    std::initializer_list<std::string_view> floatParameters)
     : context(&graphics::context(device)) {
-  validateEffectShaderInterface(fragmentSpirv);
+  usesEffectPushConstants = validateEffectShaderInterface(fragmentSpirv);
   if (floatParameters.size() > kEffectFloatParameterCount) {
     throw std::invalid_argument("effect declares more than 16 float parameters");
   }

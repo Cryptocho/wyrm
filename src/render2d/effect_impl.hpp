@@ -29,6 +29,7 @@ struct Effect::Impl final {
   std::array<lvk::Holder<lvk::RenderPipelineHandle>, 4> pipelines;
   std::vector<std::pair<std::string, std::uint32_t>> parameterIndices;
   EffectParameters parameters{};
+  bool usesEffectPushConstants = false;
   std::shared_ptr<Texture::Impl> sampledTexture;
   std::shared_ptr<Canvas::Impl> sampledCanvas;
 };

@@ -14,6 +14,7 @@ namespace wyrm::render2d::detail {
 namespace {
 
 constexpr double kTau = 2.0 * std::numbers::pi_v<double>;
+constexpr double kMiterLimit = 4.0;
 constexpr std::uint32_t kMaximumSegments = 4096;
 
 struct Point final {
@@ -350,6 +351,40 @@ Polygon segmentRectangle(glm::vec2 from, glm::vec2 to, double halfThickness) {
   return rectangle;
 }
 
+Polygon outerJoin(Point vertex, Point incoming, Point outgoing, double halfThickness) {
+  const Point incomingEdge = vertex - incoming;
+  const Point outgoingEdge = outgoing - vertex;
+  const Point incomingDirection = incomingEdge * (1.0 / length(incomingEdge));
+  const Point outgoingDirection = outgoingEdge * (1.0 / length(outgoingEdge));
+  const double turn = cross(incomingDirection, outgoingDirection);
+  if (std::abs(turn) <= 1.0e-12) {
+    return {};
+  }
+
+  const double outerSide = turn > 0.0 ? -1.0 : 1.0;
+  const Point incomingNormal{-incomingDirection.y * outerSide,
+                             incomingDirection.x * outerSide};
+  const Point outgoingNormal{-outgoingDirection.y * outerSide,
+                             outgoingDirection.x * outerSide};
+  const Point incomingOuter = vertex + incomingNormal * halfThickness;
+  const Point outgoingOuter = vertex + outgoingNormal * halfThickness;
+  const double alongIncoming =
+      cross(outgoingOuter - incomingOuter, outgoingDirection) / turn;
+  const Point miter = incomingOuter + incomingDirection * alongIncoming;
+  const double miterRatio = length(miter - vertex) / halfThickness;
+  Polygon join;
+  if (std::isfinite(miterRatio) && miterRatio <= kMiterLimit) {
+    join = {vertex, incomingOuter, miter, outgoingOuter};
+  } else {
+    // A bevel keeps near-reversals bounded instead of extending a long miter.
+    join = {vertex, incomingOuter, outgoingOuter};
+  }
+  if (signedAreaTwice(join) < 0.0) {
+    std::reverse(join.begin(), join.end());
+  }
+  return join;
+}
+
 void appendPolygon(TriangleMesh& mesh, std::span<const Point> polygon) {
   std::vector<glm::vec2> points;
   points.reserve(polygon.size());
@@ -358,6 +393,16 @@ void appendPolygon(TriangleMesh& mesh, std::span<const Point> polygon) {
   }
   const TriangleMesh fill = fillConvex(points);
   mesh.insert(mesh.end(), fill.begin(), fill.end());
+}
+
+void subtractFrom(std::vector<Polygon>& uncovered, std::span<const Point> cover) {
+  std::vector<Polygon> remaining;
+  for (const Polygon& candidate : uncovered) {
+    std::vector<Polygon> pieces = subtractConvex(candidate, cover);
+    remaining.insert(remaining.end(), std::make_move_iterator(pieces.begin()),
+                     std::make_move_iterator(pieces.end()));
+  }
+  uncovered = std::move(remaining);
 }
 
 std::vector<glm::vec2> ellipsePoints(glm::vec2 center, glm::vec2 radii,
@@ -649,27 +694,53 @@ TriangleMesh tessellatePolyline(std::span<const glm::vec2> points, float thickne
       firstSegment = segment;
     }
 
-    std::vector<Polygon> uncovered;
-    uncovered.push_back(segment);
-    const auto subtract = [&uncovered](std::span<const Point> cover) {
-      std::vector<Polygon> remaining;
-      for (const Polygon& candidate : uncovered) {
-        std::vector<Polygon> pieces = subtractConvex(candidate, cover);
-        remaining.insert(remaining.end(), std::make_move_iterator(pieces.begin()),
-                         std::make_move_iterator(pieces.end()));
-      }
-      uncovered = std::move(remaining);
-    };
+    std::vector<Polygon> uncovered{segment};
     if (i != 0) {
-      subtract(previousSegment);
+      subtractFrom(uncovered, previousSegment);
     }
     if (closed && i + 1 == segmentCount && i != 0) {
-      subtract(firstSegment);
+      subtractFrom(uncovered, firstSegment);
     }
     for (const Polygon& piece : uncovered) {
       appendPolygon(mesh, piece);
     }
     previousSegment = std::move(segment);
+  }
+
+  const std::size_t firstJoin = closed ? 0 : 1;
+  const std::size_t endJoin = closed ? path.size() : path.size() - 1;
+  std::vector<Polygon> firstJoinPieces;
+  std::vector<Polygon> previousJoinPieces;
+  for (std::size_t i = firstJoin; i < endJoin; ++i) {
+    const std::size_t previous = (i + path.size() - 1) % path.size();
+    const std::size_t next = (i + 1) % path.size();
+    Polygon join = outerJoin(asPoint(path[i]), asPoint(path[previous]),
+                             asPoint(path[next]), halfThickness);
+    std::vector<Polygon> uncovered;
+    if (hasArea(join)) {
+      uncovered.push_back(std::move(join));
+    }
+    if (uncovered.size() == 1 && uncovered.front().size() == 3) {
+      subtractFrom(uncovered, segmentRectangle(path[previous], path[i], halfThickness));
+      subtractFrom(uncovered, segmentRectangle(path[i], path[next], halfThickness));
+    }
+    if (i > firstJoin) {
+      for (const Polygon& cover : previousJoinPieces) {
+        subtractFrom(uncovered, cover);
+      }
+    }
+    if (closed && i + 1 == endJoin && i != firstJoin) {
+      for (const Polygon& cover : firstJoinPieces) {
+        subtractFrom(uncovered, cover);
+      }
+    }
+    for (const Polygon& piece : uncovered) {
+      appendPolygon(mesh, piece);
+    }
+    if (i == firstJoin) {
+      firstJoinPieces = uncovered;
+    }
+    previousJoinPieces = std::move(uncovered);
   }
   return mesh;
 }

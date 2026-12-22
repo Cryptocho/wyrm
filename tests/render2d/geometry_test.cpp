@@ -62,6 +62,14 @@ bool containsStrict(const Triangle& triangle, glm::vec2 point) {
          (ab < -epsilon && bc < -epsilon && ca < -epsilon);
 }
 
+std::size_t triangleCoverage(const TriangleMesh& mesh, glm::vec2 point) {
+  std::size_t coveringTriangles = 0;
+  for (const Triangle& triangle : mesh) {
+    coveringTriangles += containsStrict(triangle, point) ? 1U : 0U;
+  }
+  return coveringTriangles;
+}
+
 void requireFiniteMesh(const TriangleMesh& mesh) {
   for (const Triangle& triangle : mesh) {
     for (const glm::vec2 point : {triangle.a, triangle.b, triangle.c}) {
@@ -216,19 +224,26 @@ void testPolylineJoinsAndDegeneratePaths() {
   using wyrm::render2d::detail::tessellatePolyline;
   const std::vector<glm::vec2> corner{{0.0f, 0.0f}, {10.0f, 0.0f}, {10.0f, 10.0f}};
   const TriangleMesh joined = tessellatePolyline(corner, 2.0f);
-  requireNear(meshArea(joined), 39.0, 1.0e-5,
-              "joined stroke should neither overlap nor leave a gap at its corner");
+  requireNear(meshArea(joined), 40.0, 1.0e-5,
+              "joined stroke should include its full bounded outer miter without overlap");
+  require(triangleCoverage(joined, {10.5f, -0.75f}) == 1 &&
+              triangleCoverage(joined, {10.75f, -0.25f}) == 1,
+          "both halves of a left-turn outer join must cover beyond both segment rectangles");
 
   for (float y = -0.95f; y <= 10.95f; y += 0.2f) {
     for (float x = -0.95f; x <= 10.95f; x += 0.2f) {
-      std::size_t coveringTriangles = 0;
-      for (const Triangle& triangle : joined) {
-        coveringTriangles += containsStrict(triangle, {x, y}) ? 1U : 0U;
-      }
-      require(coveringTriangles <= 1,
+      require(triangleCoverage(joined, {x, y}) <= 1,
               "ordinary polyline corner must not draw translucent pixels more than once");
     }
   }
+
+  const std::vector<glm::vec2> rightCorner{{0.0f, 0.0f}, {10.0f, 0.0f}, {10.0f, -10.0f}};
+  const TriangleMesh rightJoined = tessellatePolyline(rightCorner, 2.0f);
+  requireNear(meshArea(rightJoined), 40.0, 1.0e-5,
+              "right-turn join should include its bounded outer miter");
+  require(triangleCoverage(rightJoined, {10.5f, 0.75f}) == 1 &&
+              triangleCoverage(rightJoined, {10.75f, 0.1f}) == 1,
+          "both halves of a right-turn outer join must cover beyond both segment rectangles");
 
   const std::vector<glm::vec2> withDuplicates{{0.0f, 0.0f}, {0.0f, 0.0f},
                                                {10.0f, 0.0f}, {10.0f, 0.0f}};
@@ -248,21 +263,41 @@ void testPolylineJoinsAndDegeneratePaths() {
               "an A-B-A path should draw the two-point stroke once");
   const std::vector<glm::vec2> shortCorner{{0.0f, 0.0f}, {5.0f, 0.0f}, {5.0f, 100.0f}};
   const TriangleMesh shortJoined = tessellatePolyline(shortCorner, 20.0f);
-  requireNear(meshArea(shortJoined), 2050.0, 1.0e-4,
-              "a short segment at a thick right-angle join should composite as a union");
-  std::size_t shortJoinCoverage = 0;
-  for (const Triangle& triangle : shortJoined) {
-    shortJoinCoverage += containsStrict(triangle, {-2.5f, 9.0f}) ? 1U : 0U;
-  }
-  require(shortJoinCoverage == 1,
+  requireNear(meshArea(shortJoined), 2150.0, 1.0e-4,
+              "a short segment at a thick right-angle join should include the outer miter area");
+  require(triangleCoverage(shortJoined, {-2.5f, 9.0f}) == 1,
           "a short-segment right-angle join must not have overlapping triangle interiors");
+  require(triangleCoverage(shortJoined, {12.0f, -5.0f}) == 1,
+          "a short-segment outer join should cover beyond both segment rectangles");
+
+  const std::vector<glm::vec2> nearReversal{{0.0f, 0.0f}, {10.0f, 0.0f}, {0.1f, 0.1f}};
+  const TriangleMesh reversed = tessellatePolyline(nearReversal, 2.0f);
+  for (const Triangle& triangle : reversed) {
+    for (const glm::vec2 point : {triangle.a, triangle.b, triangle.c}) {
+      require(std::abs(point.x) < 20.0f && std::abs(point.y) < 2.0f,
+              "a near-reversal join must not create a long miter spike");
+    }
+  }
+
   const std::vector<glm::vec2> closed{{0.0f, 0.0f}, {10.0f, 0.0f}, {5.0f, 10.0f}, {0.0f, 0.0f}};
-  require(!tessellatePolyline(closed, 1.0f).empty(),
+  const TriangleMesh closedMesh = tessellatePolyline(closed, 1.0f);
+  require(!closedMesh.empty(),
           "a polyline explicitly returning to its start should use continuous closed joins");
+  require(triangleCoverage(closedMesh, {-0.5f, 0.1f}) == 1,
+          "the closing join must cover its outer corner exactly once");
+  for (float y = -0.45f; y <= 10.45f; y += 0.2f) {
+    for (float x = -0.45f; x <= 10.45f; x += 0.2f) {
+      require(triangleCoverage(closedMesh, {x, y}) <= 1,
+              "closed polyline joins must not draw translucent pixels more than once");
+    }
+  }
   requireFiniteMesh(joined);
+  requireFiniteMesh(rightJoined);
   requireFiniteMesh(straight);
   requireFiniteMesh(retracedLine);
   requireFiniteMesh(shortJoined);
+  requireFiniteMesh(reversed);
+  requireFiniteMesh(closedMesh);
 }
 
 }  // namespace

@@ -110,17 +110,75 @@ int main() {
     requireFrame(justBeforeBoundary, 1);
 
     SpriteAnimation decimalLoopDirect(SpriteClip(frames, 0.1), PlaybackMode::Loop);
-    decimalLoopDirect.update(0.6);
+    decimalLoopDirect.update(0.3);
     SpriteAnimation decimalLoopSplit(SpriteClip(frames, 0.1), PlaybackMode::Loop);
-    decimalLoopSplit.update(0.3);
-    decimalLoopSplit.update(0.3);
-    requireFrame(decimalLoopDirect, 2);
+    decimalLoopSplit.update(0.1);
+    decimalLoopSplit.update(0.1);
+    decimalLoopSplit.update(0.1);
+    requireFrame(decimalLoopDirect, 0);
     requireFrame(decimalLoopSplit, decimalLoopDirect.frameIndex());
-    SpriteAnimation decimalLoopExact(SpriteClip(frames, 0.1), PlaybackMode::Loop);
-    decimalLoopExact.update(0.1);
-    decimalLoopExact.update(0.1);
-    decimalLoopExact.update(0.1);
-    requireFrame(decimalLoopExact, 0);
+
+    SpriteAnimation decimalLoopTwoCyclesDirect(SpriteClip(frames, 0.1), PlaybackMode::Loop);
+    decimalLoopTwoCyclesDirect.update(0.6);
+    SpriteAnimation decimalLoopTwoCyclesSplit(SpriteClip(frames, 0.1), PlaybackMode::Loop);
+    decimalLoopTwoCyclesSplit.update(0.3);
+    decimalLoopTwoCyclesSplit.update(0.3);
+    requireFrame(decimalLoopTwoCyclesDirect, 0);
+    requireFrame(decimalLoopTwoCyclesSplit, decimalLoopTwoCyclesDirect.frameIndex());
+
+    SpriteAnimation decimalLoopRemainderDirect(SpriteClip(frames, 0.1), PlaybackMode::Loop);
+    decimalLoopRemainderDirect.update(0.65);
+    SpriteAnimation decimalLoopRemainderSplit(SpriteClip(frames, 0.1), PlaybackMode::Loop);
+    decimalLoopRemainderSplit.update(0.3);
+    decimalLoopRemainderSplit.update(0.35);
+    requireFrame(decimalLoopRemainderDirect, 0);
+    requireFrame(decimalLoopRemainderSplit, decimalLoopRemainderDirect.frameIndex());
+
+    SpriteAnimation decimalLoopRemovedCyclesDirect(SpriteClip(frames, 0.1), PlaybackMode::Loop);
+    decimalLoopRemovedCyclesDirect.update(0.7);
+    SpriteAnimation decimalLoopRemovedCyclesSplit(SpriteClip(frames, 0.1), PlaybackMode::Loop);
+    decimalLoopRemovedCyclesSplit.update(0.3);
+    decimalLoopRemovedCyclesSplit.update(0.3);
+    decimalLoopRemovedCyclesSplit.update(0.1);
+    requireFrame(decimalLoopRemovedCyclesDirect, 1);
+    requireFrame(decimalLoopRemovedCyclesSplit, decimalLoopRemovedCyclesDirect.frameIndex());
+    decimalLoopRemovedCyclesDirect.update(0.1);
+    decimalLoopRemovedCyclesSplit.update(0.1);
+    requireFrame(decimalLoopRemovedCyclesDirect, 2);
+    requireFrame(decimalLoopRemovedCyclesSplit, decimalLoopRemovedCyclesDirect.frameIndex());
+
+    SpriteAnimation decimalOnceDirect(SpriteClip(frames, 0.1), PlaybackMode::Once);
+    decimalOnceDirect.update(0.3);
+    SpriteAnimation decimalOnceSplit(SpriteClip(frames, 0.1), PlaybackMode::Once);
+    decimalOnceSplit.update(0.1);
+    decimalOnceSplit.update(0.1);
+    decimalOnceSplit.update(0.1);
+    require(decimalOnceDirect.isFinished() && decimalOnceSplit.isFinished(),
+            "direct and partitioned decimal updates must finish at the same boundary");
+    requireFrame(decimalOnceDirect, 2);
+    requireFrame(decimalOnceSplit, decimalOnceDirect.frameIndex());
+
+    SpriteAnimation decimalPingPongDirect(SpriteClip(frames, 0.1), PlaybackMode::PingPong);
+    decimalPingPongDirect.update(0.3);
+    SpriteAnimation decimalPingPongSplit(SpriteClip(frames, 0.1), PlaybackMode::PingPong);
+    decimalPingPongSplit.update(0.1);
+    decimalPingPongSplit.update(0.2);
+    requireFrame(decimalPingPongDirect, 1);
+    requireFrame(decimalPingPongSplit, decimalPingPongDirect.frameIndex());
+
+    SpriteAnimation pingPongIntermediate(SpriteClip(frames, 0.1), PlaybackMode::PingPong);
+    pingPongIntermediate.update(0.2);
+    requireFrame(pingPongIntermediate, 2);
+    pingPongIntermediate.update(0.1);
+    requireFrame(pingPongIntermediate, 1);
+
+    SpriteAnimation pingPongRemainderDirect(SpriteClip(frames, 0.1), PlaybackMode::PingPong);
+    pingPongRemainderDirect.update(0.35);
+    SpriteAnimation pingPongRemainderSplit(SpriteClip(frames, 0.1), PlaybackMode::PingPong);
+    pingPongRemainderSplit.update(0.3);
+    pingPongRemainderSplit.update(0.05);
+    requireFrame(pingPongRemainderDirect, 1);
+    requireFrame(pingPongRemainderSplit, pingPongRemainderDirect.frameIndex());
 
     SpriteAnimation decimalOnce(SpriteClip(frames, 0.1), PlaybackMode::Once);
     decimalOnce.update(0.1);

@@ -18,8 +18,20 @@
 #ifndef WYRM_RENDER2D_BAD_BINDING_SPIRV_HEADER
 #error WYRM_RENDER2D_BAD_BINDING_SPIRV_HEADER must be provided by CMake
 #endif
+#ifndef WYRM_RENDER2D_UV_ONLY_SPIRV_HEADER
+#error WYRM_RENDER2D_UV_ONLY_SPIRV_HEADER must be provided by CMake
+#endif
+#ifndef WYRM_RENDER2D_CONSTANT_SPIRV_HEADER
+#error WYRM_RENDER2D_CONSTANT_SPIRV_HEADER must be provided by CMake
+#endif
+#ifndef WYRM_RENDER2D_MALFORMED_PUSH_SPIRV_HEADER
+#error WYRM_RENDER2D_MALFORMED_PUSH_SPIRV_HEADER must be provided by CMake
+#endif
 #include WYRM_RENDER2D_TEST_EFFECT_SPIRV_HEADER
 #include WYRM_RENDER2D_BAD_BINDING_SPIRV_HEADER
+#include WYRM_RENDER2D_UV_ONLY_SPIRV_HEADER
+#include WYRM_RENDER2D_CONSTANT_SPIRV_HEADER
+#include WYRM_RENDER2D_MALFORMED_PUSH_SPIRV_HEADER
 
 namespace {
 
@@ -269,6 +281,42 @@ void testParameterizedEffect(wyrm::graphics::Device& device, SpriteBatch& batch,
   batch.flush();
 }
 
+void testEffectsWithoutPushConstants(wyrm::graphics::Device& device, SpriteBatch& batch,
+                                     Texture& white) {
+  bool malformedPushRejected = false;
+  try {
+    Effect invalid(device, std::span{wyrm::embedded::WYRM_RENDER2D_MALFORMED_PUSH_SPIRV}, {});
+    (void)invalid;
+  } catch (const std::invalid_argument& error) {
+    malformedPushRejected =
+        std::string_view(error.what()).find("push block") != std::string_view::npos;
+  }
+  require(malformedPushRejected, "an incomplete present effect push block must be rejected");
+
+  Effect uvEffect(device, std::span{wyrm::embedded::WYRM_RENDER2D_UV_ONLY_SPIRV}, {});
+  device.clear({0, 0, 0, 0});
+  batch.begin();
+  batch.setEffect(uvEffect);
+  batch.draw(white, {0.0f, 0.0f, 4.0f, 4.0f});
+  batch.clearEffect();
+  batch.flush();
+  auto pixels = device.pixels();
+  requirePixel(pixelAt(pixels, device.extent(), 2, 2), {159, 159, 0, 255},
+               "a UV-only effect without fragment push constants must draw using the vertex extent",
+               18);
+
+  Effect constantEffect(device, std::span{wyrm::embedded::WYRM_RENDER2D_CONSTANT_SPIRV}, {});
+  device.clear({0, 0, 0, 0});
+  batch.begin();
+  batch.setEffect(constantEffect);
+  batch.draw(white, {4.0f, 0.0f, 2.0f, 2.0f});
+  batch.clearEffect();
+  batch.flush();
+  pixels = device.pixels();
+  requirePixel(pixelAt(pixels, device.extent(), 4, 1), {64, 128, 191, 255},
+               "a constant effect without fragment inputs, resources, or push constants must draw");
+}
+
 void testPlacementAndTransform(wyrm::graphics::Device& device, SpriteBatch& batch, Texture& white) {
   device.clear({0, 0, 0, 0});
   batch.begin();
@@ -321,6 +369,7 @@ int main(int argc, char** argv) {
     testOrderedBlends(device, batch, halfRed, transparent);
     testCanvasLinearSampling(device, batch);
     testParameterizedEffect(device, batch, opaqueRed, halfBlue, opaqueBlue, canvas);
+    testEffectsWithoutPushConstants(device, batch, white);
     testPlacementAndTransform(device, batch, white);
     std::cout << "render2d compositing tests passed\n";
     return 0;

@@ -169,6 +169,15 @@ if(TARGET wyrm::render2d)
     "${CMAKE_CURRENT_SOURCE_DIR}/render2d/shaders/bad_binding.slang"
     fragmentMain fragment WYRM_RENDER2D_BAD_BINDING_SPIRV)
   wyrm_compile_slang_shader(wyrm_render2d_compositing_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/render2d/shaders/uv_only.slang"
+    fragmentMain fragment WYRM_RENDER2D_UV_ONLY_SPIRV)
+  wyrm_compile_slang_shader(wyrm_render2d_compositing_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/render2d/shaders/constant.slang"
+    fragmentMain fragment WYRM_RENDER2D_CONSTANT_SPIRV)
+  wyrm_compile_slang_shader(wyrm_render2d_compositing_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/render2d/shaders/malformed_push.slang"
+    fragmentMain fragment WYRM_RENDER2D_MALFORMED_PUSH_SPIRV)
+  wyrm_compile_slang_shader(wyrm_render2d_compositing_test
     "${CMAKE_CURRENT_SOURCE_DIR}/render2d/shaders/legacy_fragment.slang"
     fragmentMain fragment WYRM_RENDER2D_LEGACY_TEST_SPIRV)
   wyrm_add_test(render2d_compositing "$<TARGET_FILE:wyrm_render2d_compositing_test>"

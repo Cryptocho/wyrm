@@ -33,10 +33,22 @@ class SpriteClip final {
   [[nodiscard]] std::span<const double> frameDurations() const noexcept;
 
  private:
+  struct Timeline final {
+    std::vector<long double> cumulative{0.0L};
+    std::vector<long double> roundingErrors{0.0L};
+    long double minimumDuration = 0.0L;
+
+    void reserve(std::size_t boundaryCount);
+    void append(double duration);
+    [[nodiscard]] long double duration() const noexcept;
+    [[nodiscard]] long double tolerance(long double cycleCount = 1.0L) const noexcept;
+    [[nodiscard]] std::size_t frameAt(long double& time,
+                                      long double extraTolerance = 0.0L) const noexcept;
+  };
+
   std::vector<Rect> frames_;
   std::vector<double> frameDurations_;
-  std::vector<long double> cumulativeDurations_;
-  long double duration_ = 0.0;
+  Timeline timeline_;
 
   friend class SpriteAnimation;
 };
@@ -61,7 +73,7 @@ class SpriteAnimation final {
   SpriteClip clip_;
   PlaybackMode mode_;
   std::vector<std::size_t> pingPongFrames_;
-  std::vector<long double> pingPongCumulativeDurations_;
+  SpriteClip::Timeline pingPongTimeline_;
   long double time_ = 0.0;
   std::size_t frameIndex_ = 0;
   bool playing_ = true;
