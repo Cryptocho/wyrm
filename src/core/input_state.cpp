@@ -63,6 +63,7 @@ void InputState::beginStep() noexcept {
   current_.mouseButtonsPressed = pending_.mouseButtonsPressed;
   current_.mouseButtonsReleased = pending_.mouseButtonsReleased;
   current_.mouseButtonsPressedPosition = pending_.mouseButtonsPressedPosition;
+  current_.mouseButtonsReleasedPosition = pending_.mouseButtonsReleasedPosition;
   current_.mousePosition = pending_.mousePosition;
   current_.mouseDelta = pending_.mouseDelta;
   current_.scrollDelta = pending_.scrollDelta;
@@ -137,6 +138,13 @@ glm::vec2 InputState::mousePressPosition(MouseButton button) const noexcept {
              : glm::vec2{};
 }
 
+glm::vec2 InputState::mouseReleasePosition(MouseButton button) const noexcept {
+  const auto buttonIndex = index(button);
+  return buttonIndex < mouseButtonCount && current_.mouseButtonsReleased.test(buttonIndex)
+             ? current_.mouseButtonsReleasedPosition[buttonIndex]
+             : glm::vec2{};
+}
+
 glm::vec2 InputState::mouseDelta() const noexcept {
   return current_.mouseDelta;
 }
@@ -192,6 +200,8 @@ void InputState::setMouseButton(MouseButton button, bool down) noexcept {
   pending_.mouseButtonsDown.set(buttonIndex, down);
   if (down) {
     pending_.mouseButtonsPressedPosition[buttonIndex] = pending_.mousePosition;
+  } else {
+    pending_.mouseButtonsReleasedPosition[buttonIndex] = pending_.mousePosition;
   }
   (down ? pending_.mouseButtonsPressed : pending_.mouseButtonsReleased).set(buttonIndex);
 }

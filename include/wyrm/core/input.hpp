@@ -174,6 +174,8 @@ class InputState final {
   [[nodiscard]] glm::vec2 mousePosition() const noexcept;
   // Position at the press edge; only meaningful when mousePressed(button) is true.
   [[nodiscard]] glm::vec2 mousePressPosition(MouseButton button) const noexcept;
+  // Position at the release edge; only meaningful when mouseReleased(button) is true.
+  [[nodiscard]] glm::vec2 mouseReleasePosition(MouseButton button) const noexcept;
   [[nodiscard]] glm::vec2 mouseDelta() const noexcept;
   [[nodiscard]] glm::vec2 scrollDelta() const noexcept;
   [[nodiscard]] const std::string& textInput() const noexcept;
@@ -217,6 +219,7 @@ class InputState final {
     std::bitset<mouseButtonCount> mouseButtonsPressed;
     std::bitset<mouseButtonCount> mouseButtonsReleased;
     std::array<glm::vec2, mouseButtonCount> mouseButtonsPressedPosition{};
+    std::array<glm::vec2, mouseButtonCount> mouseButtonsReleasedPosition{};
     glm::vec2 mousePosition{};
     glm::vec2 mouseDelta{};
     glm::vec2 scrollDelta{};

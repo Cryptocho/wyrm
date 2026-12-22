@@ -1593,6 +1593,7 @@ struct Context::Impl final {
   Clay_RenderCommandArray commands{};
   glm::vec2 pointer{};
   glm::vec2 inputPressPosition{};
+  glm::vec2 inputReleasePosition{};
   glm::vec2 scroll{};
   float deltaTime = 1.0f / 60.0f;
   bool inputDown = false;
@@ -1632,6 +1633,7 @@ void Context::begin(const core::InputState& input, glm::vec2 viewport, float del
   const bool previousPreeditActive = impl_->preeditActive;
   impl_->pointer = input.mousePosition();
   impl_->inputPressPosition = input.mousePressPosition(core::MouseButton::Left);
+  impl_->inputReleasePosition = input.mouseReleasePosition(core::MouseButton::Left);
   impl_->scroll = input.scrollDelta();
   impl_->deltaTime = std::max(deltaTime, 0.0f);
   impl_->inputCancelled = input.cancelled();
@@ -1812,26 +1814,27 @@ void Context::finish() {
   Clay_SetPointerState({impl_->pointer.x, impl_->pointer.y}, impl_->inputDown);
   impl_->results.clear();
   impl_->gatherResults(impl_->root);
-  std::uint32_t hoveredId = 0;
   Impl::Node* hoveredNode = nullptr;
   for (const auto& result : impl_->results) {
     if (result.node->interaction.hovered) {
-      hoveredId = result.clayId;
       hoveredNode = result.node;
     }
   }
-  std::uint32_t pressedId = 0;
-  Impl::Node* pressedNode = nullptr;
-  if (impl_->inputPressed) {
-    Clay_SetPointerState({impl_->inputPressPosition.x, impl_->inputPressPosition.y}, true);
+  const auto hitTestAt = [&](glm::vec2 position) {
+    Clay_SetPointerState({position.x, position.y}, true);
+    std::pair<std::uint32_t, Impl::Node*> hit{};
     for (const auto& result : impl_->results) {
       if (Clay_PointerOver(result.node->clayId)) {
-        pressedId = result.clayId;
-        pressedNode = result.node;
+        hit = {result.clayId, result.node};
       }
     }
-    Clay_SetPointerState({impl_->pointer.x, impl_->pointer.y}, impl_->inputDown);
-  }
+    return hit;
+  };
+  const auto [pressedId, pressedNode] =
+      impl_->inputPressed ? hitTestAt(impl_->inputPressPosition) : std::pair<std::uint32_t, Impl::Node*>{};
+  const std::uint32_t releasedId =
+      impl_->inputReleased ? hitTestAt(impl_->inputReleasePosition).first : 0;
+  Clay_SetPointerState({impl_->pointer.x, impl_->pointer.y}, impl_->inputDown);
   const std::uint32_t previousCapturedId = impl_->capturedId;
   const bool previousCapturedControl = impl_->capturedPointerControl;
   std::uint32_t clickedId = 0;
@@ -1843,13 +1846,10 @@ void Context::finish() {
        pressedNode->kind == Impl::Kind::TextArea);
   if (impl_->inputReleased) {
     if (previousCapturedId != 0) {
-      for (const auto& result : impl_->results) {
-        if (result.clayId == previousCapturedId && result.node->interaction.hovered) {
-          clickedId = previousCapturedId;
-          break;
-        }
+      if (releasedId == previousCapturedId) {
+        clickedId = previousCapturedId;
       }
-    } else if (impl_->inputPressed && !impl_->inputDown && pressedId != 0 && pressedId == hoveredId) {
+    } else if (impl_->inputPressed && !impl_->inputDown && pressedId != 0 && pressedId == releasedId) {
       clickedId = pressedId;
     }
     impl_->capturedId = 0;

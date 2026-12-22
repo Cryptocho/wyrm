@@ -147,14 +147,18 @@ void testInputState() {
   pointerEvents.setMouseButton(MouseButton::Left, true);
   pointerEvents.setMousePosition({80.0f, 90.0f});
   pointerEvents.setMouseButton(MouseButton::Left, false);
+  pointerEvents.setMousePosition({40.0f, 50.0f});
   pointerEvents.beginStep();
   expect(near(pointerEvents.mousePressPosition(MouseButton::Left), {10.0f, 20.0f}) &&
-             near(pointerEvents.mousePosition(), {80.0f, 90.0f}),
-         "mouse press position did not preserve the press edge independently from the final pointer position");
+             near(pointerEvents.mouseReleasePosition(MouseButton::Left), {80.0f, 90.0f}) &&
+             near(pointerEvents.mousePosition(), {40.0f, 50.0f}),
+         "mouse edge positions did not preserve press/release locations independently from the final pointer position");
   pointerEvents.beginStep();
   expect(!pointerEvents.mousePressed(MouseButton::Left) &&
-             near(pointerEvents.mousePressPosition(MouseButton::Left), {}),
-         "mouse press position repeated after its edge was consumed");
+             !pointerEvents.mouseReleased(MouseButton::Left) &&
+             near(pointerEvents.mousePressPosition(MouseButton::Left), {}) &&
+             near(pointerEvents.mouseReleasePosition(MouseButton::Left), {}),
+         "mouse edge positions repeated after their edges were consumed");
 
   input.beginStep();
   expect(!input.keyPressed(Key::B) && !input.keyReleased(Key::B) && !input.mousePressed(MouseButton::Left) &&
