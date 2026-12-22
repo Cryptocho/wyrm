@@ -108,6 +108,100 @@ int main() {
     requireFrame(justBeforeBoundary, 0);
     justBeforeBoundary.update(0.25 - beforeQuarter);
     requireFrame(justBeforeBoundary, 1);
+    justBeforeBoundary.update(7.5);
+    justBeforeBoundary.update(beforeQuarter);
+    requireFrame(justBeforeBoundary, 1);
+
+    constexpr double duration = 0.375;
+    const double above = std::nextafter(duration, 1.0);
+    const double below = std::nextafter(duration, 0.0);
+    for (const double first : {0.0, 0.3125}) {
+      SpriteAnimation adjacent(SpriteClip(frames, duration), PlaybackMode::Loop);
+      adjacent.update(first);
+      adjacent.update(above - first);
+      requireFrame(adjacent, 1);
+      adjacent.update(below);  // The positive remainder makes exactly two frames.
+      requireFrame(adjacent, 2);
+    }
+
+    constexpr std::array longCycle{0.5, 0.5, 0x1p-70};
+    for (const double first : {0.0, 0x1p51}) {
+      SpriteAnimation large(SpriteClip(frames, longCycle), PlaybackMode::Loop);
+      large.update(first);
+      large.update(0x1p52 - first);
+      requireFrame(large, 1);
+      // After 2^52 - 1 complete cycles, the short frames have consumed
+      // (2^52 - 1) * 2^-70 seconds. Restore exactly that much to reach frame 2.
+      large.update(0x1p-18 - 0x1p-70);
+      requireFrame(large, 2);
+      large.update(0x1p-70);
+      requireFrame(large, 0);
+    }
+
+    // Use an integer tick clock as the oracle, independently of the way
+    // seconds are partitioned and rounded for each animation.
+    for (const auto mode : {PlaybackMode::Once, PlaybackMode::Loop, PlaybackMode::PingPong}) {
+      for (const double rate : {10.0, 60.0, 99.0, 1000.0, 10000.0}) {
+        const SpriteClip clip(frames, 1.0 / rate);
+        for (const int ticks : {1, 2, 3, 7, 11, 15, 17, 44}) {
+          SpriteAnimation direct(clip, mode);
+          direct.update(ticks / rate);
+          SpriteAnimation split(clip, mode);
+          for (int tick = 0; tick < ticks; ++tick) {
+            split.update(1.0 / rate);
+          }
+          SpriteAnimation uneven(clip, mode);
+          uneven.update(0.5 / rate);
+          uneven.update((ticks - 0.5) / rate);
+
+          constexpr std::array<std::size_t, 4> pingPongOrder{0, 1, 2, 1};
+          std::size_t expected = ticks % 3;
+          if (mode == PlaybackMode::Once) {
+            expected = ticks < 3 ? ticks : 2;
+          } else if (mode == PlaybackMode::PingPong) {
+            expected = pingPongOrder[ticks % 4];
+          }
+          for (const auto* animation : {&direct, &split, &uneven}) {
+            requireFrame(*animation, expected);
+            require(animation->isFinished() == (mode == PlaybackMode::Once && ticks >= 3),
+                    "partitioning ticks must preserve completion at the last boundary");
+          }
+        }
+      }
+
+      constexpr std::array mixedDurations{1.0, 1e-16, 1.0};
+      SpriteAnimation mixed(SpriteClip(frames, mixedDurations), mode);
+      mixed.update(1.0);
+      requireFrame(mixed, 1);
+      mixed.update(5e-17);
+      requireFrame(mixed, 1);
+      mixed.update(5e-17);
+      requireFrame(mixed, 2);
+      require(mixed.isPlaying(), "the last frame must retain its whole duration");
+      mixed.update(1.0);
+      if (mode == PlaybackMode::PingPong) {
+        requireFrame(mixed, 1);
+        mixed.update(1e-16);
+      }
+      requireFrame(mixed, mode == PlaybackMode::Once ? 2 : 0);
+      require(mixed.isFinished() == (mode == PlaybackMode::Once),
+              "short frames must not change playback mode or completion");
+    }
+
+    constexpr std::array shortTailDurations{0.5, 0.5, 1e-16};
+    SpriteAnimation shortTail(SpriteClip(frames, shortTailDurations), PlaybackMode::Once);
+    shortTail.update(1.0);
+    requireFrame(shortTail, 2);
+    require(!shortTail.isFinished(), "a short final frame must not be skipped");
+    shortTail.update(1e-16);
+    require(shortTail.isFinished(), "a short final frame must expire after its own duration");
+
+    constexpr std::array variableDurations{0.1, 0.2, 0.3};
+    SpriteAnimation variable(SpriteClip(frames, variableDurations), PlaybackMode::PingPong);
+    variable.update(2.2);  // Two full cycles, then the start of the reverse leg.
+    requireFrame(variable, 1);
+    variable.update(0.2);
+    requireFrame(variable, 0);
 
     SpriteAnimation decimalLoopDirect(SpriteClip(frames, 0.1), PlaybackMode::Loop);
     decimalLoopDirect.update(0.3);

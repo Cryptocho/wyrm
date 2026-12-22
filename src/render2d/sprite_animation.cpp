@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -71,65 +70,34 @@ std::vector<Rect> makeGridFrames(core::Extent2D sheetExtent, core::Extent2D fram
   return frames;
 }
 
-long double addRoundingError(long double previousError, double previousSum, double duration) {
-  const double sum = previousSum + duration;
-  if (!std::isfinite(sum)) {
-    return 0.0L;
-  }
-
-  // Error-free TwoSum residual for the rounded double addition. Keeping this
-  // bound separately also works where long double has no extra precision.
-  const double virtualDuration = sum - previousSum;
-  const double error =
-      (previousSum - (sum - virtualDuration)) + (duration - virtualDuration);
-  const long double result = previousError + std::abs(static_cast<long double>(error));
-  return std::isfinite(result) ? result : 0.0L;
-}
-
-bool reachesBoundary(long double time, long double boundary, long double tolerance) {
-  return time >= boundary || (tolerance > 0.0L && boundary - time <= tolerance);
+long double halfSpacing(double seconds) {
+  return (seconds - std::nextafter(seconds, 0.0)) * 0.5L;
 }
 
 }  // namespace
 
-void SpriteClip::Timeline::reserve(std::size_t boundaryCount) {
-  cumulative.reserve(boundaryCount);
-  roundingErrors.reserve(boundaryCount);
+void SpriteClip::Time::add(long double delta) noexcept {
+  // Keep the low part of the sum even where long double is just double.
+  const long double sum = seconds + delta;
+  const long double error = std::abs(seconds) >= std::abs(delta)
+                                ? (seconds - sum) + delta
+                                : (delta - sum) + seconds;
+  const long double low = correction + error;
+  seconds = sum + low;
+  correction = (sum - seconds) + low;
 }
 
-void SpriteClip::Timeline::append(double frameDuration) {
-  cumulative.push_back(cumulative.back() + frameDuration);
-  roundingErrors.push_back(addRoundingError(
-      roundingErrors.back(), static_cast<double>(cumulative[cumulative.size() - 2]), frameDuration));
-  minimumDuration =
-      minimumDuration == 0.0L ? static_cast<long double>(frameDuration)
-                              : std::min(minimumDuration, static_cast<long double>(frameDuration));
+void SpriteClip::Time::append(double duration) noexcept {
+  add(duration);
+  uncertainty += halfSpacing(duration);
 }
 
-long double SpriteClip::Timeline::duration() const noexcept { return cumulative.back(); }
-
-long double SpriteClip::Timeline::tolerance(long double cycleCount) const noexcept {
-  // Boundaries with no measured duration-sum loss get no slack. Otherwise the
-  // factor of two covers rounding on both the boundary and update sides.
-  const long double value = 2.0L * roundingErrors.back() * cycleCount;
-  return std::isfinite(value) ? value : 0.0L;
-}
-
-std::size_t SpriteClip::Timeline::frameAt(long double& time,
-                                          long double extraTolerance) const noexcept {
-  const auto next = std::upper_bound(cumulative.begin() + 1, cumulative.end(), time);
-  if (next == cumulative.end()) {
-    return cumulative.size() - 2;
-  }
-  const auto boundaryIndex = static_cast<std::size_t>(next - cumulative.begin());
-  const long double localTolerance = 2.0L * roundingErrors[boundaryIndex];
-  if (reachesBoundary(time, *next, localTolerance + extraTolerance)) {
-    if (time < *next) {
-      time = *next;
-    }
-    return std::min(boundaryIndex, cumulative.size() - 2);
-  }
-  return boundaryIndex - 1;
+bool SpriteClip::Time::atBoundary(double minimumDuration) const noexcept {
+  // Each input can be rounded by half a spacing. Require strict overlap
+  // (adjacent doubles merely touch). Only bridge a shortfall: a positive
+  // remainder belongs to the next frame, no matter how small.
+  return seconds == 0.0L ||
+         (seconds < 0.0L && uncertainty < minimumDuration * 0.5L && -seconds < uncertainty);
 }
 
 SpriteClip::SpriteClip(std::span<const Rect> frames, double frameDuration)
@@ -145,15 +113,16 @@ SpriteClip::SpriteClip(std::span<const Rect> frames, std::span<const double> fra
     throw std::invalid_argument("sprite clip must have one duration per frame");
   }
 
-  timeline_.reserve(frames_.size() + 1);
+  minimumDuration_ = frameDurations_.front();
   for (std::size_t index = 0; index < frames_.size(); ++index) {
     validateFrame(frames_[index]);
     const double duration = frameDurations_[index];
     if (!std::isfinite(duration) || duration <= 0.0) {
       throw std::invalid_argument("sprite frame durations must be finite and positive");
     }
-    timeline_.append(duration);
-    if (!std::isfinite(timeline_.duration())) {
+    minimumDuration_ = std::min(minimumDuration_, duration);
+    duration_.append(duration);
+    if (!std::isfinite(duration_.seconds)) {
       throw std::invalid_argument("sprite clip duration is too large");
     }
   }
@@ -176,28 +145,16 @@ std::span<const Rect> SpriteClip::frames() const noexcept { return frames_; }
 std::span<const double> SpriteClip::frameDurations() const noexcept { return frameDurations_; }
 
 SpriteAnimation::SpriteAnimation(SpriteClip clip, PlaybackMode mode)
-    : clip_(std::move(clip)), mode_(mode) {
+    : clip_(std::move(clip)), mode_(mode), cycle_(clip_.duration_) {
   if (mode_ != PlaybackMode::Once && mode_ != PlaybackMode::Loop &&
       mode_ != PlaybackMode::PingPong) {
     throw std::invalid_argument("unknown sprite playback mode");
   }
-  if (mode_ == PlaybackMode::PingPong && clip_.frames_.size() > 1) {
-    const auto frameCount = clip_.frames_.size();
-    if (frameCount > (std::numeric_limits<std::size_t>::max() / 2) + 1) {
-      throw std::length_error("sprite clip is too large for ping-pong playback");
+  if (mode_ == PlaybackMode::PingPong) {
+    for (std::size_t index = clip_.frames_.size() - 1; index > 1; --index) {
+      cycle_.append(clip_.frameDurations_[index - 1]);
     }
-    pingPongFrames_.reserve(frameCount * 2 - 2);
-    pingPongTimeline_.reserve(frameCount * 2 - 1);
-    for (std::size_t index = 0; index < frameCount; ++index) {
-      pingPongFrames_.push_back(index);
-      pingPongTimeline_.append(clip_.frameDurations_[index]);
-    }
-    for (std::size_t index = frameCount - 1; index > 1; --index) {
-      const std::size_t frame = index - 1;
-      pingPongFrames_.push_back(frame);
-      pingPongTimeline_.append(clip_.frameDurations_[frame]);
-    }
-    if (!std::isfinite(pingPongTimeline_.duration())) {
+    if (!std::isfinite(cycle_.seconds)) {
       throw std::invalid_argument("sprite ping-pong duration is too large");
     }
   }
@@ -211,59 +168,79 @@ void SpriteAnimation::update(double elapsedSeconds) {
     return;
   }
 
-  if (mode_ == PlaybackMode::Once) {
-    const long double duration = clip_.timeline_.duration();
-    const long double elapsed = elapsedSeconds;
-    const long double nextTime = time_ + elapsed;
-    const long double remaining = duration - time_;
-    if (elapsed >= remaining ||
-        reachesBoundary(nextTime, duration, clip_.timeline_.tolerance())) {
-      time_ = duration;
-      frameIndex_ = clip_.frames_.size() - 1;
-      finished_ = true;
-      playing_ = false;
-      return;
-    }
-    time_ = nextTime;
-    frameIndex_ = clip_.timeline_.frameAt(time_);
+  if (mode_ != PlaybackMode::Once && clip_.frames_.size() == 1) {
     return;
   }
 
-  if (clip_.frames_.size() == 1) {
-    return;
+  SpriteClip::Time step{elapsedSeconds, 0.0L, halfSpacing(elapsedSeconds)};
+  if (mode_ != PlaybackMode::Once && step.seconds >= cycle_.seconds) {
+    // Binary division skips whole cycles without rounding the quotient or
+    // dropping the cycle's low part. This takes one pass per quotient bit.
+    const int shift = std::ilogb(step.seconds) - std::ilogb(cycle_.seconds);
+    for (int bit = shift; bit >= 0; --bit) {
+      const auto high = std::ldexp(cycle_.seconds, bit);
+      const auto low = std::ldexp(cycle_.correction, bit);
+      if (step.seconds < high || (step.seconds == high && step.correction < low)) {
+        continue;
+      }
+      step.add(-high);
+      step.add(-low);
+      step.uncertainty += std::ldexp(cycle_.uncertainty, bit);
+      if (step.seconds == 0.0L) {
+        return;
+      }
+    }
   }
-  const auto& timeline =
-      mode_ == PlaybackMode::Loop ? clip_.timeline_ : pingPongTimeline_;
-  const long double cycleDuration = timeline.duration();
-  const long double remainder = std::fmod(static_cast<long double>(elapsedSeconds), cycleDuration);
-  if (remainder == 0.0L) {
-    return;
+
+  // Track time relative to the current frame: its duration need not be
+  // representable as an increment to the time since the clip started.
+  auto pending = frameTime_;
+  pending.add(step.correction);
+  pending.uncertainty += step.uncertainty;
+  long double elapsed = step.seconds;
+  for (;;) {
+    const double duration = clip_.frameDurations_[frameIndex_];
+    auto remainder = pending;
+    remainder.add(-duration);
+    remainder.add(elapsed);
+    remainder.uncertainty += halfSpacing(duration);
+
+    if (remainder.atBoundary(clip_.minimumDuration_)) {
+      advanceFrame();
+      frameTime_ = {};
+      return;
+    }
+    if (remainder.seconds < 0.0L) {
+      pending.add(elapsed);
+      frameTime_ = pending;
+      return;
+    }
+
+    advanceFrame();
+    if (finished_) {
+      return;
+    }
+    pending = remainder;
+    elapsed = 0.0L;
   }
-  const long double quotient = static_cast<long double>(elapsedSeconds) / cycleDuration;
-  const long double cycleCount =
-      std::isfinite(quotient) ? std::max(1.0L, std::floor(quotient) + 1.0L) : 1.0L;
-  // Reduction error accumulates with removed cycles; cap the slack to a few
-  // double ULPs and less than a quarter of the shortest frame.
-  const long double cycleTolerance = std::min(
-      timeline.tolerance(cycleCount),
-      std::min(4.0L * std::numeric_limits<double>::epsilon() * cycleDuration,
-               timeline.minimumDuration * 0.25L));
-  if (cycleDuration <= std::numeric_limits<long double>::max() * 0.5L) {
-    time_ = std::fmod(time_ + remainder, cycleDuration);
-  } else if (time_ >= cycleDuration - remainder) {
-    time_ -= cycleDuration - remainder;
+}
+
+void SpriteAnimation::advanceFrame() noexcept {
+  if (mode_ == PlaybackMode::PingPong) {
+    if (frameIndex_ == 0) {
+      reversing_ = false;
+    } else if (frameIndex_ == clip_.frames_.size() - 1) {
+      reversing_ = true;
+    }
+    frameIndex_ = reversing_ ? frameIndex_ - 1 : frameIndex_ + 1;
+  } else if (frameIndex_ + 1 < clip_.frames_.size()) {
+    ++frameIndex_;
+  } else if (mode_ == PlaybackMode::Once) {
+    finished_ = true;
+    playing_ = false;
   } else {
-    time_ += remainder;
+    frameIndex_ = 0;
   }
-  if (reachesBoundary(time_, cycleDuration, cycleTolerance)) {
-    time_ = 0.0L;
-  }
-  std::size_t cycleIndex = timeline.frameAt(time_, cycleTolerance);
-  if (time_ >= cycleDuration) {
-    time_ = 0.0L;
-    cycleIndex = 0;
-  }
-  frameIndex_ = mode_ == PlaybackMode::Loop ? cycleIndex : pingPongFrames_[cycleIndex];
 }
 
 void SpriteAnimation::pause() noexcept {
@@ -279,8 +256,9 @@ void SpriteAnimation::resume() noexcept {
 }
 
 void SpriteAnimation::restart() noexcept {
-  time_ = 0.0;
+  frameTime_ = {};
   frameIndex_ = 0;
+  reversing_ = false;
   finished_ = false;
   playing_ = true;
 }
