@@ -169,8 +169,14 @@ endif()
 
 add_library(wyrm_render2d STATIC
   "${_WYRM_SOURCE_DIR}/src/render2d/camera.cpp"
+  "${_WYRM_SOURCE_DIR}/src/render2d/canvas.cpp"
+  "${_WYRM_SOURCE_DIR}/src/render2d/effect.cpp"
   "${_WYRM_SOURCE_DIR}/src/render2d/font.cpp"
+  "${_WYRM_SOURCE_DIR}/src/render2d/geometry.cpp"
+  "${_WYRM_SOURCE_DIR}/src/render2d/logical_viewport.cpp"
+  "${_WYRM_SOURCE_DIR}/src/render2d/particles.cpp"
   "${_WYRM_SOURCE_DIR}/src/render2d/sprite_batch.cpp"
+  "${_WYRM_SOURCE_DIR}/src/render2d/sprite_animation.cpp"
   "${_WYRM_SOURCE_DIR}/src/render2d/texture.cpp")
 add_library(wyrm::render2d ALIAS wyrm_render2d)
 wyrm_add_render_module(wyrm_render2d)

@@ -1,7 +1,10 @@
 #pragma once
 
 #include <wyrm/core/image.hpp>
+#include <wyrm/render2d/types.hpp>
 
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string_view>
@@ -15,12 +18,23 @@ class Device;
 namespace wyrm::render2d {
 
 class SpriteBatch;
+class TextLayout;
 
-struct Color final {
-  float r = 1.0f;
-  float g = 1.0f;
-  float b = 1.0f;
-  float a = 1.0f;
+enum class TextAlignment : std::uint8_t {
+  Left,
+  Center,
+  Right,
+};
+
+struct TextLayoutOptions final {
+  // Zero disables wrapping; otherwise this is the paragraph's alignment width in drawing units.
+  // A shaping cluster wider than this limit still occupies a line by itself.
+  float maxWidth = 0.0f;
+  float scale = 1.0f;
+  // Short lines align inside maxWidth, or inside the widest line when maxWidth is zero.
+  TextAlignment alignment = TextAlignment::Left;
+  // Line pitch is the font line height multiplied by this value.
+  float lineSpacing = 1.0f;
 };
 
 class Font final {
@@ -42,6 +56,9 @@ class Font final {
 
   // Returns the maximum line width and total line height in pixels at the requested scale.
   [[nodiscard]] glm::vec2 measureText(std::string_view utf8, float scale = 1.0f) const;
+  // Shapes once and stores the exact wrapped lines and glyph placements for later measurement
+  // and drawing. A layout keeps its font resources alive; the Device must outlive both.
+  [[nodiscard]] TextLayout layoutText(std::string_view utf8, TextLayoutOptions options = {}) const;
   [[nodiscard]] float lineHeight() const noexcept;
   [[nodiscard]] bool hasGlyph(char32_t codepoint) const noexcept;
 
@@ -50,6 +67,10 @@ class Font final {
   // color-space conversion or GPU texture uploads.
   void drawText(core::ImageData& image, std::string_view utf8, glm::vec2 position,
                 Color tint = {}, float scale = 1.0f);
+  // `anchorPosition` remains fixed while the normalized anchor moves from the layout's top-left
+  // at (0, 0) to bottom-right at (1, 1).
+  void drawText(core::ImageData& image, const TextLayout& layout, glm::vec2 anchorPosition,
+                glm::vec2 anchor = {}, Color tint = {}) const;
 
   // Appends a fallback face. Faces are tried in insertion order per Unicode
   // cluster, at this font's pixel height, for both measurement and drawing.
@@ -58,9 +79,29 @@ class Font final {
 
  private:
   struct Impl;
-  explicit Font(std::unique_ptr<Impl> impl) noexcept;
-  std::unique_ptr<Impl> impl_;
+  explicit Font(std::shared_ptr<Impl> impl) noexcept;
+  std::shared_ptr<Impl> impl_;
 
+  friend class SpriteBatch;
+};
+
+class TextLayout final {
+ public:
+  TextLayout(const TextLayout&) noexcept = default;
+  TextLayout& operator=(const TextLayout&) noexcept = default;
+  TextLayout(TextLayout&&) noexcept = default;
+  TextLayout& operator=(TextLayout&&) noexcept = default;
+
+  // Measured bounds in drawing units, including the paragraph alignment width.
+  [[nodiscard]] glm::vec2 size() const noexcept;
+  [[nodiscard]] std::size_t lineCount() const noexcept;
+
+ private:
+  struct Impl;
+  explicit TextLayout(std::shared_ptr<Impl> impl) noexcept;
+  std::shared_ptr<Impl> impl_;
+
+  friend class Font;
   friend class SpriteBatch;
 };
 

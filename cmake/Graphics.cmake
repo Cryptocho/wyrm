@@ -310,6 +310,15 @@ function(wyrm_compile_slang_shader target source entry stage output_variable)
   if(NOT TARGET "${target}")
     message(FATAL_ERROR "wyrm_compile_slang_shader requires an existing target: ${target}")
   endif()
+  if(NOT TARGET wyrm_graphics)
+    message(FATAL_ERROR "wyrm_compile_slang_shader requires the Wyrm graphics module")
+  endif()
+  get_target_property(_WYRM_SOURCE_DIR wyrm_graphics SOURCE_DIR)
+  get_target_property(_WYRM_BINARY_DIR wyrm_graphics BINARY_DIR)
+  get_target_property(_target_binary_dir "${target}" BINARY_DIR)
+  if(NOT _target_binary_dir)
+    set(_target_binary_dir "${CMAKE_CURRENT_BINARY_DIR}")
+  endif()
   if(NOT _WYRM_SHADER_TOOLS_RESOLVED)
     _wyrm_resolve_shader_tools()
     set(_WYRM_SHADER_TOOLS_RESOLVED TRUE PARENT_SCOPE)
@@ -328,16 +337,16 @@ function(wyrm_compile_slang_shader target source entry stage output_variable)
       add_dependencies("${target}" slangc)
     endif()
   endif()
-  get_filename_component(_source "${source}" ABSOLUTE BASE_DIR "${_WYRM_SOURCE_DIR}")
-  set(_output_dir "${_WYRM_BINARY_DIR}/shaders")
-  set(_generated_dir "${_WYRM_BINARY_DIR}/generated")
+  get_filename_component(_source "${source}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+  set(_output_dir "${_target_binary_dir}/shaders")
+  set(_generated_dir "${_target_binary_dir}/generated")
   set(_output "${_output_dir}/${output_variable}.spv")
   set(_depfile "${_output}.d")
   set(_header "${_generated_dir}/${output_variable}.hpp")
   set(_embed_script "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/EmbedSpirv.cmake")
   add_custom_command(OUTPUT "${_output}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_output_dir}"
-    COMMAND "${WYRM_SLANGC_EXECUTABLE}" "${_source}"
+    COMMAND "${WYRM_SLANGC_EXECUTABLE}" -I "${_WYRM_SOURCE_DIR}/shaders" "${_source}"
             -target spirv -profile spirv_1_5
             -capability bufferreference -capability bufferreference_int64
             -capability SPV_KHR_non_semantic_info+SPV_GOOGLE_user_type+spvDerivativeControl+spvImageQuery+spvImageGatherExtended+spvSparseResidency+spvMinLod+spvFragmentFullyCoveredEXT

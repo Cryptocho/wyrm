@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -12,8 +13,12 @@
 #include <utility>
 #include <vector>
 
+#include "canvas_impl.hpp"
+#include "effect_impl.hpp"
+#include "geometry.hpp"
 #include "graphics/device_access.hpp"
 #include "graphics/shader_loader.hpp"
+#include "shader_reflection.hpp"
 #include "texture_impl.hpp"
 
 #ifndef WYRM_RENDER2D_VERTEX_SPIRV_HEADER
@@ -45,7 +50,34 @@ struct PushConstants final {
   std::uint32_t samplerId;
   float extentWidth;
   float extentHeight;
+  std::uint32_t additionalTextureId;
+  std::uint32_t additionalSamplerId;
+  std::uint32_t sourcePremultiplied;
 };
+static_assert(sizeof(PushConstants) == 28);
+static_assert(offsetof(PushConstants, sourcePremultiplied) == 24);
+
+struct LegacyPushConstants final {
+  std::uint32_t textureId;
+  std::uint32_t samplerId;
+  float extentWidth;
+  float extentHeight;
+};
+
+struct EffectPushConstants final {
+  std::uint32_t textureId;
+  std::uint32_t samplerId;
+  float extentWidth;
+  float extentHeight;
+  std::uint32_t additionalTextureId;
+  std::uint32_t additionalSamplerId;
+  std::uint32_t sourcePremultiplied;
+  std::uint32_t additionalPremultiplied;
+  EffectParameters parameters;
+};
+static_assert(sizeof(EffectPushConstants) == 96);
+static_assert(offsetof(EffectPushConstants, additionalPremultiplied) == 28);
+static_assert(offsetof(EffectPushConstants, parameters) == 32);
 
 struct BufferPair final {
   lvk::Holder<lvk::BufferHandle> vertices;
@@ -87,6 +119,15 @@ bool sameRect(const Rect& lhs, const Rect& rhs) {
   return lhs.x == rhs.x && lhs.y == rhs.y && lhs.width == rhs.width && lhs.height == rhs.height;
 }
 
+bool sameParameters(const EffectParameters& lhs, const EffectParameters& rhs) {
+  for (std::size_t index = 0; index < lhs.size(); ++index) {
+    if (std::bit_cast<std::uint32_t>(lhs[index]) != std::bit_cast<std::uint32_t>(rhs[index])) {
+      return false;
+    }
+  }
+  return true;
+}
+
 Rect intersect(Rect lhs, Rect rhs) {
   const double left = std::max(static_cast<double>(lhs.x), static_cast<double>(rhs.x));
   const double top = std::max(static_cast<double>(lhs.y), static_cast<double>(rhs.y));
@@ -115,11 +156,71 @@ std::size_t grownCapacity(std::size_t oldCapacity, std::size_t required) {
   return capacity;
 }
 
+void configureBlend(lvk::ColorAttachment& attachment, BlendMode mode) {
+  attachment.format = graphics::kDeviceColorFormat;
+  attachment.blendEnabled = true;
+  attachment.rgbBlendOp = lvk::BlendOp_Add;
+  attachment.alphaBlendOp = lvk::BlendOp_Add;
+  switch (mode) {
+    case BlendMode::Alpha:
+      attachment.srcRGBBlendFactor = lvk::BlendFactor_One;
+      attachment.dstRGBBlendFactor = lvk::BlendFactor_OneMinusSrcAlpha;
+      attachment.srcAlphaBlendFactor = lvk::BlendFactor_One;
+      attachment.dstAlphaBlendFactor = lvk::BlendFactor_OneMinusSrcAlpha;
+      return;
+    case BlendMode::Add:
+      attachment.srcRGBBlendFactor = lvk::BlendFactor_One;
+      attachment.dstRGBBlendFactor = lvk::BlendFactor_One;
+      attachment.srcAlphaBlendFactor = lvk::BlendFactor_Zero;
+      attachment.dstAlphaBlendFactor = lvk::BlendFactor_One;
+      return;
+    case BlendMode::Multiply:
+      attachment.srcRGBBlendFactor = lvk::BlendFactor_DstColor;
+      attachment.dstRGBBlendFactor = lvk::BlendFactor_OneMinusSrcAlpha;
+      attachment.srcAlphaBlendFactor = lvk::BlendFactor_Zero;
+      attachment.dstAlphaBlendFactor = lvk::BlendFactor_One;
+      return;
+    case BlendMode::Replace:
+      attachment.srcRGBBlendFactor = lvk::BlendFactor_One;
+      attachment.dstRGBBlendFactor = lvk::BlendFactor_Zero;
+      attachment.srcAlphaBlendFactor = lvk::BlendFactor_One;
+      attachment.dstAlphaBlendFactor = lvk::BlendFactor_Zero;
+      return;
+  }
+  throw std::invalid_argument("sprite blend mode is invalid");
+}
+
 }  // namespace
 
 struct SpriteBatch::Impl final {
-  struct DrawRun final {
+  struct SampledImage final {
     std::shared_ptr<Texture::Impl> texture;
+    std::shared_ptr<Canvas::Impl> canvas;
+
+    [[nodiscard]] bool valid() const noexcept { return texture || canvas; }
+    [[nodiscard]] lvk::TextureHandle handle() const noexcept {
+      if (canvas) {
+        return canvas->texture;
+      }
+      if (texture) {
+        return texture->texture;
+      }
+      return {};
+    }
+    [[nodiscard]] TextureFilter filter() const noexcept {
+      return canvas ? canvas->samplingFilter : (texture ? texture->filter : TextureFilter::Nearest);
+    }
+    [[nodiscard]] bool sameResource(const SampledImage& other) const noexcept {
+      return handle() == other.handle();
+    }
+  };
+
+  struct DrawRun final {
+    SampledImage texture;
+    SampledImage effectTexture;
+    std::shared_ptr<Effect::Impl> effect;
+    EffectParameters parameters{};
+    BlendMode blendMode = BlendMode::Alpha;
     std::uint32_t firstIndex = 0;
     std::uint32_t indexCount = 0;
     Rect clip{};
@@ -131,12 +232,14 @@ struct SpriteBatch::Impl final {
     std::size_t nextBufferPair = 0;
     std::vector<BufferPair> bufferPairs;
     std::vector<std::shared_ptr<Texture::Impl>> retainedTextures;
+    std::vector<std::shared_ptr<Canvas::Impl>> retainedCanvases;
+    std::vector<std::shared_ptr<Effect::Impl>> retainedEffects;
   };
 
   explicit Impl(graphics::Device& renderDevice, std::span<const std::uint32_t> vertexCode,
-                std::span<const std::uint32_t> fragmentCode)
+                std::span<const std::uint32_t> fragmentCode, bool useLegacyPushConstants = false)
       : device(renderDevice), context(&graphics::context(renderDevice)),
-        frameSlots(graphics::frameSlotCount(renderDevice)) {
+        frameSlots(graphics::frameSlotCount(renderDevice)), legacyPushConstants(useLegacyPushConstants) {
     if (frameSlots.empty()) {
       throw std::invalid_argument("SpriteBatch requires a Device with at least one frame slot");
     }
@@ -151,12 +254,7 @@ struct SpriteBatch::Impl final {
     lvk::RenderPipelineDesc pipelineDesc;
     pipelineDesc.smVert = vertexShader;
     pipelineDesc.smFrag = fragmentShader;
-    pipelineDesc.color[0].format = graphics::kDeviceColorFormat;
-    pipelineDesc.color[0].blendEnabled = true;
-    pipelineDesc.color[0].srcRGBBlendFactor = lvk::BlendFactor_One;
-    pipelineDesc.color[0].dstRGBBlendFactor = lvk::BlendFactor_OneMinusSrcAlpha;
-    pipelineDesc.color[0].srcAlphaBlendFactor = lvk::BlendFactor_One;
-    pipelineDesc.color[0].dstAlphaBlendFactor = lvk::BlendFactor_OneMinusSrcAlpha;
+    configureBlend(pipelineDesc.color[0], BlendMode::Alpha);
     pipelineDesc.cullMode = lvk::CullMode_None;
     pipelineDesc.vertexInput.inputBindings[0] = {
         .stride = static_cast<std::uint32_t>(sizeof(Vertex)),
@@ -181,10 +279,23 @@ struct SpriteBatch::Impl final {
         .offset = offsetof(Vertex, r),
     };
     pipelineDesc.debugName = "wyrm-render2d-sprite-pipeline";
-    pipeline = context->createRenderPipeline(pipelineDesc, &result);
+    pipelines[static_cast<std::size_t>(BlendMode::Alpha)] =
+        context->createRenderPipeline(pipelineDesc, &result);
     requireResult(result, "LVK create sprite pipeline");
-    if (!pipeline.valid()) {
+    if (!pipelines[static_cast<std::size_t>(BlendMode::Alpha)].valid()) {
       throw std::runtime_error("LVK createRenderPipeline returned an invalid sprite pipeline");
+    }
+    for (const BlendMode mode : {BlendMode::Add, BlendMode::Multiply, BlendMode::Replace}) {
+      configureBlend(pipelineDesc.color[0], mode);
+      pipelineDesc.debugName = mode == BlendMode::Add ? "wyrm-render2d-sprite-add-pipeline"
+                             : mode == BlendMode::Multiply ? "wyrm-render2d-sprite-multiply-pipeline"
+                                                           : "wyrm-render2d-sprite-replace-pipeline";
+      const std::size_t index = static_cast<std::size_t>(mode);
+      pipelines[index] = context->createRenderPipeline(pipelineDesc, &result);
+      requireResult(result, "LVK create sprite blend pipeline");
+      if (!pipelines[index].valid()) {
+        throw std::runtime_error("LVK createRenderPipeline returned an invalid sprite blend pipeline");
+      }
     }
 
     const std::array<graphics::Pixel, 1> whitePixel{{{255, 255, 255, 255}}};
@@ -199,6 +310,8 @@ struct SpriteBatch::Impl final {
         slot.pending = {};
       }
       slot.retainedTextures.clear();
+      slot.retainedCanvases.clear();
+      slot.retainedEffects.clear();
     }
   }
 
@@ -223,9 +336,16 @@ struct SpriteBatch::Impl final {
     }
   }
 
-  void begin(const Camera2D* camera) {
+  void begin(const Camera2D* camera, std::shared_ptr<Canvas::Impl> canvas = {},
+             CanvasLoadOp loadOp = CanvasLoadOp::Clear) {
     if (recording) {
       throw std::logic_error("sprite batch begin called before the previous batch was flushed");
+    }
+    if (loadOp != CanvasLoadOp::Clear && loadOp != CanvasLoadOp::Preserve) {
+      throw std::invalid_argument("canvas load operation must be Clear or Preserve");
+    }
+    if (canvas && canvas->context != context) {
+      throw std::invalid_argument("canvas and sprite batch must use the same graphics Device");
     }
     const std::uint32_t selectedSlot = graphics::frameSlot(device);
     if (selectedSlot >= frameSlots.size()) {
@@ -235,15 +355,21 @@ struct SpriteBatch::Impl final {
     activeFrameSlot = selectedSlot;
     beginFrameSlot(frameSlots[activeFrameSlot], activeFrameSerial);
 
-    const core::Extent2D extent = graphics::frameSlotExtent(device);
+    activeCanvas = std::move(canvas);
+    canvasLoadOp = loadOp;
+    targetExtent = activeCanvas ? activeCanvas->canvasExtent : graphics::frameSlotExtent(device);
+    const core::Extent2D extent = targetExtent;
     if (extent.empty()) {
-      throw std::logic_error("cannot begin a sprite batch for a zero-sized Device target");
+      throw std::logic_error("cannot begin a sprite batch for a zero-sized target");
     }
     vertices.clear();
     indices.clear();
     runs.clear();
     clips.clear();
     clips.push_back({0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height)});
+    localTransform.reset();
+    currentBlendMode = BlendMode::Alpha;
+    currentEffect.reset();
 
     cameraEnabled = camera != nullptr;
     if (camera) {
@@ -276,25 +402,63 @@ struct SpriteBatch::Impl final {
                cameraZoom;
   }
 
-  void pushRun(const std::shared_ptr<Texture::Impl>& texture, Rect clip) {
-    if (texture->textureExtent.empty()) {
+  [[nodiscard]] SampledImage image(std::shared_ptr<Texture::Impl> texture) const {
+    SampledImage result;
+    result.texture = std::move(texture);
+    return result;
+  }
+
+  [[nodiscard]] SampledImage image(std::shared_ptr<Canvas::Impl> canvas) const {
+    SampledImage result;
+    result.canvas = std::move(canvas);
+    return result;
+  }
+
+  void pushRun(const SampledImage& texture, Rect clip) {
+    if (!texture.valid() || texture.handle().empty()) {
       throw std::logic_error("sprite texture has a zero extent");
     }
-    if (!runs.empty() && runs.back().texture.get() == texture.get() &&
-        sameRect(runs.back().clip, clip)) {
-      return;
+    std::shared_ptr<Effect::Impl> activeEffect = currentEffect;
+    const SampledImage extra = activeEffect && activeEffect->sampledTexture
+                                   ? image(activeEffect->sampledTexture)
+                               : activeEffect && activeEffect->sampledCanvas
+                                   ? image(activeEffect->sampledCanvas)
+                                   : SampledImage{};
+    if (activeCanvas &&
+        (texture.handle() == activeCanvas->texture ||
+         (extra.valid() && extra.handle() == activeCanvas->texture))) {
+      throw std::logic_error("a canvas cannot be sampled while it is the active write target");
+    }
+    const EffectParameters parameters = activeEffect ? activeEffect->parameters : EffectParameters{};
+    const SampledImage effectImage = extra.valid() ? extra : texture;
+    if (!runs.empty()) {
+      const DrawRun& previous = runs.back();
+      if (previous.texture.sameResource(texture) && previous.effectTexture.sameResource(effectImage) &&
+          previous.effect == activeEffect && sameParameters(previous.parameters, parameters) &&
+          previous.blendMode == currentBlendMode && sameRect(previous.clip, clip)) {
+        return;
+      }
     }
     if (indices.size() > std::numeric_limits<std::uint32_t>::max()) {
       throw std::length_error("sprite batch exceeds the LVK indexed draw limit");
     }
-    runs.push_back({texture, static_cast<std::uint32_t>(indices.size()), 0, clip});
+    DrawRun run;
+    run.texture = texture;
+    run.effectTexture = effectImage;
+    run.effect = std::move(activeEffect);
+    run.parameters = parameters;
+    run.blendMode = currentBlendMode;
+    run.firstIndex = static_cast<std::uint32_t>(indices.size());
+    run.clip = clip;
+    runs.push_back(std::move(run));
   }
 
   std::uint32_t appendVertex(glm::vec2 position, glm::vec2 uv, Color tint) {
     if (vertices.size() >= std::numeric_limits<std::uint32_t>::max()) {
       throw std::length_error("sprite batch exceeds the LVK vertex index limit");
     }
-    const glm::vec2 screen = toScreen(position);
+    const glm::vec2 transformed = localTransform.apply(position);
+    const glm::vec2 screen = toScreen(transformed);
     if (!std::isfinite(screen.x) || !std::isfinite(screen.y)) {
       throw std::invalid_argument("sprite position overflows the current coordinate transform");
     }
@@ -311,7 +475,7 @@ struct SpriteBatch::Impl final {
     ++runs.back().indexCount;
   }
 
-  void appendQuad(const std::shared_ptr<Texture::Impl>& texture, Rect clip, const std::array<glm::vec2, 4>& points,
+  void appendQuad(const SampledImage& texture, Rect clip, const std::array<glm::vec2, 4>& points,
                   const std::array<glm::vec2, 4>& uvs, Color tint) {
     pushRun(texture, clip);
     const std::uint32_t base = appendVertex(points[0], uvs[0], tint);
@@ -326,8 +490,13 @@ struct SpriteBatch::Impl final {
     appendIndex(base);
   }
 
-  void appendTriangle(const std::shared_ptr<Texture::Impl>& texture, Rect clip, glm::vec2 a, glm::vec2 b,
-                      glm::vec2 c, Color tint) {
+  void appendQuad(const std::shared_ptr<Texture::Impl>& texture, Rect clip,
+                  const std::array<glm::vec2, 4>& points, const std::array<glm::vec2, 4>& uvs, Color tint) {
+    appendQuad(image(texture), clip, points, uvs, tint);
+  }
+
+  void appendTriangle(const SampledImage& texture, Rect clip, glm::vec2 a, glm::vec2 b, glm::vec2 c,
+                      Color tint) {
     pushRun(texture, clip);
     const std::uint32_t base = appendVertex(a, {0.5f, 0.5f}, tint);
     (void)appendVertex(b, {0.5f, 0.5f}, tint);
@@ -335,6 +504,18 @@ struct SpriteBatch::Impl final {
     appendIndex(base);
     appendIndex(base + 1U);
     appendIndex(base + 2U);
+  }
+
+  void appendTriangle(const std::shared_ptr<Texture::Impl>& texture, Rect clip, glm::vec2 a,
+                      glm::vec2 b, glm::vec2 c, Color tint) {
+    appendTriangle(image(texture), clip, a, b, c, tint);
+  }
+
+  void appendMesh(const detail::TriangleMesh& mesh, Color tint) {
+    const SampledImage solid = image(whiteTexture->impl_);
+    for (const detail::Triangle& triangle : mesh) {
+      appendTriangle(solid, currentClip(), triangle.a, triangle.b, triangle.c, tint);
+    }
   }
 
   void drawSprite(Texture& texture, const SpriteDraw& sprite) {
@@ -345,6 +526,27 @@ struct SpriteBatch::Impl final {
     if (texture.impl_->context != context) {
       throw std::invalid_argument("sprite texture and batch must use the same graphics Device");
     }
+    drawSpriteImage(image(texture.impl_), sprite);
+  }
+
+  void drawSprite(Canvas& canvas, const SpriteDraw& sprite) {
+    validateRecording();
+    if (!canvas.impl_ || !canvas.impl_->texture.valid()) {
+      throw std::invalid_argument("sprite canvas has no live LVK resource");
+    }
+    if (canvas.impl_->context != context) {
+      throw std::invalid_argument("sprite canvas and batch must use the same graphics Device");
+    }
+    drawSpriteImage(image(canvas.impl_), sprite);
+  }
+
+  void drawSpriteImage(const SampledImage& sampledImage, const SpriteDraw& sprite) {
+    validateRecording();
+    const core::Extent2D textureExtent =
+        sampledImage.canvas ? sampledImage.canvas->canvasExtent : sampledImage.texture->textureExtent;
+    if (textureExtent.empty()) {
+      throw std::logic_error("sprite texture has a zero extent");
+    }
     validateRectangle(sprite.destination, "sprite destination");
     if (!isFiniteColor(sprite.tint) || !isValidTint(sprite.tint)) {
       throw std::invalid_argument("sprite tint channels must be finite values in the range [0, 1]");
@@ -354,7 +556,6 @@ struct SpriteBatch::Impl final {
       throw std::invalid_argument("sprite origin and rotation must be finite");
     }
 
-    const core::Extent2D textureExtent = texture.impl_->textureExtent;
     Rect source = sprite.source;
     if (source.x == 0.0f && source.y == 0.0f && source.width == 0.0f && source.height == 0.0f) {
       source = {0.0f, 0.0f, static_cast<float>(textureExtent.width),
@@ -392,7 +593,7 @@ struct SpriteBatch::Impl final {
     const std::array<glm::vec2, 4> uvs{
         glm::vec2{uLeft, vTop}, glm::vec2{uRight, vTop},
         glm::vec2{uRight, vBottom}, glm::vec2{uLeft, vBottom}};
-    appendQuad(texture.impl_, currentClip(), points, uvs, sprite.tint);
+    appendQuad(sampledImage, currentClip(), points, uvs, sprite.tint);
   }
 
   [[nodiscard]] BufferPair& nextBufferPair(FrameSlot& slot) {
@@ -433,6 +634,8 @@ struct SpriteBatch::Impl final {
     slot.serial = serial;
     slot.nextBufferPair = 0;
     slot.retainedTextures.clear();
+    slot.retainedCanvases.clear();
+    slot.retainedEffects.clear();
   }
 
   [[nodiscard]] lvk::ScissorRect scissorFor(Rect clip, core::Extent2D target) const {
@@ -460,15 +663,35 @@ struct SpriteBatch::Impl final {
       throw std::logic_error("Device frame advanced while a SpriteBatch was recording");
     }
     if (indices.empty()) {
+      if (activeCanvas && canvasLoadOp == CanvasLoadOp::Clear) {
+        FrameSlot& slot = frameSlots[activeFrameSlot];
+        lvk::RenderPass renderPass;
+        renderPass.color[0].loadOp = lvk::LoadOp_Clear;
+        renderPass.color[0].storeOp = lvk::StoreOp_Store;
+        renderPass.color[0].clearColor.float32[0] = 0.0f;
+        renderPass.color[0].clearColor.float32[1] = 0.0f;
+        renderPass.color[0].clearColor.float32[2] = 0.0f;
+        renderPass.color[0].clearColor.float32[3] = 0.0f;
+        lvk::Framebuffer framebuffer;
+        framebuffer.color[0].texture = activeCanvas->texture;
+        lvk::ICommandBuffer& commandBuffer = context->acquireCommandBuffer();
+        commandBuffer.cmdBeginRendering(renderPass, framebuffer);
+        commandBuffer.cmdEndRendering();
+        slot.pending = graphics::submit(device, commandBuffer);
+        if (std::find(slot.retainedCanvases.begin(), slot.retainedCanvases.end(), activeCanvas) ==
+            slot.retainedCanvases.end()) {
+          slot.retainedCanvases.push_back(activeCanvas);
+        }
+      }
       vertices.clear();
       runs.clear();
       clips.clear();
+      activeCanvas.reset();
       return;
     }
 
-    const core::Extent2D targetExtent = graphics::frameSlotExtent(device);
     if (targetExtent.empty()) {
-      throw std::logic_error("cannot draw sprites to a zero-sized Device target");
+      throw std::logic_error("cannot draw sprites to a zero-sized target");
     }
     if (vertices.size() > std::numeric_limits<std::uint32_t>::max() ||
         indices.size() > std::numeric_limits<std::uint32_t>::max()) {
@@ -494,25 +717,61 @@ struct SpriteBatch::Impl final {
     context->flushMappedMemory(pair.indices, 0, indexBytes);
 
     std::vector<lvk::TextureHandle> sampledTextures;
-    sampledTextures.reserve(runs.size());
-    for (const DrawRun& run : runs) {
-      const lvk::TextureHandle handle = run.texture->texture;
+    sampledTextures.reserve(runs.size() * 2U);
+    const auto retainImage = [&slot](const SampledImage& image) {
+      if (image.texture) {
+        if (std::find_if(slot.retainedTextures.begin(), slot.retainedTextures.end(),
+                         [&image](const auto& retained) { return retained.get() == image.texture.get(); }) ==
+            slot.retainedTextures.end()) {
+          slot.retainedTextures.push_back(image.texture);
+        }
+      } else if (image.canvas) {
+        if (std::find_if(slot.retainedCanvases.begin(), slot.retainedCanvases.end(),
+                         [&image](const auto& retained) { return retained.get() == image.canvas.get(); }) ==
+            slot.retainedCanvases.end()) {
+          slot.retainedCanvases.push_back(image.canvas);
+        }
+      }
+    };
+    const auto retainHandle = [&sampledTextures](lvk::TextureHandle handle) {
       if (std::find(sampledTextures.begin(), sampledTextures.end(), handle) == sampledTextures.end()) {
-        run.texture->flushAtlasUpload();
         sampledTextures.push_back(handle);
       }
-      const auto found = std::find_if(slot.retainedTextures.begin(), slot.retainedTextures.end(),
-                                      [&run](const auto& retained) { return retained.get() == run.texture.get(); });
-      if (found == slot.retainedTextures.end()) {
-        slot.retainedTextures.push_back(run.texture);
+    };
+    for (const DrawRun& run : runs) {
+      for (const SampledImage* image : {&run.texture, &run.effectTexture}) {
+        if (image->texture) {
+          image->texture->flushAtlasUpload();
+        }
+        retainHandle(image->handle());
+        retainImage(*image);
       }
+      if (run.effect &&
+          std::find(slot.retainedEffects.begin(), slot.retainedEffects.end(), run.effect) ==
+              slot.retainedEffects.end()) {
+        slot.retainedEffects.push_back(run.effect);
+      }
+    }
+    if (activeCanvas &&
+        std::find(slot.retainedCanvases.begin(), slot.retainedCanvases.end(), activeCanvas) ==
+            slot.retainedCanvases.end()) {
+      slot.retainedCanvases.push_back(activeCanvas);
     }
 
     lvk::RenderPass renderPass;
-    renderPass.color[0].loadOp = lvk::LoadOp_Load;
+    renderPass.color[0].loadOp = activeCanvas && canvasLoadOp == CanvasLoadOp::Clear
+                                     ? lvk::LoadOp_Clear
+                                     : lvk::LoadOp_Load;
     renderPass.color[0].storeOp = lvk::StoreOp_Store;
+    if (renderPass.color[0].loadOp == lvk::LoadOp_Clear) {
+      renderPass.color[0].clearColor.float32[0] = 0.0f;
+      renderPass.color[0].clearColor.float32[1] = 0.0f;
+      renderPass.color[0].clearColor.float32[2] = 0.0f;
+      renderPass.color[0].clearColor.float32[3] = 0.0f;
+    }
     lvk::Framebuffer framebuffer;
-    framebuffer.color[0].texture = graphics::colorTarget(device);
+    framebuffer.color[0].texture =
+        activeCanvas ? activeCanvas->texture : graphics::colorTarget(device);
 
     lvk::ICommandBuffer& commandBuffer = context->acquireCommandBuffer();
     const lvk::Dependencies dependencies{
@@ -522,7 +781,6 @@ struct SpriteBatch::Impl final {
         {0.0f, 0.0f, static_cast<float>(targetExtent.width), static_cast<float>(targetExtent.height),
          0.0f, 1.0f});
     commandBuffer.cmdBindScissorRect({0, 0, targetExtent.width, targetExtent.height});
-    commandBuffer.cmdBindRenderPipeline(pipeline);
     commandBuffer.cmdBindVertexBuffer(0, pair.vertices);
     commandBuffer.cmdBindIndexBuffer(pair.indices, lvk::IndexFormat_UI32);
     for (const DrawRun& run : runs) {
@@ -530,15 +788,52 @@ struct SpriteBatch::Impl final {
       if (scissor.width == 0 || scissor.height == 0 || run.indexCount == 0) {
         continue;
       }
-      const PushConstants pushConstants{
-          .textureId = run.texture->texture.index(),
-          .samplerId = run.texture->filter == TextureFilter::Nearest ? nearestSampler.index()
-                                                                     : linearSampler.index(),
-          .extentWidth = static_cast<float>(targetExtent.width),
-          .extentHeight = static_cast<float>(targetExtent.height),
-      };
+      const std::size_t blendIndex = static_cast<std::size_t>(run.blendMode);
+      const lvk::RenderPipelineHandle selectedPipeline =
+          run.effect ? run.effect->pipelines[blendIndex] : pipelines[blendIndex];
+      commandBuffer.cmdBindRenderPipeline(selectedPipeline);
       commandBuffer.cmdBindScissorRect(scissor);
-      commandBuffer.cmdPushConstants(pushConstants);
+      const std::uint32_t textureId = run.texture.handle().index();
+      const std::uint32_t samplerId = run.texture.filter() == TextureFilter::Nearest
+                                          ? nearestSampler.index()
+                                          : linearSampler.index();
+      if (run.effect) {
+        const EffectPushConstants pushConstants{
+            .textureId = textureId,
+            .samplerId = samplerId,
+            .extentWidth = static_cast<float>(targetExtent.width),
+            .extentHeight = static_cast<float>(targetExtent.height),
+            .additionalTextureId = run.effectTexture.handle().index(),
+            .additionalSamplerId = run.effectTexture.filter() == TextureFilter::Nearest
+                                       ? nearestSampler.index()
+                                       : linearSampler.index(),
+            .sourcePremultiplied = run.texture.canvas ? 1U : 0U,
+            .additionalPremultiplied = run.effectTexture.canvas ? 1U : 0U,
+            .parameters = run.parameters,
+        };
+        commandBuffer.cmdPushConstants(pushConstants);
+      } else if (legacyPushConstants) {
+        const LegacyPushConstants pushConstants{
+            .textureId = textureId,
+            .samplerId = samplerId,
+            .extentWidth = static_cast<float>(targetExtent.width),
+            .extentHeight = static_cast<float>(targetExtent.height),
+        };
+        commandBuffer.cmdPushConstants(pushConstants);
+      } else {
+        const PushConstants pushConstants{
+            .textureId = textureId,
+            .samplerId = samplerId,
+            .extentWidth = static_cast<float>(targetExtent.width),
+            .extentHeight = static_cast<float>(targetExtent.height),
+            .additionalTextureId = run.effectTexture.handle().index(),
+            .additionalSamplerId = run.effectTexture.filter() == TextureFilter::Nearest
+                                       ? nearestSampler.index()
+                                       : linearSampler.index(),
+            .sourcePremultiplied = run.texture.canvas ? 1U : 0U,
+        };
+        commandBuffer.cmdPushConstants(pushConstants);
+      }
       commandBuffer.cmdDrawIndexed(run.indexCount, 1, run.firstIndex);
     }
     commandBuffer.cmdEndRendering();
@@ -548,6 +843,7 @@ struct SpriteBatch::Impl final {
     indices.clear();
     runs.clear();
     clips.clear();
+    activeCanvas.reset();
   }
 
   graphics::Device& device;
@@ -556,13 +852,20 @@ struct SpriteBatch::Impl final {
   lvk::Holder<lvk::ShaderModuleHandle> fragmentShader;
   lvk::Holder<lvk::SamplerHandle> nearestSampler;
   lvk::Holder<lvk::SamplerHandle> linearSampler;
-  lvk::Holder<lvk::RenderPipelineHandle> pipeline;
+  std::array<lvk::Holder<lvk::RenderPipelineHandle>, 4> pipelines;
   std::vector<FrameSlot> frameSlots;
   std::vector<Vertex> vertices;
   std::vector<std::uint32_t> indices;
   std::vector<DrawRun> runs;
   std::vector<Rect> clips;
   std::unique_ptr<Texture> whiteTexture;
+  std::shared_ptr<Canvas::Impl> activeCanvas;
+  std::shared_ptr<Effect::Impl> currentEffect;
+  detail::LocalTransform localTransform;
+  core::Extent2D targetExtent{};
+  CanvasLoadOp canvasLoadOp = CanvasLoadOp::Clear;
+  BlendMode currentBlendMode = BlendMode::Alpha;
+  bool legacyPushConstants = false;
   glm::vec2 cameraPosition{0.0f};
   glm::vec2 cameraOrigin{0.0f};
   float cameraZoom = 1.0f;
@@ -587,13 +890,21 @@ SpriteBatch::SpriteBatch(graphics::Device& device, const std::filesystem::path& 
   }
   const std::vector<std::uint32_t> vertexCode = graphics::loadShaderSpirv(vertexSpirvPath);
   const std::vector<std::uint32_t> fragmentCode = graphics::loadShaderSpirv(fragmentSpirvPath);
-  impl_ = std::make_unique<Impl>(device, vertexCode, fragmentCode);
+  const bool legacyPushConstants =
+      !detail::shaderHasPushConstantMember(fragmentCode, "sourcePremultiplied", 24);
+  impl_ = std::make_unique<Impl>(device, vertexCode, fragmentCode, legacyPushConstants);
 }
 
 SpriteBatch::~SpriteBatch() = default;
 
 void SpriteBatch::begin() { impl_->begin(nullptr); }
 void SpriteBatch::begin(const Camera2D& camera) { impl_->begin(&camera); }
+void SpriteBatch::begin(Canvas& target, CanvasLoadOp loadOp) {
+  if (!target.impl_) {
+    throw std::invalid_argument("cannot begin a batch on a moved-from canvas");
+  }
+  impl_->begin(nullptr, target.impl_, loadOp);
+}
 
 void SpriteBatch::draw(Texture& texture, Rect destination) {
   const core::Extent2D textureExtent = texture.extent();
@@ -613,7 +924,66 @@ void SpriteBatch::draw(Texture& texture, Rect destination, Rect source, Color ti
                 });
 }
 
+void SpriteBatch::draw(Canvas& canvas, Rect destination) {
+  impl_->drawSprite(canvas, SpriteDraw{
+                                .destination = destination,
+                                .source = {},
+                                .origin = {0.0f, 0.0f},
+                                .rotationRadians = 0.0f,
+                                .tint = {},
+                                .flipX = false,
+                                .flipY = false,
+                            });
+}
+
 void SpriteBatch::drawSprite(Texture& texture, const SpriteDraw& sprite) { impl_->drawSprite(texture, sprite); }
+
+namespace {
+
+SpriteDraw makePlacedDraw(core::Extent2D textureExtent, glm::vec2 position,
+                          const SpritePlacement& placement) {
+  if (!std::isfinite(position.x) || !std::isfinite(position.y) ||
+      !std::isfinite(placement.anchor.x) || !std::isfinite(placement.anchor.y) ||
+      placement.anchor.x < 0.0f || placement.anchor.x > 1.0f ||
+      placement.anchor.y < 0.0f || placement.anchor.y > 1.0f) {
+    throw std::invalid_argument("sprite position and normalized anchor must be finite and in range [0, 1]");
+  }
+  Rect source = placement.source;
+  if (source.x == 0.0f && source.y == 0.0f && source.width == 0.0f && source.height == 0.0f) {
+    source = {0.0f, 0.0f, static_cast<float>(textureExtent.width),
+              static_cast<float>(textureExtent.height)};
+  }
+  const glm::vec2 size = placement.size.value_or(glm::vec2{source.width, source.height});
+  if (!std::isfinite(size.x) || !std::isfinite(size.y) || size.x <= 0.0f || size.y <= 0.0f) {
+    throw std::invalid_argument("sprite placement size must have finite positive dimensions");
+  }
+  const glm::vec2 origin = placement.anchor * size;
+  return {
+      .destination = {position.x - origin.x, position.y - origin.y, size.x, size.y},
+      .source = source,
+      .origin = origin,
+      .rotationRadians = placement.rotationRadians,
+      .tint = placement.tint,
+      .flipX = placement.flipX,
+      .flipY = placement.flipY,
+  };
+}
+
+}  // namespace
+
+void SpriteBatch::drawAt(Texture& texture, glm::vec2 position, const SpritePlacement& placement) {
+  if (!texture.impl_) {
+    throw std::invalid_argument("cannot draw a moved-from sprite texture");
+  }
+  impl_->drawSprite(texture, makePlacedDraw(texture.impl_->textureExtent, position, placement));
+}
+
+void SpriteBatch::drawAt(Canvas& canvas, glm::vec2 position, const SpritePlacement& placement) {
+  if (!canvas.impl_) {
+    throw std::invalid_argument("cannot draw a moved-from canvas");
+  }
+  impl_->drawSprite(canvas, makePlacedDraw(canvas.impl_->canvasExtent, position, placement));
+}
 
 void SpriteBatch::drawRect(Rect rectangle, Color tint) {
   impl_->validateRecording();
@@ -730,6 +1100,121 @@ void SpriteBatch::drawTriangle(glm::vec2 a, glm::vec2 b, glm::vec2 c, Color tint
     throw std::invalid_argument("triangle vertices and tint must be finite and tint channels in [0, 1]");
   }
   impl_->appendTriangle(impl_->whiteTexture->impl_, impl_->currentClip(), a, b, c, tint);
+}
+
+void SpriteBatch::drawRoundedRect(Rect rectangle, float radius, Color tint,
+                                 std::uint32_t segmentsPerCorner) {
+  impl_->validateRecording();
+  if (!isValidTint(tint)) {
+    throw std::invalid_argument("rounded rectangle tint channels must be finite values in [0, 1]");
+  }
+  impl_->appendMesh(detail::tessellateRoundedRect(rectangle, radius, segmentsPerCorner), tint);
+}
+
+void SpriteBatch::drawRoundedRectOutline(Rect rectangle, float radius, Color tint, float thickness,
+                                         std::uint32_t segmentsPerCorner) {
+  impl_->validateRecording();
+  if (!isValidTint(tint)) {
+    throw std::invalid_argument("rounded rectangle outline tint channels must be finite values in [0, 1]");
+  }
+  impl_->appendMesh(detail::tessellateRoundedRectOutline(rectangle, radius, thickness, segmentsPerCorner), tint);
+}
+
+void SpriteBatch::drawEllipse(glm::vec2 center, glm::vec2 radii, Color tint, std::uint32_t segments) {
+  impl_->validateRecording();
+  if (!isValidTint(tint)) {
+    throw std::invalid_argument("ellipse tint channels must be finite values in [0, 1]");
+  }
+  impl_->appendMesh(detail::tessellateEllipse(center, radii, segments), tint);
+}
+
+void SpriteBatch::drawEllipseOutline(glm::vec2 center, glm::vec2 radii, Color tint, float thickness,
+                                     std::uint32_t segments) {
+  impl_->validateRecording();
+  if (!isValidTint(tint)) {
+    throw std::invalid_argument("ellipse outline tint channels must be finite values in [0, 1]");
+  }
+  impl_->appendMesh(detail::tessellateEllipseOutline(center, radii, thickness, segments), tint);
+}
+
+void SpriteBatch::drawPolygon(std::span<const glm::vec2> points, Color tint) {
+  impl_->validateRecording();
+  if (!isValidTint(tint)) {
+    throw std::invalid_argument("polygon tint channels must be finite values in [0, 1]");
+  }
+  impl_->appendMesh(detail::tessellatePolygon(points), tint);
+}
+
+void SpriteBatch::drawPolygonOutline(std::span<const glm::vec2> points, Color tint, float thickness) {
+  impl_->validateRecording();
+  if (!isValidTint(tint)) {
+    throw std::invalid_argument("polygon outline tint channels must be finite values in [0, 1]");
+  }
+  impl_->appendMesh(detail::tessellatePolygonOutline(points, thickness), tint);
+}
+
+void SpriteBatch::drawArc(glm::vec2 center, float radius, float startRadians, float sweepRadians,
+                          Color tint, float thickness, std::uint32_t segments) {
+  impl_->validateRecording();
+  if (!isValidTint(tint)) {
+    throw std::invalid_argument("arc tint channels must be finite values in [0, 1]");
+  }
+  impl_->appendMesh(detail::tessellateArc(center, radius, startRadians, sweepRadians, thickness, segments), tint);
+}
+
+void SpriteBatch::drawSector(glm::vec2 center, float radius, float startRadians, float sweepRadians,
+                             Color tint, std::uint32_t segments) {
+  impl_->validateRecording();
+  if (!isValidTint(tint)) {
+    throw std::invalid_argument("sector tint channels must be finite values in [0, 1]");
+  }
+  impl_->appendMesh(detail::tessellateSector(center, radius, startRadians, sweepRadians, segments), tint);
+}
+
+void SpriteBatch::drawPolyline(std::span<const glm::vec2> points, Color tint, float thickness) {
+  impl_->validateRecording();
+  if (!isValidTint(tint)) {
+    throw std::invalid_argument("polyline tint channels must be finite values in [0, 1]");
+  }
+  impl_->appendMesh(detail::tessellatePolyline(points, thickness), tint);
+}
+
+void SpriteBatch::pushTransform(glm::vec2 translation, float rotationRadians, glm::vec2 scale) {
+  impl_->validateRecording();
+  impl_->localTransform.push(translation, rotationRadians, scale);
+}
+
+void SpriteBatch::popTransform() {
+  impl_->validateRecording();
+  impl_->localTransform.pop();
+}
+
+void SpriteBatch::setBlendMode(BlendMode mode) {
+  impl_->validateRecording();
+  if (static_cast<std::size_t>(mode) >= impl_->pipelines.size()) {
+    throw std::invalid_argument("sprite blend mode is invalid");
+  }
+  impl_->currentBlendMode = mode;
+}
+
+void SpriteBatch::setEffect(Effect& effect) {
+  impl_->validateRecording();
+  if (!effect.impl_) {
+    throw std::invalid_argument("cannot set a moved-from render2d effect");
+  }
+  if (effect.impl_->context != impl_->context) {
+    throw std::invalid_argument("effect and sprite batch must use the same graphics Device");
+  }
+  impl_->currentEffect = effect.impl_;
+}
+
+void SpriteBatch::clearEffect() {
+  impl_->validateRecording();
+  impl_->currentEffect.reset();
+}
+
+bool SpriteBatch::usesDevice(const graphics::Device& device) const noexcept {
+  return impl_ && &impl_->device == &device;
 }
 
 void SpriteBatch::pushClipRect(Rect rectangle) {

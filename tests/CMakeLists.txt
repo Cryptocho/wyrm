@@ -114,6 +114,65 @@ if(TARGET wyrm::render2d)
   wyrm_add_render_test(wyrm_render2d_test)
   wyrm_add_test(render2d "$<TARGET_FILE:wyrm_render2d_test>"
     ${_wyrm_font_arguments} ${_wyrm_validation_argument})
+
+  add_executable(wyrm_render2d_geometry_test
+    render2d/geometry_test.cpp "${_WYRM_SOURCE_DIR}/src/render2d/geometry.cpp")
+  target_include_directories(wyrm_render2d_geometry_test PRIVATE
+    "${_WYRM_SOURCE_DIR}/src" "${_WYRM_SOURCE_DIR}/include")
+  target_link_libraries(wyrm_render2d_geometry_test PRIVATE glm::glm)
+  target_compile_features(wyrm_render2d_geometry_test PRIVATE cxx_std_20)
+  wyrm_enable_warnings(wyrm_render2d_geometry_test)
+  wyrm_add_test(render2d_geometry "$<TARGET_FILE:wyrm_render2d_geometry_test>")
+
+  add_executable(wyrm_render2d_geometry_render_test render2d/geometry_render_test.cpp)
+  target_link_libraries(wyrm_render2d_geometry_render_test PRIVATE wyrm::render2d)
+  wyrm_add_render_test(wyrm_render2d_geometry_render_test)
+  wyrm_add_test(render2d_geometry_render "$<TARGET_FILE:wyrm_render2d_geometry_render_test>"
+    ${_wyrm_validation_argument})
+
+  function(wyrm_add_render2d_cpu_test name source)
+    add_executable("wyrm_render2d_${name}_test" "${source}")
+    target_link_libraries("wyrm_render2d_${name}_test" PRIVATE wyrm::render2d)
+    target_compile_features("wyrm_render2d_${name}_test" PRIVATE cxx_std_20)
+    wyrm_enable_warnings("wyrm_render2d_${name}_test")
+    wyrm_add_test("render2d_${name}" "$<TARGET_FILE:wyrm_render2d_${name}_test>")
+  endfunction()
+
+  wyrm_add_render2d_cpu_test(logical_viewport render2d/logical_viewport_test.cpp)
+  wyrm_add_render2d_cpu_test(particles render2d/particles_test.cpp)
+  wyrm_add_render2d_cpu_test(sprite_animation render2d/sprite_animation_test.cpp)
+
+  add_executable(wyrm_render2d_font_layout_test render2d/font_layout_test.cpp)
+  target_link_libraries(wyrm_render2d_font_layout_test PRIVATE wyrm::render2d)
+  wyrm_add_render_test(wyrm_render2d_font_layout_test)
+  wyrm_add_test(render2d_font_layout "$<TARGET_FILE:wyrm_render2d_font_layout_test>"
+    ${_wyrm_font_arguments} ${_wyrm_validation_argument})
+
+  add_executable(wyrm_render2d_particles_render_test render2d/particles_render_test.cpp)
+  target_link_libraries(wyrm_render2d_particles_render_test PRIVATE wyrm::render2d)
+  wyrm_add_render_test(wyrm_render2d_particles_render_test)
+  wyrm_add_test(render2d_particles_render "$<TARGET_FILE:wyrm_render2d_particles_render_test>"
+    ${_wyrm_validation_argument})
+
+  add_executable(wyrm_render2d_compositing_test render2d/compositing_test.cpp)
+  target_link_libraries(wyrm_render2d_compositing_test PRIVATE wyrm::render2d)
+  wyrm_add_render_test(wyrm_render2d_compositing_test)
+  get_target_property(_wyrm_render2d_binary_dir wyrm_render2d BINARY_DIR)
+  target_compile_definitions(wyrm_render2d_compositing_test PRIVATE
+    "WYRM_RENDER2D_DEFAULT_VERTEX_SPIRV_PATH=\"${_wyrm_render2d_binary_dir}/shaders/WYRM_RENDER2D_VERTEX_SPIRV.spv\""
+    "WYRM_RENDER2D_DEFAULT_FRAGMENT_SPIRV_PATH=\"${_wyrm_render2d_binary_dir}/shaders/WYRM_RENDER2D_FRAGMENT_SPIRV.spv\""
+    "WYRM_RENDER2D_LEGACY_TEST_SPIRV_PATH=\"${CMAKE_CURRENT_BINARY_DIR}/shaders/WYRM_RENDER2D_LEGACY_TEST_SPIRV.spv\"")
+  wyrm_compile_slang_shader(wyrm_render2d_compositing_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/render2d/shaders/parameterized.slang"
+    fragmentMain fragment WYRM_RENDER2D_TEST_EFFECT_SPIRV)
+  wyrm_compile_slang_shader(wyrm_render2d_compositing_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/render2d/shaders/bad_binding.slang"
+    fragmentMain fragment WYRM_RENDER2D_BAD_BINDING_SPIRV)
+  wyrm_compile_slang_shader(wyrm_render2d_compositing_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/render2d/shaders/legacy_fragment.slang"
+    fragmentMain fragment WYRM_RENDER2D_LEGACY_TEST_SPIRV)
+  wyrm_add_test(render2d_compositing "$<TARGET_FILE:wyrm_render2d_compositing_test>"
+    ${_wyrm_validation_argument})
 endif()
 
 if(TARGET wyrm::ui)

@@ -80,7 +80,7 @@ Set `WYRM_MODULES` before `add_subdirectory`, then link `wyrm::<name>` for each 
 | [`core`](include/wyrm/core/) | Input, fixed steps, math |
 | [`graphics`](include/wyrm/graphics/device.hpp) | Device, readback |
 | [`platform`](include/wyrm/platform/desktop.hpp) | Window, events, presentation |
-| [`render2d`](include/wyrm/render2d.hpp) | Sprites, shapes, UTF-8 text on screen or in RGBA8 images |
+| [`render2d`](include/wyrm/render2d.hpp) | Sprites, shapes, text, animation, particles, logical viewports, canvases and effects |
 | [`render3d`](include/wyrm/render3d.hpp) | Scenes, materials, animation, per-frame render settings |
 | [`ui`](include/wyrm/ui.hpp) | Game UI, including multiline text editing |
 | [`imgui`](include/wyrm/imgui.hpp) | Debug overlay |
@@ -88,6 +88,41 @@ Set `WYRM_MODULES` before `add_subdirectory`, then link `wyrm::<name>` for each 
 | [`audio`](include/wyrm/audio.hpp) | Sound and music |
 | [`physics2d`](include/wyrm/physics2d.hpp) | 2D bodies and queries |
 | [`physics3d`](include/wyrm/physics3d.hpp) | 3D bodies and queries |
+
+### Render2D effects
+
+`wyrm_compile_slang_shader` embeds a custom fragment shader in your game target. Include Wyrm's Slang effect interface for sprite sampling and named parameters:
+
+```cmake
+set(WYRM_MODULES render2d)
+add_subdirectory(wyrm)
+add_executable(my_game main.cpp)
+target_link_libraries(my_game PRIVATE wyrm::render2d)
+wyrm_compile_slang_shader(my_game "${CMAKE_CURRENT_SOURCE_DIR}/effect.slang"
+  fragmentMain fragment MY_EFFECT)
+```
+
+```slang
+#include "render2d/effect.slang"
+
+float4 fragmentMain(WyrmRender2dEffectInput input) : SV_Target0 {
+  float pulse = 0.75 + 0.25 * sin(wyrmRender2dParameter(0));
+  return wyrmRender2dSampleSprite(input) * pulse;
+}
+```
+
+```cpp
+#include <wyrm/render2d.hpp>
+#include MY_EFFECT_HEADER
+
+wyrm::render2d::Effect pulse(device, wyrm::embedded::MY_EFFECT, {"phase"});
+pulse.setParameter("phase", timeSeconds);
+sprites.begin();
+sprites.setEffect(pulse);
+sprites.draw(texture, {0, 0, 64, 64});
+sprites.clearEffect();
+sprites.flush();
+```
 
 ## Examples
 

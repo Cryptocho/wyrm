@@ -65,8 +65,16 @@ struct ShapeGlyph final {
   float yOffset = 0.0f;
 };
 
+struct ShapingCluster final {
+  std::size_t first = 0;
+  std::size_t last = 0;
+  hb_script_t script = HB_SCRIPT_UNKNOWN;
+  float width = 0.0f;
+};
+
 struct ShapedLine final {
   std::vector<ShapeGlyph> glyphs;
+  std::vector<ShapingCluster> clusters;
   float width = 0.0f;
 };
 
@@ -145,6 +153,112 @@ std::vector<std::uint32_t> decodeUtf8(std::string_view text) {
 
 bool isNeutralScript(hb_script_t script) {
   return script == HB_SCRIPT_COMMON || script == HB_SCRIPT_INHERITED || script == HB_SCRIPT_UNKNOWN;
+}
+
+bool isCjkScript(hb_script_t script) {
+  return script == HB_SCRIPT_HAN || script == HB_SCRIPT_HIRAGANA || script == HB_SCRIPT_KATAKANA ||
+         script == HB_SCRIPT_HANGUL || script == HB_SCRIPT_BOPOMOFO;
+}
+
+bool isWhitespace(std::uint32_t codepoint) {
+  if (codepoint == '\t' || codepoint == '\v' || codepoint == '\f') {
+    return true;
+  }
+  const auto category =
+      hb_unicode_general_category(hb_unicode_funcs_get_default(), static_cast<hb_codepoint_t>(codepoint));
+  return category == HB_UNICODE_GENERAL_CATEGORY_SPACE_SEPARATOR ||
+         category == HB_UNICODE_GENERAL_CATEGORY_LINE_SEPARATOR ||
+         category == HB_UNICODE_GENERAL_CATEGORY_PARAGRAPH_SEPARATOR;
+}
+
+bool isWhitespaceCluster(const std::vector<std::uint32_t>& codepoints,
+                         const ShapingCluster& cluster) {
+  return cluster.first < cluster.last && cluster.last <= codepoints.size() &&
+         isWhitespace(codepoints[cluster.last - 1]);
+}
+
+bool canBreakAfter(const std::vector<std::uint32_t>& codepoints, const ShapingCluster& cluster) {
+  if (isCjkScript(cluster.script)) {
+    return true;
+  }
+  if (!isWhitespaceCluster(codepoints, cluster)) {
+    if (cluster.first >= cluster.last || cluster.last > codepoints.size()) {
+      return false;
+    }
+    const std::uint32_t last = codepoints[cluster.last - 1];
+    return last == '-' || last == '/' || last == 0x2010U || last == 0x2012U ||
+           last == 0x2013U || last == 0x2014U;
+  }
+  return true;
+}
+
+std::vector<std::pair<std::size_t, std::size_t>> wrapLine(
+    const std::vector<std::uint32_t>& codepoints, const ShapedLine& shaped, std::size_t first,
+    std::size_t last, float maxWidth, float scale) {
+  if (maxWidth <= 0.0f || shaped.clusters.empty()) {
+    return {{first, last}};
+  }
+
+  std::vector<std::pair<std::size_t, std::size_t>> ranges;
+  std::size_t firstCluster = 0;
+  std::size_t rangeFirst = first;
+  while (firstCluster < shaped.clusters.size()) {
+    std::size_t cursor = firstCluster;
+    std::size_t preferredBreak = firstCluster;
+    double width = 0.0;
+    while (cursor < shaped.clusters.size()) {
+      const ShapingCluster& cluster = shaped.clusters[cursor];
+      const double clusterWidth = static_cast<double>(cluster.width) * scale;
+      if (cursor > firstCluster && width + clusterWidth > maxWidth) {
+        break;
+      }
+      width += clusterWidth;
+      ++cursor;
+      if (canBreakAfter(codepoints, cluster)) {
+        preferredBreak = cursor;
+      }
+    }
+
+    if (cursor < shaped.clusters.size() &&
+        isWhitespaceCluster(codepoints, shaped.clusters[cursor]) &&
+        preferredBreak == firstCluster) {
+      const std::size_t rangeLast = shaped.clusters[cursor].first;
+      if (rangeFirst < rangeLast) {
+        ranges.emplace_back(rangeFirst, rangeLast);
+      }
+      while (cursor < shaped.clusters.size() &&
+             isWhitespaceCluster(codepoints, shaped.clusters[cursor])) {
+        ++cursor;
+      }
+      firstCluster = cursor;
+      rangeFirst =
+          firstCluster == shaped.clusters.size() ? last : shaped.clusters[firstCluster].first;
+      continue;
+    }
+
+    std::size_t lastCluster = cursor;
+    if (cursor < shaped.clusters.size() && preferredBreak > firstCluster) {
+      lastCluster = preferredBreak;
+    }
+    if (lastCluster == firstCluster) {
+      lastCluster = firstCluster + 1;
+    }
+    const std::size_t rangeLast =
+        lastCluster == shaped.clusters.size() ? last : shaped.clusters[lastCluster].first;
+    ranges.emplace_back(rangeFirst, rangeLast);
+    firstCluster = lastCluster;
+    rangeFirst = rangeLast;
+    while (firstCluster < shaped.clusters.size() &&
+           isWhitespaceCluster(codepoints, shaped.clusters[firstCluster])) {
+      ++firstCluster;
+    }
+    if (firstCluster < shaped.clusters.size()) {
+      rangeFirst = shaped.clusters[firstCluster].first;
+    } else {
+      rangeFirst = last;
+    }
+  }
+  return ranges;
 }
 
 bool isVariationSelector(std::uint32_t cp) {
@@ -595,41 +709,43 @@ struct Font::Impl final {
     return bestFace;
   }
 
-  ShapedLine shapeLine(std::string_view line) const {
+  ShapedLine shapeLine(const std::vector<std::uint32_t>& codepoints, std::size_t first,
+                       std::size_t last, bool collectClusters) const {
     ShapedLine shaped;
-    if (line.empty()) {
+    if (first == last) {
       return shaped;
     }
-    if (line.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+    if (codepoints.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+        last > codepoints.size() || first > last) {
       throw std::length_error("font text line is too long to shape");
     }
 
-    const std::vector<std::uint32_t> codepoints = decodeUtf8(line);
     hb_unicode_funcs_t* unicode = hb_unicode_funcs_get_default();
     std::vector<Cluster> clusters;
-    clusters.reserve(codepoints.size());
-    for (std::size_t first = 0; first < codepoints.size();) {
-      std::size_t last = first + 1;
-      while (last < codepoints.size()) {
-        const std::uint32_t previous = codepoints[last - 1];
-        const std::uint32_t current = codepoints[last];
+    clusters.reserve(last - first);
+    for (std::size_t clusterFirst = first; clusterFirst < last;) {
+      std::size_t clusterLast = clusterFirst + 1;
+      while (clusterLast < last) {
+        const std::uint32_t previous = codepoints[clusterLast - 1];
+        const std::uint32_t current = codepoints[clusterLast];
         if (!isMark(current) && !isVariationSelector(current) && !isJoiner(current) &&
             !isJoiner(previous)) {
           break;
         }
-        ++last;
+        ++clusterLast;
       }
 
       hb_script_t script = HB_SCRIPT_UNKNOWN;
-      for (std::size_t i = first; i < last; ++i) {
+      for (std::size_t i = clusterFirst; i < clusterLast; ++i) {
         const hb_script_t candidate = hb_unicode_script(unicode, codepoints[i]);
         if (!isNeutralScript(candidate)) {
           script = candidate;
           break;
         }
       }
-      clusters.push_back({first, last, script, selectFace(codepoints, first, last)});
-      first = last;
+      clusters.push_back(
+          {clusterFirst, clusterLast, script, selectFace(codepoints, clusterFirst, clusterLast)});
+      clusterFirst = clusterLast;
     }
 
     for (std::size_t i = 0; i < clusters.size(); ++i) {
@@ -666,21 +782,32 @@ struct Font::Impl final {
       const std::size_t faceIndex = clusters[firstCluster].face;
       Face& face = *faces[faceIndex];
       if (!face.harfBuzzFont) {
-        for (std::size_t i = first; i < last; ++i) {
-          const std::uint32_t cp = codepoints[i];
-          if (isFormat(cp) || isVariationSelector(cp)) {
-            continue;
+        for (std::size_t clusterIndex = firstCluster; clusterIndex < lastCluster; ++clusterIndex) {
+          float clusterWidth = 0.0f;
+          for (std::size_t i = clusters[clusterIndex].first; i < clusters[clusterIndex].last; ++i) {
+            const std::uint32_t cp = codepoints[i];
+            if (isFormat(cp) || isVariationSelector(cp)) {
+              continue;
+            }
+            const std::uint32_t glyphId =
+                face.hasCodepoint(cp) ? cp : static_cast<std::uint32_t>('?');
+            shaped.glyphs.push_back({faceIndex, glyphId, linePen, 0.0f});
+            linePen += 8.0f;
+            clusterWidth += 8.0f;
           }
-          const std::uint32_t glyphId = face.hasCodepoint(cp) ? cp : static_cast<std::uint32_t>('?');
-          shaped.glyphs.push_back({faceIndex, glyphId, linePen, 0.0f});
-          linePen += 8.0f;
+          if (collectClusters) {
+            shaped.clusters.push_back(
+                {clusters[clusterIndex].first, clusters[clusterIndex].last,
+                 clusters[clusterIndex].script, clusterWidth});
+          }
         }
       } else {
-        std::unique_ptr<hb_buffer_t, decltype(&hb_buffer_destroy)> buffer{hb_buffer_create(), &hb_buffer_destroy};
+        std::unique_ptr<hb_buffer_t, decltype(&hb_buffer_destroy)> buffer{hb_buffer_create(),
+                                                                           &hb_buffer_destroy};
         if (!buffer) {
           throw std::runtime_error("HarfBuzz could not allocate a shaping buffer");
         }
-        hb_buffer_set_cluster_level(buffer.get(), HB_BUFFER_CLUSTER_LEVEL_MONOTONE_CHARACTERS);
+        hb_buffer_set_cluster_level(buffer.get(), HB_BUFFER_CLUSTER_LEVEL_MONOTONE_GRAPHEMES);
         hb_buffer_add_codepoints(buffer.get(), codepoints.data(), static_cast<int>(codepoints.size()),
                                  static_cast<unsigned int>(first), static_cast<int>(last - first));
         hb_buffer_set_script(buffer.get(), clusters[firstCluster].script);
@@ -692,8 +819,20 @@ struct Font::Impl final {
         const hb_glyph_info_t* infos = hb_buffer_get_glyph_infos(buffer.get(), &glyphCount);
         const hb_glyph_position_t* positions = hb_buffer_get_glyph_positions(buffer.get(), &glyphCount);
         float runAdvance = 0.0f;
+        std::vector<std::uint32_t> clusterStarts;
+        std::vector<float> clusterAdvances;
         for (unsigned int i = 0; i < glyphCount; ++i) {
           runAdvance += static_cast<float>(positions[i].x_advance) / 64.0f;
+        }
+        if (collectClusters) {
+          clusterStarts.reserve(glyphCount);
+          for (unsigned int i = 0; i < glyphCount; ++i) {
+            clusterStarts.push_back(infos[i].cluster);
+          }
+          std::sort(clusterStarts.begin(), clusterStarts.end());
+          clusterStarts.erase(std::unique(clusterStarts.begin(), clusterStarts.end()),
+                              clusterStarts.end());
+          clusterAdvances.resize(clusterStarts.size(), 0.0f);
         }
         const bool rightToLeft = hb_buffer_get_direction(buffer.get()) == HB_DIRECTION_RTL;
         float runPen = 0.0f;
@@ -701,10 +840,30 @@ struct Font::Impl final {
         const float runOrigin = linePen;
         for (unsigned int i = 0; i < glyphCount; ++i) {
           const hb_glyph_position_t& position = positions[i];
+          const float advance = static_cast<float>(position.x_advance) / 64.0f;
+          if (collectClusters) {
+            const auto clusterIt =
+                std::lower_bound(clusterStarts.begin(), clusterStarts.end(), infos[i].cluster);
+            if (clusterIt != clusterStarts.end() && *clusterIt == infos[i].cluster) {
+              clusterAdvances[static_cast<std::size_t>(clusterIt - clusterStarts.begin())] += advance;
+            }
+          }
           shaped.glyphs.push_back({faceIndex, infos[i].codepoint,
                                    runOrigin + runOffset + runPen + static_cast<float>(position.x_offset) / 64.0f,
                                    static_cast<float>(position.y_offset) / 64.0f});
-          runPen += static_cast<float>(position.x_advance) / 64.0f;
+          runPen += advance;
+        }
+        if (collectClusters) {
+          for (std::size_t i = 0; i < clusterStarts.size(); ++i) {
+            const std::size_t clusterFirst = clusterStarts[i];
+            const std::size_t clusterLast =
+                i + 1 < clusterStarts.size() ? clusterStarts[i + 1] : last;
+            if (clusterFirst < first || clusterFirst >= last || clusterLast <= clusterFirst) {
+              continue;
+            }
+            shaped.clusters.push_back({clusterFirst, clusterLast, clusters[firstCluster].script,
+                                       std::abs(clusterAdvances[i])});
+          }
         }
         linePen += std::abs(runAdvance);
       }
@@ -714,48 +873,41 @@ struct Font::Impl final {
     return shaped;
   }
 
-  template <typename DrawGlyph>
-  void forEachPositionedGlyph(std::string_view utf8, glm::vec2 position, float scale,
-                              DrawGlyph&& drawGlyph) {
-    const float baselineOffset = faces.front()->ascender * scale;
-    float lineOffset = 0.0f;
-    std::size_t lineStart = 0;
-    for (std::size_t i = 0; i <= utf8.size(); ++i) {
-      if (i < utf8.size() && utf8[i] != '\n' && utf8[i] != '\r') {
-        continue;
-      }
-      const ShapedLine line = shapeLine(utf8.substr(lineStart, i - lineStart));
-      for (const ShapeGlyph& shapedGlyph : line.glyphs) {
-        auto& face = *faces[shapedGlyph.face];
-        Glyph& glyph = face.glyph(shapedGlyph.id);
-        const float x = position.x + (shapedGlyph.x + static_cast<float>(glyph.bearingLeft)) * scale;
-        const float y = position.y + lineOffset + baselineOffset -
-                        (shapedGlyph.yOffset + static_cast<float>(glyph.bearingTop)) * scale;
-        drawGlyph(face, glyph, x, y);
-      }
-      lineOffset += faces.front()->lineHeightPixels * scale;
-      if (i == utf8.size()) {
-        break;
-      }
-      if (utf8[i] == '\r' && i + 1 < utf8.size() && utf8[i + 1] == '\n') {
-        ++i;
-      }
-      lineStart = i + 1;
-    }
-  }
-
   graphics::Device* device;
   float pixelHeight = 0.0f;
   std::vector<std::unique_ptr<Face>> faces;
 };
 
-Font::Font(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
+struct TextLayout::Impl final {
+  struct Line final {
+    ShapedLine shaped;
+    float xOffset = 0.0f;
+  };
+
+  std::shared_ptr<void> fontOwner;
+  std::vector<Line> lines;
+  glm::vec2 measuredSize{0.0f};
+  float scale = 1.0f;
+  float linePitch = 0.0f;
+};
+
+Font::Font(std::shared_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 Font::~Font() = default;
 Font::Font(Font&&) noexcept = default;
 Font& Font::operator=(Font&&) noexcept = default;
 
+TextLayout::TextLayout(std::shared_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
+
+glm::vec2 TextLayout::size() const noexcept {
+  return impl_ ? impl_->measuredSize : glm::vec2{0.0f};
+}
+
+std::size_t TextLayout::lineCount() const noexcept {
+  return impl_ ? impl_->lines.size() : 0;
+}
+
 Font Font::builtin(graphics::Device& device) {
-  auto impl = std::make_unique<Impl>(device);
+  auto impl = std::make_shared<Impl>(device);
   impl->pixelHeight = 8.0f;
   auto face = std::make_unique<Impl::Face>();
   face->initializeBuiltin();
@@ -769,7 +921,7 @@ Font Font::load(graphics::Device& device, const std::filesystem::path& path, flo
   if (pixelHeight > static_cast<float>(std::numeric_limits<FT_UInt>::max())) {
     throw std::invalid_argument("font pixel height is too large");
   }
-  auto impl = std::make_unique<Impl>(device);
+  auto impl = std::make_shared<Impl>(device);
   impl->pixelHeight = pixelHeight;
   auto face = std::make_unique<Impl::Face>();
   face->initializeFreeType(path, pixelHeight, collectionIndex);
@@ -787,29 +939,94 @@ void Font::addFallback(const std::filesystem::path& path, long collectionIndex) 
 }
 
 glm::vec2 Font::measureText(std::string_view utf8, float scale) const {
-  if (!impl_) {
-    throw std::logic_error("cannot measure text with a moved-from font");
-  }
-  validateScale(scale);
+  TextLayoutOptions options;
+  options.scale = scale;
+  return layoutText(utf8, options).size();
+}
 
-  float maxWidth = 0.0f;
-  std::size_t lineCount = 0;
+TextLayout Font::layoutText(std::string_view utf8, TextLayoutOptions options) const {
+  if (!impl_) {
+    throw std::logic_error("cannot lay out text with a moved-from font");
+  }
+  validateScale(options.scale);
+  if (!std::isfinite(options.maxWidth) || options.maxWidth < 0.0f) {
+    throw std::invalid_argument("text maximum width must be finite and non-negative");
+  }
+  if (!std::isfinite(options.lineSpacing) || options.lineSpacing <= 0.0f) {
+    throw std::invalid_argument("text line spacing must be finite and positive");
+  }
+  if (options.alignment != TextAlignment::Left && options.alignment != TextAlignment::Center &&
+      options.alignment != TextAlignment::Right) {
+    throw std::invalid_argument("text alignment is invalid");
+  }
+
+  const std::vector<std::uint32_t> codepoints = decodeUtf8(utf8);
+  if (codepoints.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+    throw std::length_error("font text is too long to shape");
+  }
+  std::vector<ShapedLine> lines;
+  const bool wrap = options.maxWidth > 0.0f;
+  const auto appendWrapped = [&](auto&& self, std::size_t first, std::size_t last) -> void {
+    ShapedLine shaped = impl_->shapeLine(codepoints, first, last, wrap);
+    const auto ranges =
+        wrapLine(codepoints, shaped, first, last, options.maxWidth, options.scale);
+    if (ranges.size() > 1) {
+      for (const auto& [wrappedFirst, wrappedLast] : ranges) {
+        self(self, wrappedFirst, wrappedLast);
+      }
+      return;
+    }
+    lines.push_back(std::move(shaped));
+  };
+
   std::size_t lineStart = 0;
-  for (std::size_t i = 0; i < utf8.size(); ++i) {
-    if (utf8[i] != '\n' && utf8[i] != '\r') {
+  for (std::size_t i = 0; i < codepoints.size(); ++i) {
+    const std::uint32_t codepoint = codepoints[i];
+    if (codepoint != '\n' && codepoint != '\r') {
       continue;
     }
-    maxWidth = std::max(maxWidth, impl_->shapeLine(utf8.substr(lineStart, i - lineStart)).width);
-    ++lineCount;
-    if (utf8[i] == '\r' && i + 1 < utf8.size() && utf8[i + 1] == '\n') {
+    appendWrapped(appendWrapped, lineStart, i);
+    if (codepoint == '\r' && i + 1 < codepoints.size() && codepoints[i + 1] == '\n') {
       ++i;
     }
     lineStart = i + 1;
   }
-  maxWidth = std::max(maxWidth, impl_->shapeLine(utf8.substr(lineStart)).width);
-  ++lineCount;
-  return {maxWidth * scale,
-          static_cast<float>(lineCount) * impl_->faces.front()->lineHeightPixels * scale};
+  appendWrapped(appendWrapped, lineStart, codepoints.size());
+
+  auto layout = std::make_shared<TextLayout::Impl>();
+  layout->fontOwner = impl_;
+  layout->scale = options.scale;
+  const float naturalLineHeight = impl_->faces.front()->lineHeightPixels * options.scale;
+  layout->linePitch = naturalLineHeight * options.lineSpacing;
+  if (!std::isfinite(naturalLineHeight) || !std::isfinite(layout->linePitch)) {
+    throw std::invalid_argument("scaled text line height is too large");
+  }
+
+  float measuredWidth = 0.0f;
+  for (const ShapedLine& line : lines) {
+    measuredWidth = std::max(measuredWidth, line.width * options.scale);
+  }
+  const float alignmentWidth = options.maxWidth > 0.0f ? options.maxWidth : measuredWidth;
+  const float boxWidth = std::max(alignmentWidth, measuredWidth);
+  for (ShapedLine& line : lines) {
+    const float lineWidth = line.width * options.scale;
+    float xOffset = 0.0f;
+    if (lineWidth <= alignmentWidth) {
+      if (options.alignment == TextAlignment::Center) {
+        xOffset = (alignmentWidth - lineWidth) * 0.5f;
+      } else if (options.alignment == TextAlignment::Right) {
+        xOffset = alignmentWidth - lineWidth;
+      }
+    }
+    layout->lines.push_back({std::move(line), xOffset});
+  }
+  layout->measuredSize.x = boxWidth;
+  layout->measuredSize.y =
+      naturalLineHeight + static_cast<float>(layout->lines.size() - 1U) * layout->linePitch;
+  if (!std::isfinite(layout->measuredSize.x) || !std::isfinite(layout->measuredSize.y)) {
+    throw std::invalid_argument("text layout dimensions are too large");
+  }
+  return TextLayout(std::move(layout));
 }
 
 float Font::lineHeight() const noexcept {
@@ -830,13 +1047,26 @@ bool Font::hasGlyph(char32_t codepoint) const noexcept {
 
 void Font::drawText(core::ImageData& image, std::string_view utf8, glm::vec2 position, Color tint,
                     float scale) {
+  TextLayoutOptions options;
+  options.scale = scale;
+  drawText(image, layoutText(utf8, options), position, {}, tint);
+}
+
+void Font::drawText(core::ImageData& image, const TextLayout& layout, glm::vec2 anchorPosition,
+                    glm::vec2 anchor, Color tint) const {
   if (!impl_) {
     throw std::logic_error("cannot draw text with a moved-from font");
   }
+  if (!layout.impl_ || layout.impl_->fontOwner.get() != impl_.get()) {
+    throw std::invalid_argument("text layout belongs to a different font");
+  }
   validateImage(image);
-  validateScale(scale);
-  if (!std::isfinite(position.x) || !std::isfinite(position.y)) {
+  if (!std::isfinite(anchorPosition.x) || !std::isfinite(anchorPosition.y)) {
     throw std::invalid_argument("font text position must be finite");
+  }
+  if (!std::isfinite(anchor.x) || !std::isfinite(anchor.y) || anchor.x < 0.0f ||
+      anchor.x > 1.0f || anchor.y < 0.0f || anchor.y > 1.0f) {
+    throw std::invalid_argument("text anchor components must be finite and in the range [0, 1]");
   }
 
   std::array<double, 4> tintChannels{tint.r, tint.g, tint.b, tint.a};
@@ -850,28 +1080,73 @@ void Font::drawText(core::ImageData& image, std::string_view utf8, glm::vec2 pos
     return;
   }
 
-  impl_->forEachPositionedGlyph(
-      utf8, position, scale, [&](auto& face, Glyph& glyph, float x, float y) {
-        drawGlyphToImage(image, glyph, x, y, scale, tintChannels, face.face != nullptr);
-      });
+  const auto font = std::static_pointer_cast<Impl>(layout.impl_->fontOwner);
+  const float scale = layout.impl_->scale;
+  const glm::vec2 origin = anchorPosition - layout.impl_->measuredSize * anchor;
+  const float baselineOffset = font->faces.front()->ascender * scale;
+  for (std::size_t lineIndex = 0; lineIndex < layout.impl_->lines.size(); ++lineIndex) {
+    const TextLayout::Impl::Line& line = layout.impl_->lines[lineIndex];
+    for (const ShapeGlyph& shapedGlyph : line.shaped.glyphs) {
+      auto& face = *font->faces[shapedGlyph.face];
+      Glyph& glyph = face.glyph(shapedGlyph.id);
+      const float x = origin.x + line.xOffset +
+                      (shapedGlyph.x + static_cast<float>(glyph.bearingLeft)) * scale;
+      const float y = origin.y + static_cast<float>(lineIndex) * layout.impl_->linePitch +
+                      baselineOffset -
+                      (shapedGlyph.yOffset + static_cast<float>(glyph.bearingTop)) * scale;
+      drawGlyphToImage(image, glyph, x, y, scale, tintChannels, face.face != nullptr);
+    }
+  }
 }
 
 void SpriteBatch::drawText(Font& font, std::string_view utf8, glm::vec2 position, float scale, Color tint) {
   if (!font.impl_) {
     throw std::logic_error("cannot draw text with a moved-from font");
   }
-  validateScale(scale);
+  TextLayoutOptions options;
+  options.scale = scale;
+  drawText(font.layoutText(utf8, options), position, {}, tint);
+}
 
-  font.impl_->forEachPositionedGlyph(
-      utf8, position, scale, [&](auto& face, Glyph& glyph, float x, float y) {
-        face.prepareGlyphForGpu(*font.impl_->device, glyph);
-        if (!glyph.texture || glyph.width == 0 || glyph.height == 0) {
-          return;
-        }
-        draw(*glyph.texture,
-             {x, y, static_cast<float>(glyph.width) * scale, static_cast<float>(glyph.height) * scale},
-             glyph.source, tint);
-      });
+void SpriteBatch::drawText(const TextLayout& layout, glm::vec2 anchorPosition, glm::vec2 anchor,
+                           Color tint) {
+  if (!layout.impl_) {
+    throw std::logic_error("cannot draw a moved-from text layout");
+  }
+  const auto font = std::static_pointer_cast<Font::Impl>(layout.impl_->fontOwner);
+  if (!usesDevice(*font->device)) {
+    throw std::invalid_argument("text layout and sprite batch use different Devices");
+  }
+  if (!std::isfinite(anchorPosition.x) || !std::isfinite(anchorPosition.y)) {
+    throw std::invalid_argument("font text position must be finite");
+  }
+  if (!std::isfinite(anchor.x) || !std::isfinite(anchor.y) || anchor.x < 0.0f ||
+      anchor.x > 1.0f || anchor.y < 0.0f || anchor.y > 1.0f) {
+    throw std::invalid_argument("text anchor components must be finite and in the range [0, 1]");
+  }
+
+  const float scale = layout.impl_->scale;
+  const glm::vec2 origin = anchorPosition - layout.impl_->measuredSize * anchor;
+  const float baselineOffset = font->faces.front()->ascender * scale;
+  for (std::size_t lineIndex = 0; lineIndex < layout.impl_->lines.size(); ++lineIndex) {
+    const TextLayout::Impl::Line& line = layout.impl_->lines[lineIndex];
+    for (const ShapeGlyph& shapedGlyph : line.shaped.glyphs) {
+      auto& face = *font->faces[shapedGlyph.face];
+      Glyph& glyph = face.glyph(shapedGlyph.id);
+      face.prepareGlyphForGpu(*font->device, glyph);
+      if (!glyph.texture || glyph.width == 0 || glyph.height == 0) {
+        continue;
+      }
+      const float x = origin.x + line.xOffset +
+                      (shapedGlyph.x + static_cast<float>(glyph.bearingLeft)) * scale;
+      const float y = origin.y + static_cast<float>(lineIndex) * layout.impl_->linePitch +
+                      baselineOffset -
+                      (shapedGlyph.yOffset + static_cast<float>(glyph.bearingTop)) * scale;
+      draw(*glyph.texture,
+           {x, y, static_cast<float>(glyph.width) * scale, static_cast<float>(glyph.height) * scale},
+           glyph.source, tint);
+    }
+  }
 }
 
 }  // namespace wyrm::render2d
