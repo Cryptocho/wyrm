@@ -1,0 +1,20 @@
+--- a/lvk/vulkan/VulkanClasses.cpp
++++ b/lvk/vulkan/VulkanClasses.cpp
+@@ -3213,10 +3213,15 @@
+ void lvk::CommandBuffer::cmdBindIndexBuffer(BufferHandle indexBuffer, IndexFormat indexFormat, uint64_t bufferOffset, uint64_t bufferSize) {
+   lvk::VulkanBuffer* buf = ctx_->buffersPool_.get(indexBuffer);
+
+   LVK_ASSERT(!buf || buf->vkUsageFlags_ & VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+   LVK_ASSERT_MSG(buf || ctx_->has_KHR_maintenance6_, "An empty index buffer requires `.maintenance6`");
+   LVK_ASSERT_MSG(buf || bufferOffset == 0, "An empty index buffer requires a zero `bufferOffset`");
+
+   const VkIndexType type = indexFormatToVkIndexType(indexFormat);
+   // TODO: remove KHR to update to Vulkan 1.4
+-  vkCmdBindIndexBuffer2KHR(wrapper_->cmdBuf_, buf ? buf->vkBuffer_ : VK_NULL_HANDLE, bufferOffset, bufferSize, type);
++  if (buf && bufferSize == VK_WHOLE_SIZE) {
++    // The core command handles the common whole-buffer case without maintenance6.
++    vkCmdBindIndexBuffer(wrapper_->cmdBuf_, buf->vkBuffer_, bufferOffset, type);
++  } else if (LVK_VERIFY(ctx_->has_KHR_maintenance6_ && vkCmdBindIndexBuffer2KHR)) {
++    vkCmdBindIndexBuffer2KHR(wrapper_->cmdBuf_, buf ? buf->vkBuffer_ : VK_NULL_HANDLE, bufferOffset, bufferSize, type);
++  }
+ }

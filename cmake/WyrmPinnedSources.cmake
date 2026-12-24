@@ -6,13 +6,12 @@ function(wyrm_unpack_pinned name filename url sha256 archive_root output_variabl
   set(_archive "${_downloads}/${filename}")
   set(_stamp "${_WYRM_BINARY_DIR}/_deps/${name}-${sha256}.stamp")
   set(_stamp_content "${sha256}\n")
-  set(_patch)
-  if(ARGC GREATER 6)
-    set(_patch "${ARGV6}")
+  set(_patches "${ARGN}")
+  foreach(_patch IN LISTS _patches)
     file(SHA256 "${_patch}" _patch_sha256)
     string(APPEND _stamp_content "${_patch_sha256}\n")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_patch}")
-  endif()
+  endforeach()
   file(MAKE_DIRECTORY "${_downloads}")
 
   if(WYRM_SOURCE_CACHE_DIR)
@@ -60,19 +59,21 @@ function(wyrm_unpack_pinned name filename url sha256 archive_root output_variabl
     if(NOT EXISTS "${_source_dir}")
       message(FATAL_ERROR "Archive ${filename} did not contain expected root ${archive_root}")
     endif()
-    if(_patch)
+    if(_patches)
       find_package(Git REQUIRED)
       # Blank patch context lines are kept whitespace-clean, so recalculate hunk sizes.
-      execute_process(
-        COMMAND "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${_extract_root}"
-          "${GIT_EXECUTABLE}" apply --recount --ignore-space-change "${_patch}"
-        WORKING_DIRECTORY "${_source_dir}"
-        RESULT_VARIABLE _patch_result
-        OUTPUT_VARIABLE _patch_output
-        ERROR_VARIABLE _patch_error)
-      if(NOT _patch_result EQUAL 0)
-        message(FATAL_ERROR "Could not apply patch ${_patch} to ${filename}:\n${_patch_output}${_patch_error}")
-      endif()
+      foreach(_patch IN LISTS _patches)
+        execute_process(
+          COMMAND "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${_extract_root}"
+            "${GIT_EXECUTABLE}" apply --recount --ignore-space-change "${_patch}"
+          WORKING_DIRECTORY "${_source_dir}"
+          RESULT_VARIABLE _patch_result
+          OUTPUT_VARIABLE _patch_output
+          ERROR_VARIABLE _patch_error)
+        if(NOT _patch_result EQUAL 0)
+          message(FATAL_ERROR "Could not apply patch ${_patch} to ${filename}:\n${_patch_output}${_patch_error}")
+        endif()
+      endforeach()
     endif()
     file(WRITE "${_stamp}" "${_stamp_content}")
   endif()
