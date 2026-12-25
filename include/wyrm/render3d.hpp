@@ -77,6 +77,12 @@ struct MaterialDesc final {
   bool doubleSided = true;
 };
 
+struct ProjectedPoint final {
+  glm::vec2 pixelPosition{};  // Viewport-local pixels; may lie outside the viewport.
+  float forwardDepth = 0.0f;  // Positive in front of the camera, negative behind it.
+  bool visible = false;
+};
+
 struct Camera final {
   glm::vec3 position{3.0f, 4.0f, 11.0f};
   glm::vec3 target{0.0f, 3.35f, 0.0f};
@@ -89,6 +95,11 @@ struct Camera final {
   [[nodiscard]] glm::mat4 projection(float aspectRatio) const;
   [[nodiscard]] core::Ray screenPointToRay(glm::vec2 pixelPosition,
                                            core::Extent2D viewport) const;
+  // Pixel coordinates are viewport-local with a top-left origin. Backward points keep their
+  // camera-space lateral bearing (not a center-mirrored projection); zero-depth points stay finite.
+  // Visible is true only inside the viewport and clip volume.
+  [[nodiscard]] ProjectedPoint worldToScreen(glm::vec3 worldPosition,
+                                             core::Extent2D viewport) const;
 };
 
 struct DirectionalLight final {

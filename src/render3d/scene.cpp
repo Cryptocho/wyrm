@@ -3,6 +3,7 @@
 #include <glm/gtc/matrix_inverse.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -76,6 +77,60 @@ core::Ray Camera::screenPointToRay(glm::vec2 pixelPosition, core::Extent2D viewp
     throw std::invalid_argument("camera ray has no finite direction");
   }
   return {position, worldDirection / directionLength};
+}
+
+ProjectedPoint Camera::worldToScreen(glm::vec3 worldPosition, core::Extent2D viewport) const {
+  if (viewport.empty()) {
+    throw std::invalid_argument("camera projection requires a non-empty viewport");
+  }
+  if (!finite(worldPosition.x) || !finite(worldPosition.y) || !finite(worldPosition.z)) {
+    throw std::invalid_argument("camera world position must be finite");
+  }
+
+  const double width = static_cast<double>(viewport.width);
+  const double height = static_cast<double>(viewport.height);
+  const glm::mat4 viewMatrix = view();
+  const glm::mat4 projectionMatrix = projection(static_cast<float>(width / height));
+  const glm::vec4 viewPosition = viewMatrix * glm::vec4(worldPosition, 1.0f);
+  const glm::vec4 clipPosition = projectionMatrix * viewPosition;
+  if (!finite(viewPosition.x) || !finite(viewPosition.y) || !finite(viewPosition.z) ||
+      !finite(clipPosition.x) || !finite(clipPosition.y) || !finite(clipPosition.z) ||
+      !finite(clipPosition.w)) {
+    throw std::invalid_argument("camera projection produced non-finite coordinates");
+  }
+
+  const double depth = -static_cast<double>(viewPosition.z);
+  const double clipW = std::abs(static_cast<double>(clipPosition.w));
+  double pixelX = 0.0;
+  double pixelY = 0.0;
+  if (clipW > 0.0) {
+    const double ndcX = static_cast<double>(clipPosition.x) / clipW;
+    const double ndcY = static_cast<double>(clipPosition.y) / clipW;
+    pixelX = (ndcX * 0.5 + 0.5) * width;
+    pixelY = (ndcY * 0.5 + 0.5) * height;
+  } else {
+    const double bearingX = static_cast<double>(clipPosition.x) * width;
+    const double bearingY = static_cast<double>(clipPosition.y) * height;
+    const double bearingLength = std::hypot(bearingX, bearingY);
+    pixelX = width * 0.5;
+    pixelY = height * 0.5;
+    if (bearingLength > 0.0) {
+      const double bearingPixels = std::max(width, height);
+      pixelX += bearingX / bearingLength * bearingPixels;
+      pixelY += bearingY / bearingLength * bearingPixels;
+    }
+  }
+
+  const double maxPixel = static_cast<double>(std::numeric_limits<float>::max());
+  const auto toPixel = [maxPixel](double pixel) {
+    return static_cast<float>(std::clamp(pixel, -maxPixel, maxPixel));
+  };
+  const bool inViewport =
+      pixelX >= 0.0 && pixelX <= width && pixelY >= 0.0 && pixelY <= height;
+  const bool inDepthRange = depth >= static_cast<double>(nearPlane) &&
+                            depth <= static_cast<double>(farPlane);
+  return {{toPixel(pixelX), toPixel(pixelY)}, static_cast<float>(depth),
+          inViewport && inDepthRange};
 }
 
 void DebugDraw3D::addLine(glm::vec3 from, glm::vec3 to, glm::vec4 color, DebugLineDepth depth) {

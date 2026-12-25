@@ -201,6 +201,12 @@ if(TARGET wyrm::imgui)
 endif()
 
 if(TARGET wyrm::render3d)
+  add_executable(wyrm_camera_test render3d/camera_test.cpp)
+  target_link_libraries(wyrm_camera_test PRIVATE wyrm::render3d)
+  target_compile_features(wyrm_camera_test PRIVATE cxx_std_20)
+  wyrm_enable_warnings(wyrm_camera_test)
+  wyrm_add_test(render3d_camera "$<TARGET_FILE:wyrm_camera_test>")
+
   add_executable(wyrm_render3d_test render3d/render3d_test.cpp)
   target_link_libraries(wyrm_render3d_test PRIVATE wyrm::render3d)
   if(TARGET wyrm::render2d)
