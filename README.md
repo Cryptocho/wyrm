@@ -81,7 +81,7 @@ Set `WYRM_MODULES` before `add_subdirectory`, then link `wyrm::<name>` for each 
 | [`graphics`](include/wyrm/graphics/device.hpp) | Device, readback |
 | [`platform`](include/wyrm/platform/desktop.hpp) | Window, events, presentation |
 | [`render2d`](include/wyrm/render2d.hpp) | Sprites, shapes, text, animation, particles, logical viewports, canvases and effects |
-| [`render3d`](include/wyrm/render3d.hpp) | Scenes, materials, animation, per-frame render settings |
+| [`render3d`](include/wyrm/render3d.hpp) | Scenes, cameras and projection queries, materials, animation, render targets, per-frame settings |
 | [`ui`](include/wyrm/ui.hpp) | Game UI, including multiline text editing |
 | [`imgui`](include/wyrm/imgui.hpp) | Debug overlay |
 | [`assets`](include/wyrm/assets.hpp) | CPU-only GLB import. To upload models, select `assets` and `render3d` and link `wyrm::assets` and `wyrm::render3d`. |
@@ -135,3 +135,5 @@ Use `cmake --preset <name>` then `cmake --build --preset <name>`. Example preset
 
 - [Public headers](include/wyrm/) · [Standalone project](examples/hello_world/CMakeLists.txt) · [Fixed-step game loop](examples/common/game_loop.hpp)
 - [Agent instructions](AGENTS.md) · [Build and test guide](CONTRIBUTING.md)
+
+For a game, subagents can own ship logic, drawing, and SFX on separate worktrees after agreeing on the pose/event contract; one shell owner keeps input, ticking, and presentation. See the [runnable split and integration steps](CONTRIBUTING.md#并行工作树与集成).

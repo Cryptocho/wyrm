@@ -46,6 +46,44 @@ cmake --build build/offscreen
 
 省略 `platform` 可离屏运行示例；仍需要 Vulkan 设备，硬件设备或软件驱动均可。Vulkan 测试同样需要可用的驱动。桌面 WSI 测试默认关闭，只能在隔离且可用的真实桌面会话中运行；不要在无显示器的 CI 或共享桌面中启用它。
 
+## 并行工作树与集成
+
+库贡献者可按独立模块拆任务；游戏侧例如飞船小样可拆给三个子代理：逻辑模块按约定的 tick 语义输出 pose/thrust 和事件，渲染模块消费状态绘制，音频模块消费事件播 SFX。先约定稳定的数据/事件接口，每个共享接口只设一个 owner，各模块自测；一个 shell owner 负责输入、推进 tick 和 present。工作树只是开发隔离，运行时仍由同一线程串行访问 GPU。
+
+从 Wyrm 仓库根目录创建两个独立分支和工作树，分别构建、测试 audio 与 render3d。两组命令可在各自工作目录并行执行：
+
+```sh
+git worktree add -b work/audio ../wyrm-audio HEAD
+git worktree add -b work/render3d ../wyrm-render3d HEAD
+
+cmake -S ../wyrm-audio -B ../build/audio -DBUILD_TESTING=ON -DWYRM_MODULES=audio
+cmake --build ../build/audio --parallel 2
+ctest --test-dir ../build/audio --output-on-failure --no-tests=error
+
+cmake -S ../wyrm-render3d -B ../build/render3d -DBUILD_TESTING=ON -DWYRM_MODULES=render3d
+cmake --build ../build/render3d --parallel 2
+ctest --test-dir ../build/render3d --output-on-failure --no-tests=error
+```
+
+各自提交后，将两个分支依次合并进主线，再用新构建目录启用两边模块并重跑测试；最后从合并后的 Wyrm checkout 重建独立 consumer：
+
+```sh
+git switch main
+git merge --no-ff work/audio
+git merge --no-ff work/render3d
+
+cmake -S . -B build/integrated -DBUILD_TESTING=ON '-DWYRM_MODULES=audio;render3d'
+cmake --build build/integrated --parallel 2
+ctest --test-dir build/integrated --output-on-failure --no-tests=error
+
+cmake -S tests/consumer -B build/consumer-merged
+cmake --build build/consumer-merged --parallel 2
+build/consumer-merged/wyrm_external_consumer \
+  examples/bellrunner/data/bell/runner.glb build/consumer-merged/preview.png
+```
+
+实际的集成摩擦在共享公共头文件、renderer 帧路径和 `tests/CMakeLists.txt` 注册；合并后在主线重跑集成测试。游戏树若通过 sibling `../wyrm` 引入库，移动后要确认它指向预期的 checkout，并用新的 CMake build 目录配置；完整的只读 `WYRM_SOURCE_CACHE_DIR` 归档缓存可共享。
+
 ## 离线构建
 
 联网配置时，CMake 会下载所选模块需要的固定归档，包括源码和二进制工具。将这些归档按原文件名放入本地缓存目录，并通过 `WYRM_SOURCE_CACHE_DIR` 指定该目录；配置时如果缺少所需归档会直接报错，不会联网补取：
