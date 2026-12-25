@@ -134,6 +134,12 @@ void validateVolume(float volume) {
   }
 }
 
+void validatePitch(float pitch) {
+  if (!std::isfinite(pitch) || pitch <= 0.0f) {
+    throw std::invalid_argument("audio pitch must be finite and positive");
+  }
+}
+
 [[nodiscard]] bool finiteVector(glm::vec3 v) {
   return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
 }
@@ -432,6 +438,15 @@ struct AudioDevice::Impl {
     }
   }
 
+  Voice* findVoice(VoiceId id) {
+    for (const auto& voice : voices) {
+      if (voice->id == id) {
+        return voice.get();
+      }
+    }
+    return nullptr;
+  }
+
   void removeVoice(std::size_t index) {
     auto& voice = voices[index];
     if (voice && voice->initialized) {
@@ -684,8 +699,8 @@ VoiceId AudioDevice::play(const Sound& sound, SoundParams params) {
     throw std::invalid_argument("sound was loaded by a different audio device");
   }
   validateVolume(params.volume);
-  if (!std::isfinite(params.pitch) || params.pitch <= 0.0f ||
-      !std::isfinite(params.pan) || !finiteVector(params.position) ||
+  validatePitch(params.pitch);
+  if (!std::isfinite(params.pan) || !finiteVector(params.position) ||
       !std::isfinite(params.minDistance) ||
       !std::isfinite(params.maxDistance) || !std::isfinite(params.rolloff) ||
       params.minDistance < 0.0f || params.maxDistance <= params.minDistance ||
@@ -715,6 +730,7 @@ VoiceId AudioDevice::play(const Sound& sound, SoundParams params) {
   try {
     ma_sound_set_volume(&voice->sound, safeVolume(params.volume));
     ma_sound_set_pitch(&voice->sound, params.pitch);
+    ma_sound_set_looping(&voice->sound, params.loop ? MA_TRUE : MA_FALSE);
     ma_sound_set_spatialization_enabled(&voice->sound,
                                         params.spatial ? MA_TRUE : MA_FALSE);
     if (params.spatial) {
@@ -765,15 +781,28 @@ void AudioDevice::stopAll() {
 }
 
 bool AudioDevice::isPlaying(VoiceId voice) const {
+  auto* active = impl_ ? impl_->findVoice(voice) : nullptr;
+  return active && ma_sound_is_playing(&active->sound) == MA_TRUE;
+}
+
+void AudioDevice::setVolume(VoiceId voice, float volume) {
   if (!impl_) {
-    return false;
+    throw std::logic_error("audio device has been moved from");
   }
-  for (const auto& activeVoice : impl_->voices) {
-    if (activeVoice->id == voice) {
-      return ma_sound_is_playing(&activeVoice->sound) == MA_TRUE;
-    }
+  validateVolume(volume);
+  if (auto* active = impl_->findVoice(voice)) {
+    ma_sound_set_volume(&active->sound, safeVolume(volume));
   }
-  return false;
+}
+
+void AudioDevice::setPitch(VoiceId voice, float pitch) {
+  if (!impl_) {
+    throw std::logic_error("audio device has been moved from");
+  }
+  validatePitch(pitch);
+  if (auto* active = impl_->findVoice(voice)) {
+    ma_sound_set_pitch(&active->sound, pitch);
+  }
 }
 
 void AudioDevice::setPosition(VoiceId voice, glm::vec3 position) {
@@ -783,16 +812,12 @@ void AudioDevice::setPosition(VoiceId voice, glm::vec3 position) {
   if (!finiteVector(position)) {
     throw std::invalid_argument("audio source position must be finite");
   }
-  for (const auto& activeVoice : impl_->voices) {
-    if (activeVoice->id == voice) {
-      ma_sound_set_position(&activeVoice->sound, position.x, position.y,
-                            position.z);
-      if (activeVoice->balance.initialized) {
-        setBalancePan(activeVoice->balance, 0.0f);
-      }
-      ma_sound_set_spatialization_enabled(&activeVoice->sound, MA_TRUE);
-      return;
+  if (auto* active = impl_->findVoice(voice)) {
+    ma_sound_set_position(&active->sound, position.x, position.y, position.z);
+    if (active->balance.initialized) {
+      setBalancePan(active->balance, 0.0f);
     }
+    ma_sound_set_spatialization_enabled(&active->sound, MA_TRUE);
   }
 }
 

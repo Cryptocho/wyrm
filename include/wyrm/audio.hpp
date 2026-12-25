@@ -32,6 +32,7 @@ struct SoundParams {
   float minDistance = 1.0f;
   float maxDistance = 100.0f;
   float rolloff = 1.0f;
+  bool loop = false;
 };
 
 using VoiceId = std::uint64_t;
@@ -73,7 +74,10 @@ class AudioDevice final {
   void stop(VoiceId voice);
   void stopAll();
   [[nodiscard]] bool isPlaying(VoiceId voice) const;
-  // Moves a live voice and enables spatialization; unknown IDs are ignored.
+  // Live controls ignore unknown IDs and use the same ranges as play().
+  void setVolume(VoiceId voice, float volume);
+  void setPitch(VoiceId voice, float pitch);
+  // Moving a voice enables spatialization.
   void setPosition(VoiceId voice, glm::vec3 position);
 
  private:

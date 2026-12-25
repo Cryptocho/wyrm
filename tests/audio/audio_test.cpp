@@ -9,10 +9,12 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -78,6 +80,70 @@ std::string pathToUtf8(const std::filesystem::path& path) {
   return {reinterpret_cast<const char*>(value.data()), value.size()};
 }
 
+void testLoopControls(const std::filesystem::path& fixture) {
+  using namespace wyrm::audio;
+  AudioDevice device({.headless = true, .maxVoices = 1});
+  device.setMusicVolume(0);
+  const auto stale = device.play(Sound(device, fixture), {.loop = true});
+  const auto loop = device.play(Sound(device, fixture), {.loop = true});
+  device.setVolume(stale, 0);
+  device.setPitch(stale, 2);
+  device.update(5.0);
+  expect(!device.isPlaying(stale) && device.isPlaying(loop),
+         "loop did not survive prototype destruction and repeated wraps");
+
+  // Count rising zero crossings in 100 ms of the 440 Hz fixture.
+  const auto measure = [&] {
+    device.update(0.01);
+    std::array<float, 4'800 * 2> samples{};
+    device.render(samples);
+    float peak = 0;
+    int cycles = 0;
+    for (std::size_t i = 2; i < samples.size(); i += 2) {
+      peak = std::max(peak, std::abs(samples[i]));
+      if (samples[i - 2] <= 0 && samples[i] > 0) ++cycles;
+    }
+    return std::pair{peak, cycles};
+  };
+  const auto [peak, cycles] = measure();
+  expect(peak > 0.1f && std::abs(cycles - 44) <= 1,
+         "music bus or stale controls affected an SFX loop");
+  device.setVolume(loop, 0.5f);
+  device.setPitch(loop, 2);
+  const auto [reduced, faster] = measure();
+  expect(std::abs(reduced / peak - 0.5f) < 0.02f && std::abs(faster - 88) <= 1,
+         "live volume or pitch did not change loop PCM");
+  device.setSfxVolume(0);
+  expect(measure().first < 1e-6f && device.isPlaying(loop),
+         "SFX mute should silence but not stop loops");
+  device.setSfxVolume(1);
+  device.setVolume(loop, 2);
+  expect(std::abs(measure().first - peak) < 0.01f, "voice gain was not clamped");
+
+  const auto rejects = [](auto call) {
+    try {
+      call();
+    } catch (const std::invalid_argument&) {
+      return true;
+    }
+    return false;
+  };
+  for (float value : {-1.f, std::numeric_limits<float>::infinity(),
+                      std::numeric_limits<float>::quiet_NaN()}) {
+    expect(rejects([&] { device.setVolume(loop, value); }) &&
+               rejects([&] { device.setPitch(loop, value); }),
+           "invalid voice control was accepted");
+  }
+  expect(rejects([&] { device.setPitch(loop, 0); }), "zero pitch was accepted");
+  device.stopAll();
+  expect(!device.isPlaying(loop) && measure().first < 1e-6f,
+         "stopAll left looping audio");
+  const auto shot = device.play(Sound(device, fixture));
+  expect(measure().first > 0.1f, "new voice was silent after stopAll");
+  device.update(0.2);
+  expect(!device.isPlaying(shot), "one-shot inherited looping");
+}
+
 void testHeadlessPlayback() {
   using namespace wyrm::audio;
 
@@ -96,6 +162,7 @@ void testHeadlessPlayback() {
   writeWaveFixture(longFixturePath, 8 * 22'050);
 
   try {
+    testLoopControls(fixturePath);
     AudioDevice device({.headless = true, .maxVoices = 2});
     expect(device.isHeadless(),
            "explicit headless audio did not use no-device mode");
