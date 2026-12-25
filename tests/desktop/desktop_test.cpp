@@ -106,6 +106,26 @@ int main(int argc, char** argv) try {
     }
   }
 
+  {
+    wyrm::platform::Window startupWindow(
+        {.extent = {320, 240}, .title = "Wyrm maximized startup test",
+         .maximized = true});
+    InputState startupInput;
+    auto startupExtent = startupWindow.extent();
+    const auto startupDeadline = std::chrono::steady_clock::now() + 3s;
+    while (std::chrono::steady_clock::now() < startupDeadline &&
+           (!startupWindow.isMaximized() ||
+            (startupExtent.width == 320 && startupExtent.height == 240))) {
+      startupWindow.pollEvents(startupInput);
+      std::this_thread::sleep_for(10ms);
+      startupExtent = startupWindow.extent();
+    }
+    if (!startupWindow.isMaximized() || startupExtent.empty() ||
+        (startupExtent.width == 320 && startupExtent.height == 240)) {
+      throw std::runtime_error("desktop test: maximized startup did not use the available desktop size");
+    }
+  }
+
   wyrm::platform::Window window({.extent = {640, 360}, .title = "Wyrm desktop WSI test"});
   InputState input;
   poll(window, input);
@@ -190,6 +210,73 @@ int main(int argc, char** argv) try {
     if (presenter.presentedFrames() < before + 3) {
       throw std::runtime_error("desktop test: resize cycle failed to advance public frame count");
     }
+  }
+
+  const auto sizeBeforeWindowModes = window.extent();
+  window.setMaximized(true);
+  const auto maximizeDeadline = std::chrono::steady_clock::now() + 3s;
+  while (std::chrono::steady_clock::now() < maximizeDeadline &&
+         !window.isMaximized()) {
+    poll(window, input);
+    std::this_thread::sleep_for(10ms);
+  }
+  if (!window.isMaximized() || window.extent().empty()) {
+    throw std::runtime_error("desktop test: maximize request did not produce a usable window");
+  }
+  window.setFullscreen(true);
+  if (!window.isFullscreen()) {
+    throw std::runtime_error("desktop test: borderless fullscreen request was not recorded");
+  }
+  poll(window, input);
+  const auto fullscreenDeadline = std::chrono::steady_clock::now() + 3s;
+  while (std::chrono::steady_clock::now() < fullscreenDeadline &&
+         window.framebufferExtent().empty()) {
+    poll(window, input);
+    std::this_thread::sleep_for(10ms);
+  }
+  if (window.framebufferExtent().empty()) {
+    throw std::runtime_error("desktop test: fullscreen window has an empty framebuffer");
+  }
+  window.setFullscreen(false);
+  poll(window, input);
+  const auto maxRestoreDeadline = std::chrono::steady_clock::now() + 3s;
+  while (std::chrono::steady_clock::now() < maxRestoreDeadline &&
+         (!window.isMaximized() || window.framebufferExtent().empty())) {
+    poll(window, input);
+    std::this_thread::sleep_for(10ms);
+  }
+  if (!window.isMaximized() || window.framebufferExtent().empty()) {
+    throw std::runtime_error("desktop test: fullscreen exit did not restore maximized state");
+  }
+  window.setMaximized(false);
+  const auto normalRestoreDeadline = std::chrono::steady_clock::now() + 3s;
+  while (std::chrono::steady_clock::now() < normalRestoreDeadline &&
+         (window.isMaximized() || window.extent().width != sizeBeforeWindowModes.width ||
+          window.extent().height != sizeBeforeWindowModes.height)) {
+    poll(window, input);
+    std::this_thread::sleep_for(10ms);
+  }
+  if (window.isMaximized() || window.extent().width != sizeBeforeWindowModes.width ||
+      window.extent().height != sizeBeforeWindowModes.height) {
+    throw std::runtime_error("desktop test: unmaximize did not restore the prior windowed size");
+  }
+  window.setFullscreen(true);
+  if (!window.isFullscreen()) {
+    throw std::runtime_error("desktop test: windowed fullscreen request was not recorded");
+  }
+  poll(window, input);
+  window.setFullscreen(false);
+  poll(window, input);
+  const auto fullscreenRestoreDeadline = std::chrono::steady_clock::now() + 3s;
+  while (std::chrono::steady_clock::now() < fullscreenRestoreDeadline &&
+         (window.extent().width != sizeBeforeWindowModes.width ||
+          window.extent().height != sizeBeforeWindowModes.height)) {
+    poll(window, input);
+    std::this_thread::sleep_for(10ms);
+  }
+  if (window.extent().width != sizeBeforeWindowModes.width ||
+      window.extent().height != sizeBeforeWindowModes.height) {
+    throw std::runtime_error("desktop test: fullscreen exit did not restore windowed size");
   }
 
   const auto sizeBeforeMinimize = window.extent();

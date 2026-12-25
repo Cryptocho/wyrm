@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
@@ -165,9 +166,91 @@ int windowDimension(float value, float framebufferScale) noexcept {
   return value > 0.0f ? std::max(dimension, 1) : 0;
 }
 
+struct WindowBounds final {
+  int x = 0;
+  int y = 0;
+  int width = 0;
+  int height = 0;
+  bool valid = false;
+};
+
+bool hasGlobalWindowPositions() noexcept {
+  return glfwGetPlatform() != GLFW_PLATFORM_WAYLAND;
+}
+
+WindowBounds windowBounds(GLFWwindow* window) noexcept {
+  WindowBounds bounds;
+  if (hasGlobalWindowPositions()) glfwGetWindowPos(window, &bounds.x, &bounds.y);
+  glfwGetWindowSize(window, &bounds.width, &bounds.height);
+  bounds.valid = bounds.width > 0 && bounds.height > 0;
+  return bounds;
+}
+
+void setWindowBounds(GLFWwindow* window, const WindowBounds& bounds) noexcept {
+  if (!bounds.valid) return;
+  if (hasGlobalWindowPositions()) glfwSetWindowPos(window, bounds.x, bounds.y);
+  glfwSetWindowSize(window, bounds.width, bounds.height);
+}
+
+GLFWmonitor* monitorForWindow(GLFWwindow* window) noexcept {
+  // Wayland intentionally exposes no global window coordinates, so a window's
+  // output cannot be inferred with GLFW until it is already monitor-attached.
+  if (!hasGlobalWindowPositions()) return glfwGetPrimaryMonitor();
+  int monitorCount = 0;
+  GLFWmonitor** monitors = glfwGetMonitors(&monitorCount);
+  if (!monitors || monitorCount <= 0) return glfwGetPrimaryMonitor();
+
+  const auto bounds = windowBounds(window);
+  const std::int64_t windowLeft = bounds.x;
+  const std::int64_t windowTop = bounds.y;
+  const std::int64_t windowRight = windowLeft + bounds.width;
+  const std::int64_t windowBottom = windowTop + bounds.height;
+  GLFWmonitor* bestMonitor = nullptr;
+  std::int64_t bestArea = -1;
+  for (int index = 0; index < monitorCount; ++index) {
+    int x = 0;
+    int y = 0;
+    glfwGetMonitorPos(monitors[index], &x, &y);
+    const GLFWvidmode* mode = glfwGetVideoMode(monitors[index]);
+    if (!mode) continue;
+    const std::int64_t left = std::max<std::int64_t>(windowLeft, x);
+    const std::int64_t top = std::max<std::int64_t>(windowTop, y);
+    const std::int64_t right = std::min<std::int64_t>(windowRight,
+                                                       static_cast<std::int64_t>(x) + mode->width);
+    const std::int64_t bottom = std::min<std::int64_t>(windowBottom,
+                                                        static_cast<std::int64_t>(y) + mode->height);
+    const std::int64_t area = std::max<std::int64_t>(0, right - left) *
+                              std::max<std::int64_t>(0, bottom - top);
+    if (area > bestArea) {
+      bestArea = area;
+      bestMonitor = monitors[index];
+    }
+  }
+  return bestMonitor ? bestMonitor : glfwGetPrimaryMonitor();
+}
+
+WindowBounds monitorWorkArea(GLFWmonitor* monitor) noexcept {
+  WindowBounds area;
+  if (!monitor) return area;
+  glfwGetMonitorWorkarea(monitor, &area.x, &area.y, &area.width, &area.height);
+  if (area.width <= 0 || area.height <= 0) {
+    const GLFWvidmode* mode = glfwGetVideoMode(monitor);
+    if (!mode) return {};
+    if (hasGlobalWindowPositions()) glfwGetMonitorPos(monitor, &area.x, &area.y);
+    area.width = mode->width;
+    area.height = mode->height;
+  }
+  area.valid = true;
+  return area;
+}
+
 }  // namespace
 
 struct Window::Impl final {
+  struct FullscreenRestore final {
+    WindowBounds bounds;
+    bool maximized = false;
+  };
   struct KeyChange final {
     core::Key key;
     bool down;
@@ -181,6 +264,10 @@ struct Window::Impl final {
 
   GLFWwindow* window = nullptr;
   bool ownsGlfwLease = false;
+  bool maximizeFallback = false;
+  bool maximizeRequestPending = false;
+  WindowBounds normalBounds;
+  std::optional<FullscreenRestore> fullscreenRestore;
   std::vector<KeyChange> pendingKeys;
   std::vector<ButtonChange> pendingButtons;
   std::optional<core::TextInputArea> textInputArea;
@@ -211,9 +298,16 @@ struct Window::Impl final {
   static void scrollCallback(GLFWwindow* window, double x, double y);
   static void characterCallback(GLFWwindow* window, unsigned int codepoint);
   static void focusCallback(GLFWwindow* window, int focused);
+  static void positionCallback(GLFWwindow* window, int x, int y);
+  static void sizeCallback(GLFWwindow* window, int width, int height);
+  static void maximizeCallback(GLFWwindow* window, int maximized);
   static void preeditCallback(GLFWwindow* window, int count, unsigned int* text,
                               int blockCount, int* blockSizes, int focusedBlock, int caret);
   void synchronizeTextInput() noexcept;
+  [[nodiscard]] bool isMaximized() const noexcept;
+  void trackNormalBounds() noexcept;
+  void maximize(bool rememberBounds);
+  void restoreWindowed() noexcept;
 };
 
 namespace {
@@ -228,6 +322,69 @@ void captureCallbackError(auto& state, Callback&& callback) noexcept {
 }
 
 }  // namespace
+
+bool Window::Impl::isMaximized() const noexcept {
+  return !fullscreenRestore &&
+         (maximizeFallback || glfwGetWindowAttrib(window, GLFW_MAXIMIZED) == GLFW_TRUE);
+}
+
+void Window::Impl::trackNormalBounds() noexcept {
+  if (!fullscreenRestore && !maximizeFallback && !maximizeRequestPending &&
+      glfwGetWindowAttrib(window, GLFW_MAXIMIZED) != GLFW_TRUE) {
+    normalBounds = windowBounds(window);
+  }
+}
+
+void Window::Impl::maximize(bool rememberBounds) {
+  if (rememberBounds && !isMaximized()) normalBounds = windowBounds(window);
+  maximizeFallback = false;
+  maximizeRequestPending = true;
+  glfwMaximizeWindow(window);
+  if (glfwGetPlatform() != GLFW_PLATFORM_X11) {
+    glfwPollEvents();
+    maximizeRequestPending = false;
+    return;
+  }
+
+  // X11 window managers acknowledge asynchronously. Give one time to resize
+  // before treating a missing manager (e.g. Xvfb) as a reason for the fallback.
+  const auto area = monitorWorkArea(monitorForWindow(window));
+  const auto initialBounds = windowBounds(window);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+  do {
+    glfwPollEvents();
+    const auto currentBounds = windowBounds(window);
+    const bool changedSize = currentBounds.width != initialBounds.width ||
+                             currentBounds.height != initialBounds.height;
+    const auto closeToWorkArea = [&] {
+      if (!area.valid) return false;
+      const int widthTolerance = std::max(96, area.width / 8);
+      const int heightTolerance = std::max(96, area.height / 8);
+      return std::abs(currentBounds.width - area.width) <= widthTolerance &&
+             std::abs(currentBounds.height - area.height) <= heightTolerance;
+    };
+    if (glfwGetWindowAttrib(window, GLFW_MAXIMIZED) == GLFW_TRUE &&
+        (changedSize || closeToWorkArea())) {
+      maximizeRequestPending = false;
+      return;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) break;
+    glfwWaitEventsTimeout(0.01);
+  } while (true);
+
+  maximizeRequestPending = false;
+  if (area.valid) {
+    setWindowBounds(window, area);
+    maximizeFallback = true;
+  }
+}
+
+void Window::Impl::restoreWindowed() noexcept {
+  const bool usedFallback = maximizeFallback;
+  maximizeFallback = false;
+  glfwRestoreWindow(window);
+  if (usedFallback) setWindowBounds(window, normalBounds);
+}
 
 void Window::Impl::synchronizeTextInput() noexcept {
   if (!textInputAreaConfigured) return;
@@ -331,6 +488,21 @@ void Window::Impl::focusCallback(GLFWwindow* window, int focused) {
   impl->synchronizeTextInput();
 }
 
+void Window::Impl::positionCallback(GLFWwindow* window, int, int) {
+  auto* impl = static_cast<Impl*>(glfwGetWindowUserPointer(window));
+  if (impl) impl->trackNormalBounds();
+}
+
+void Window::Impl::sizeCallback(GLFWwindow* window, int, int) {
+  auto* impl = static_cast<Impl*>(glfwGetWindowUserPointer(window));
+  if (impl) impl->trackNormalBounds();
+}
+
+void Window::Impl::maximizeCallback(GLFWwindow* window, int) {
+  auto* impl = static_cast<Impl*>(glfwGetWindowUserPointer(window));
+  if (impl) impl->maximizeFallback = false;
+}
+
 void Window::Impl::preeditCallback(GLFWwindow* window, int count, unsigned int* text,
                                    int, int*, int, int caret) {
   auto* impl = static_cast<Impl*>(glfwGetWindowUserPointer(window));
@@ -359,6 +531,7 @@ Window::Window(WindowConfig config) : impl_(std::make_unique<Impl>()) {
   glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
   glfwWindowHint(GLFW_RESIZABLE, config.resizable ? GLFW_TRUE : GLFW_FALSE);
   glfwWindowHint(GLFW_VISIBLE, config.visible ? GLFW_TRUE : GLFW_FALSE);
+  glfwWindowHint(GLFW_MAXIMIZED, config.maximized ? GLFW_TRUE : GLFW_FALSE);
 #if defined(GLFW_SCALE_TO_MONITOR)
   glfwWindowHint(GLFW_SCALE_TO_MONITOR, GLFW_TRUE);
 #endif
@@ -380,8 +553,13 @@ Window::Window(WindowConfig config) : impl_(std::make_unique<Impl>()) {
   glfwSetScrollCallback(impl_->window, Impl::scrollCallback);
   glfwSetCharCallback(impl_->window, Impl::characterCallback);
   glfwSetWindowFocusCallback(impl_->window, Impl::focusCallback);
+  glfwSetWindowPosCallback(impl_->window, Impl::positionCallback);
+  glfwSetWindowSizeCallback(impl_->window, Impl::sizeCallback);
+  glfwSetWindowMaximizeCallback(impl_->window, Impl::maximizeCallback);
   glfwSetPreeditCallback(impl_->window, Impl::preeditCallback);
   impl_->focused = glfwGetWindowAttrib(impl_->window, GLFW_FOCUSED) == GLFW_TRUE;
+  impl_->normalBounds = windowBounds(impl_->window);
+  if (config.maximized) impl_->maximize(true);
 }
 
 Window::~Window() {
@@ -497,7 +675,9 @@ glm::vec2 Window::contentScale() const noexcept {
 
 void Window::setSize(core::Extent2D extent) {
   requireExtent(extent);
+  if (impl_->fullscreenRestore) return;
   glfwSetWindowSize(impl_->window, static_cast<int>(extent.width), static_cast<int>(extent.height));
+  impl_->trackNormalBounds();
 }
 
 void Window::minimize() noexcept {
@@ -510,6 +690,68 @@ bool Window::isIconified() const noexcept {
 
 void Window::restore() noexcept {
   glfwRestoreWindow(impl_->window);
+}
+
+void Window::setMaximized(bool maximized) {
+  if (impl_->fullscreenRestore) setFullscreen(false);
+  if (impl_->isMaximized() == maximized) return;
+  if (maximized) {
+    impl_->maximize(true);
+  } else {
+    impl_->restoreWindowed();
+  }
+}
+
+bool Window::isMaximized() const noexcept {
+  return impl_->isMaximized();
+}
+
+void Window::setFullscreen(bool fullscreen) {
+  if (impl_->fullscreenRestore.has_value() == fullscreen) return;
+  if (fullscreen) {
+    GLFWmonitor* monitor = monitorForWindow(impl_->window);
+    const GLFWvidmode* mode = monitor ? glfwGetVideoMode(monitor) : nullptr;
+    if (!monitor || !mode || mode->width <= 0 || mode->height <= 0) return;
+
+    const bool wasMaximized = impl_->isMaximized();
+    impl_->fullscreenRestore = Impl::FullscreenRestore{
+        .bounds = wasMaximized && impl_->normalBounds.valid
+                      ? impl_->normalBounds
+                      : windowBounds(impl_->window),
+        .maximized = wasMaximized,
+    };
+    int x = 0;
+    int y = 0;
+    if (hasGlobalWindowPositions()) glfwGetMonitorPos(monitor, &x, &y);
+    // Attach to the selected monitor at its already-active desktop mode. This
+    // gives GLFW/Wayland a real borderless fullscreen surface without selecting
+    // a different resolution or refresh rate.
+    const int refreshRate = mode->refreshRate > 0 ? mode->refreshRate : GLFW_DONT_CARE;
+    glfwSetWindowMonitor(impl_->window, monitor, x, y, mode->width, mode->height,
+                         refreshRate);
+    impl_->maximizeFallback = false;
+    return;
+  }
+
+  const auto previous = impl_->fullscreenRestore;
+  impl_->fullscreenRestore.reset();
+  impl_->maximizeFallback = false;
+  if (previous && previous->maximized) {
+    glfwSetWindowMonitor(impl_->window, nullptr, previous->bounds.x, previous->bounds.y,
+                         previous->bounds.width, previous->bounds.height, GLFW_DONT_CARE);
+    impl_->maximize(false);
+  } else {
+    if (previous && previous->bounds.valid) {
+      glfwSetWindowMonitor(impl_->window, nullptr, previous->bounds.x, previous->bounds.y,
+                           previous->bounds.width, previous->bounds.height, GLFW_DONT_CARE);
+    } else {
+      glfwRestoreWindow(impl_->window);
+    }
+  }
+}
+
+bool Window::isFullscreen() const noexcept {
+  return impl_->fullscreenRestore.has_value();
 }
 
 void Window::setCursorMode(CursorMode mode) noexcept {

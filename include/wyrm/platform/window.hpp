@@ -24,6 +24,7 @@ struct WindowConfig final {
   std::string title{"Wyrm"};
   bool resizable = true;
   bool visible = true;
+  bool maximized = false;
 };
 
 // A resizable, high-DPI GLFW window with no graphics API bound to its client area.
@@ -53,6 +54,7 @@ class Window final {
   [[nodiscard]] glm::vec2 framebufferScale() const noexcept;
   // GLFW's nominal content scale, useful for UI sizing; pointer coordinates use framebufferScale().
   [[nodiscard]] glm::vec2 contentScale() const noexcept;
+  // Sets the windowed client size; fullscreen always uses the current monitor mode.
   void setSize(core::Extent2D extent);
   void setTitle(const std::string& title);
   [[nodiscard]] std::string clipboardText() const;
@@ -62,6 +64,14 @@ class Window final {
   void minimize() noexcept;
   [[nodiscard]] bool isIconified() const noexcept;
   void restore() noexcept;
+  // Request window-manager maximization. Without a window manager, Wyrm sizes the
+  // window to the current monitor work area as a desktop-sized fallback.
+  void setMaximized(bool maximized);
+  [[nodiscard]] bool isMaximized() const noexcept;
+  // Request borderless fullscreen at the current desktop resolution, without
+  // changing display modes. Exiting restores the prior windowed size and state.
+  void setFullscreen(bool fullscreen);
+  [[nodiscard]] bool isFullscreen() const noexcept;
   void setCursorMode(CursorMode mode) noexcept;
 
   // The returned GLFW-owned name pointers are borrowed until glfwTerminate; pass the list
