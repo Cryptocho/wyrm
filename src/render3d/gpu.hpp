@@ -9,9 +9,10 @@
 namespace wyrm::render3d::gpu {
 
 inline constexpr std::uint32_t kNoTexture = std::numeric_limits<std::uint32_t>::max();
-// Skinned single-sided objects use no-cull rasterization and reject the
-// ineffective side in the fragment shader. This bit sits above AlphaMode.
+// ObjectData.extraTextureIds.w packs AlphaMode low bits and these flags.
+// Unlit skips shading; single-sided skinned geometry rejects its back side.
 inline constexpr std::uint32_t kObjectSingleSidedSkinned = 1U << 31U;
+inline constexpr std::uint32_t kObjectUnlit = 1U << 30U;
 
 struct alignas(16) PointLightData final {
   glm::vec4 positionRange{};
@@ -56,7 +57,7 @@ struct alignas(16) FrameData final {
   glm::uvec4 effectFlags{};
   // {aa, pointGlow, fog, reserved}; uint32 booleans
   glm::uvec4 renderFlags{};
-  // {exposure EV, ToneMap ordinal, reserved, reserved}
+  // {exposure EV, ToneMap ordinal, target is sRGB attachment, reserved}
   glm::vec4 outputParams{};
   // {near, far, width, height}
   glm::vec4 cameraPlanes{};
@@ -70,6 +71,10 @@ struct alignas(16) FrameData final {
   glm::uvec4 screenTextureIds{kNoTexture};
   // Sampler descriptor IDs for the 16 min/mag/mip/address option variants.
   std::uint32_t materialSamplers[16]{};
+  glm::mat4 skyRotation{1.0f};
+  glm::vec4 skyTint{1.0f};
+  // {equirectangular texture ID, sampler ID, reserved, reserved}
+  glm::uvec4 skyTexture{kNoTexture};
 };
 
 struct alignas(16) ObjectData final {
@@ -123,7 +128,7 @@ enum class FullscreenOp : std::uint32_t {
 static_assert(sizeof(PointLightData) == 48);
 static_assert(offsetof(PointLightData, colorIntensity) == 16);
 static_assert(offsetof(PointLightData, glowRadius) == 32);
-static_assert(sizeof(FrameData) == 848);
+static_assert(sizeof(FrameData) == 944);
 static_assert(offsetof(FrameData, cameraPosition) == 320);
 static_assert(offsetof(FrameData, pointLightsAddress) == 384);
 static_assert(offsetof(FrameData, jointMatricesAddress) == 392);
@@ -142,6 +147,9 @@ static_assert(offsetof(FrameData, bloomParameters) == 720);
 static_assert(offsetof(FrameData, volumeParameters) == 752);
 static_assert(offsetof(FrameData, screenTextureIds) == 768);
 static_assert(offsetof(FrameData, materialSamplers) == 784);
+static_assert(offsetof(FrameData, skyRotation) == 848);
+static_assert(offsetof(FrameData, skyTint) == 912);
+static_assert(offsetof(FrameData, skyTexture) == 928);
 static_assert(sizeof(ObjectData) == 208);
 static_assert(offsetof(ObjectData, emissive) == 160);
 static_assert(offsetof(ObjectData, extraTextureIds) == 192);

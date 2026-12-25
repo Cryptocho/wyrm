@@ -365,6 +365,27 @@ struct Device::Impl final {
     return handle;
   }
 
+  void ensureOffscreenTails(std::uint32_t slotIndex) {
+    if (offscreenTails.size() <= slotIndex) offscreenTails.resize(static_cast<std::size_t>(slotIndex) + 1U);
+  }
+
+  void waitForOffscreenSlot(std::uint32_t slotIndex) {
+    ensureOffscreenTails(slotIndex);
+    lvk::SubmitHandle& tail = offscreenTails.at(slotIndex);
+    if (!tail.empty()) {
+      if (!context->isReady(tail)) context->wait(tail);
+      tail = {};
+    }
+  }
+
+  [[nodiscard]] lvk::SubmitHandle submitToOffscreenSlot(lvk::ICommandBuffer& commandBuffer,
+                                                         std::uint32_t slotIndex) {
+    ensureOffscreenTails(slotIndex);
+    const lvk::SubmitHandle handle = context->submit(commandBuffer, {});
+    if (!handle.empty()) offscreenTails[slotIndex] = handle;
+    return handle;
+  }
+
   void waitForTail(FrameSlotTargets& slot) {
     if (!slot.tail.empty()) {
       if (!context->isReady(slot.tail)) {
@@ -386,6 +407,7 @@ struct Device::Impl final {
     for (FrameSlotTargets& slot : slots) {
       slot.tail = {};
     }
+    std::fill(offscreenTails.begin(), offscreenTails.end(), lvk::SubmitHandle{});
 
     std::vector<FrameSlotTargets> newSlots(slots.size());
     for (FrameSlotTargets& slot : newSlots) {
@@ -433,6 +455,7 @@ struct Device::Impl final {
   core::Extent2D extent;
   std::unique_ptr<lvk::VulkanContext> context;
   std::vector<FrameSlotTargets> slots;
+  std::vector<lvk::SubmitHandle> offscreenTails;
   std::uint32_t currentSlot = 0;
   std::uint64_t serial = 0;
   std::vector<Pixel> readbackPixels;
@@ -494,6 +517,19 @@ std::uint64_t frameSerial(const Device& device) noexcept {
 lvk::SubmitHandle submit(Device& device, lvk::ICommandBuffer& commandBuffer) {
   auto& implementation = detail::DeviceAccess::impl(device);
   return implementation.submitToSlot(commandBuffer, implementation.currentSlot);
+}
+
+void beginOffscreenSlot(Device& device, std::uint32_t slotIndex) {
+  auto& implementation = detail::DeviceAccess::impl(device);
+  if (slotIndex >= 2U) {
+    throw std::invalid_argument("offscreen frame slot index is outside the supported range");
+  }
+  implementation.waitForOffscreenSlot(slotIndex);
+}
+
+lvk::SubmitHandle submitOffscreen(Device& device, lvk::ICommandBuffer& commandBuffer,
+                                  std::uint32_t slotIndex) {
+  return detail::DeviceAccess::impl(device).submitToOffscreenSlot(commandBuffer, slotIndex);
 }
 
 std::uint32_t frameSlot(Device& device) noexcept {

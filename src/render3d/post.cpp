@@ -55,6 +55,8 @@ struct PostProcessor::Impl final {
         (void)pipeline(pass, format);
       }
     }
+    (void)pipeline(PostPass::ToneMap, lvk::Format_RGBA_SRGB8);
+    (void)pipeline(PostPass::FXAA, lvk::Format_RGBA_SRGB8);
   }
 
   lvk::RenderPipelineHandle pipeline(PostPass pass, lvk::Format outputFormat) {
@@ -109,7 +111,10 @@ void PostProcessor::draw(lvk::ICommandBuffer& commands, PostPass pass,
   if (sampledImages.empty()) {
     throw std::invalid_argument("Render3D post pass requires sampled-image dependencies");
   }
-  if (outputFormat != lvk::Format_RGBA_F16 && outputFormat != lvk::Format_RGBA_UN8) {
+  const bool srgbDisplayPass = outputFormat == lvk::Format_RGBA_SRGB8 &&
+      (pass == PostPass::ToneMap || pass == PostPass::FXAA);
+  if (outputFormat != lvk::Format_RGBA_F16 && outputFormat != lvk::Format_RGBA_UN8 &&
+      !srgbDisplayPass) {
     throw std::invalid_argument("Render3D post pass output format was not prewarmed");
   }
   const lvk::RenderPipelineHandle pipeline = impl_->pipeline(pass, outputFormat);

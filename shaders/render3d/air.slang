@@ -74,6 +74,11 @@ float4 scatterComposite_fragment(float4 position : SV_Position) : SV_Target0 {
 
     float2 depthUv = (float2(depthPixel) + 0.5) / float2(depthWidth, depthHeight);
     float targetLinearDepth = airLinearDistance(frame, depthUv, deviceDepth);
+    // Unlit surfaces are not fogged or lit by the atmospheric volume.
+    if (pc.src.w != 0xffffffffu) {
+        float materialFlag = kTextures2D[NonUniformResourceIndex(pc.src.w)].Load(int3(depthPixel, 0)).a;
+        if (materialFlag < 0.0) return hdr;
+    }
     if (targetLinearDepth <= frame.volumeParameters.y) return hdr;
     float2 integrated = bilateralScatterUpsample(uv, targetLinearDepth,
                                                 pc.src.y, scatterWidth, scatterHeight);

@@ -298,9 +298,517 @@ void testEnvironmentValidationWithoutIbl(bool validation) {
                   "non-finite fog density must be rejected without IBL");
   requireRejected([=](Scene& scene) { scene.sky.starDensity = infinity; },
                   "non-finite star density must be rejected without IBL");
+  requireRejected([](Scene& scene) {
+    scene.sky.equirectangularRotation = glm::mat3(0.0f);
+  }, "singular equirectangular rotations must be rejected");
+  requireRejected([](Scene& scene) {
+    scene.sky.equirectangularTint.x = -1.0f;
+  }, "negative equirectangular radiance multipliers must be rejected");
 
   Scene defaults;
   renderer.renderFrame(defaults);
+}
+
+void testEquirectangularSky(bool validation) {
+  constexpr core::Extent2D extent{64, 64};
+  graphics::Device device({.extent = extent, .enableValidation = validation, .framesInFlight = 2});
+  Renderer renderer(device);
+  setSimpleOutput(renderer, ToneMap::Linear);
+
+  const auto setTexel = [](ImageData& image, std::uint32_t x, std::uint32_t y,
+                           std::array<std::uint8_t, 3> rgb) {
+    const std::size_t offset = (static_cast<std::size_t>(y) * image.width + x) * 4U;
+    image.rgba8[offset] = rgb[0];
+    image.rgba8[offset + 1U] = rgb[1];
+    image.rgba8[offset + 2U] = rgb[2];
+    image.rgba8[offset + 3U] = 255;
+  };
+  ImageData panorama{.width = 5, .height = 3,
+      .rgba8 = std::vector<std::uint8_t>(5U * 3U * 4U, 0),
+      .colorSpace = ImageColorSpace::Linear};
+  for (std::size_t pixel = 0; pixel < 15; ++pixel) panorama.rgba8[pixel * 4U + 3U] = 255;
+  setTexel(panorama, 2, 1, {128, 64, 32});
+  setTexel(panorama, 3, 1, {32, 192, 64});
+  const TextureOptions nearest{.minFilter = TextureFilter::Nearest,
+      .magFilter = TextureFilter::Nearest, .mipFilter = TextureFilter::Nearest,
+      .addressMode = TextureAddressMode::ClampToEdge, .generateMipmaps = false};
+  const TextureHandle texture = renderer.createTexture(panorama, nearest);
+
+  Scene sky = blackScene();
+  sky.camera.target = {0, 0, 1};
+  sky.sky.enabled = true;
+  sky.sky.zenithColor = glm::vec3(0.0f);
+  sky.sky.horizonColor = glm::vec3(0.0f);
+  sky.sky.starColor = glm::vec3(0.0f);
+  sky.sky.starDensity = 0.0f;
+  sky.sky.equirectangularTexture = texture;
+  sky.sky.equirectangularTint = {0.5f, 1.0f, 0.5f};
+  renderer.renderFrame(sky);
+  const graphics::Pixel positiveZ = pixelAt(device, extent.width / 2U, extent.height / 2U);
+  require(positiveZ.r > 120 && positiveZ.r < 155 && positiveZ.g > 120 && positiveZ.g < 155 &&
+              positiveZ.b > 55 && positiveZ.b < 90,
+          "identity equirectangular sky must map +Z to the middle column and apply linear tint");
+
+  sky.camera.target = {1, 0, 0};
+  sky.sky.equirectangularTint = glm::vec3(1.0f);
+  renderer.renderFrame(sky);
+  const graphics::Pixel positiveX = pixelAt(device, extent.width / 2U, extent.height / 2U);
+  require(positiveX.g > 200 && positiveX.r < 105 && positiveX.b > 120,
+          "identity equirectangular sky must map +X to u=0.75");
+
+  sky.camera.target = {0, 0, 1};
+  sky.sky.equirectangularRotation = glm::mat3(
+      glm::rotate(glm::mat4(1.0f), glm::half_pi<float>(), glm::vec3(0.0f, 1.0f, 0.0f)));
+  renderer.renderFrame(sky);
+  const graphics::Pixel rotated = pixelAt(device, extent.width / 2U, extent.height / 2U);
+  require(std::abs(static_cast<int>(rotated.r) - positiveX.r) <= 2 &&
+              std::abs(static_cast<int>(rotated.g) - positiveX.g) <= 2 &&
+              std::abs(static_cast<int>(rotated.b) - positiveX.b) <= 2,
+          "equirectangular rotation must map world +Z to the texture's +X direction");
+
+  ImageData seamImage{.width = 5, .height = 3,
+      .rgba8 = std::vector<std::uint8_t>(5U * 3U * 4U, 0),
+      .colorSpace = ImageColorSpace::Linear};
+  for (std::size_t pixel = 0; pixel < 15; ++pixel) seamImage.rgba8[pixel * 4U + 3U] = 255;
+  setTexel(seamImage, 0, 1, {255, 0, 0});
+  setTexel(seamImage, 4, 1, {0, 0, 255});
+  for (std::uint32_t x = 0; x < 5; ++x) {
+    setTexel(seamImage, x, 0, {0, 255, 0});
+    setTexel(seamImage, x, 2, {255, 0, 255});
+  }
+  const TextureOptions linearClamp{.minFilter = TextureFilter::Linear,
+      .magFilter = TextureFilter::Linear, .mipFilter = TextureFilter::Linear,
+      .addressMode = TextureAddressMode::ClampToEdge, .generateMipmaps = false};
+  sky.camera.target = {0, 0, -1};
+  sky.sky.equirectangularRotation = glm::mat3(1.0f);
+  sky.sky.equirectangularTint = glm::vec3(1.0f);
+  sky.sky.equirectangularTexture = renderer.createTexture(seamImage, linearClamp);
+  renderer.renderFrame(sky);
+  const graphics::Pixel seam = pixelAt(device, extent.width / 2U, extent.height / 2U);
+  require(seam.r > 160 && seam.b > 160 && seam.g < 20,
+          "equirectangular longitude sampling must repeat across the panorama seam");
+
+  sky.camera.target = {0, 1, 0};
+  sky.camera.up = {0, 0, 1};
+  renderer.renderFrame(sky);
+  const graphics::Pixel pole = pixelAt(device, extent.width / 2U, extent.height / 2U);
+  require(pole.g > 220 && pole.r < 30 && pole.b < 30,
+          "equirectangular latitude sampling must clamp to the top pole");
+
+  ImageData mipSeam{.width = 256, .height = 64,
+      .rgba8 = std::vector<std::uint8_t>(256U * 64U * 4U, 0),
+      .colorSpace = ImageColorSpace::Linear};
+  for (std::size_t pixel = 0; pixel < 256U * 64U; ++pixel) mipSeam.rgba8[pixel * 4U + 3U] = 255;
+  for (std::uint32_t y = 0; y < mipSeam.height; ++y) {
+    for (std::uint32_t x = 0; x < mipSeam.width; ++x) {
+      if (x < 8 || x >= mipSeam.width - 8U) setTexel(mipSeam, x, y, {255, 255, 255});
+    }
+  }
+  sky.camera.target = {0.02f, 0, -1};
+  sky.camera.up = {0, 1, 0};
+  sky.sky.equirectangularTexture = renderer.createTexture(mipSeam);
+  renderer.renderFrame(sky);
+  const graphics::Pixel seamBefore = pixelAt(device, 30, extent.height / 2U);
+  const graphics::Pixel seamAfter = pixelAt(device, 31, extent.height / 2U);
+  require(seamBefore.r > 230 && seamAfter.r > 230,
+          "mipmapped equirectangular skies must retain detail where a quad crosses the longitude seam");
+
+  sky.sky.enabled = false;
+  renderer.renderFrame(sky);
+  const graphics::Pixel disabled = pixelAt(device, extent.width / 2U, extent.height / 2U);
+  require(disabled.r < 3 && disabled.g < 3 && disabled.b < 3,
+          "disabling the sky must preserve the existing clear-background behavior");
+
+  sky.sky.enabled = true;
+  sky.sky.equirectangularTexture.reset();
+  sky.camera.up = {0, 1, 0};
+  sky.camera.target = {0, 0, 1};
+  sky.sky.zenithColor = glm::vec3(0.3f);
+  sky.sky.horizonColor = glm::vec3(0.3f);
+  sky.sky.starDensity = 0.0f;
+  sky.camera.target = {0, 0, 1};
+  renderer.renderFrame(sky);
+  const graphics::Pixel procedural = pixelAt(device, extent.width / 2U, extent.height / 2U);
+  require(procedural.r > 120 && procedural.g > 120 && procedural.b > 120,
+          "an empty equirectangular texture must retain the procedural sky default");
+}
+
+float srgbEncode(float linear) {
+  return linear <= 0.0031308f ? 12.92f * linear : 1.055f * std::pow(linear, 1.0f / 2.4f) - 0.055f;
+}
+
+float srgbDecode(std::uint8_t encoded) {
+  const float value = static_cast<float>(encoded) / 255.0f;
+  return value <= 0.04045f ? value / 12.92f : std::pow((value + 0.055f) / 1.055f, 2.4f);
+}
+
+void testUnlitMaterials(bool validation) {
+  constexpr core::Extent2D extent{64, 64};
+  graphics::Device device({.extent = extent, .enableValidation = validation, .framesInFlight = 2});
+  Renderer renderer(device);
+  setSimpleOutput(renderer, ToneMap::Linear);
+  const MeshHandle mesh = renderer.createMesh(quad());
+  const ImageData image{.width = 1, .height = 1, .rgba8 = {128, 192, 64, 255},
+                        .colorSpace = ImageColorSpace::SRGB};
+  const TextureHandle texture = renderer.createTexture(image);
+  MaterialDesc unlitDesc;
+  unlitDesc.baseColor = {0.5f, 0.75f, 0.8f, 1.0f};
+  unlitDesc.baseColorTexture = texture;
+  unlitDesc.emissive = {12.0f, 8.0f, 4.0f};
+  unlitDesc.emissiveStrength = 2.0f;
+  unlitDesc.unlit = true;
+  const MaterialHandle unlit = renderer.createMaterial(unlitDesc);
+  Scene scene = blackScene();
+  scene.sky.fogDensity = 0.4f;
+  scene.objects.push_back({mesh, unlit, glm::translate(glm::mat4(1.0f), {0, 0, -2})});
+
+  renderer.renderFrame(scene);
+  const graphics::Pixel baseline = pixelAt(device, extent.width / 2U, extent.height / 2U);
+  const std::array<float, 3> expectedLinear{
+      0.5f * srgbDecode(128), 0.75f * srgbDecode(192), 0.8f * srgbDecode(64)};
+  const std::array<std::uint8_t, 3> expected{
+      static_cast<std::uint8_t>(std::lround(srgbEncode(expectedLinear[0]) * 255.0f)),
+      static_cast<std::uint8_t>(std::lround(srgbEncode(expectedLinear[1]) * 255.0f)),
+      static_cast<std::uint8_t>(std::lround(srgbEncode(expectedLinear[2]) * 255.0f))};
+  require(std::abs(static_cast<int>(baseline.r) - expected[0]) <= 3 &&
+              std::abs(static_cast<int>(baseline.g) - expected[1]) <= 3 &&
+              std::abs(static_cast<int>(baseline.b) - expected[2]) <= 3,
+          "unlit output must be baseColor times the sRGB-decoded texture with emissive ignored");
+
+  RenderSettings effects = renderer.settings();
+  effects.ao = true;
+  effects.volume = true;
+  effects.volumeStart = 0.0f;
+  effects.volumeDensity = 1.0f;
+  effects.fog = true;
+  effects.pointGlow = true;
+  scene.lighting.ambientColor = glm::vec3(5.0f);
+  scene.lighting.directional.intensity = 50.0f;
+  scene.lighting.pointLights.push_back({{0, 0, -2}, {1, 0.4f, 0.2f}, 100.0f, 8.0f, 2.0f});
+  renderer.renderFrame(scene, effects);
+  const graphics::Pixel unaffected = pixelAt(device, extent.width / 2U, extent.height / 2U);
+  require(std::abs(static_cast<int>(unaffected.r) - baseline.r) <= 1 &&
+              std::abs(static_cast<int>(unaffected.g) - baseline.g) <= 1 &&
+              std::abs(static_cast<int>(unaffected.b) - baseline.b) <= 1,
+          "unlit output must ignore ambient, direct, glow, AO, fog, volume, and emissive response");
+
+  MaterialDesc litDesc;
+  litDesc.baseColor = {0.7f, 0.7f, 0.7f, 1.0f};
+  litDesc.roughness = 0.8f;
+  const MaterialHandle lit = renderer.createMaterial(litDesc);
+
+  Scene litControl = blackScene();
+  litControl.lighting.directional.direction = {0, 0, 1};
+  litControl.lighting.directional.intensity = 1.0f;
+  litControl.lighting.directional.shadowMapSize = 64;
+  SceneObject litReceiver{mesh, lit, glm::translate(glm::mat4(1.0f), {0, 0, -2})};
+  litReceiver.castShadow = false;
+  litControl.objects.push_back(litReceiver);
+  RenderSettings noVolume = renderer.settings();
+  renderer.renderFrame(litControl, noVolume);
+  const graphics::Pixel litWithoutVolume = pixelAt(device, extent.width / 2U, extent.height / 2U);
+  RenderSettings volumeOnly = noVolume;
+  volumeOnly.volume = true;
+  volumeOnly.volumeStart = 0.0f;
+  volumeOnly.volumeDensity = 1.0f;
+  renderer.renderFrame(litControl, volumeOnly);
+  const graphics::Pixel litWithVolume = pixelAt(device, extent.width / 2U, extent.height / 2U);
+  require(litWithVolume.b > litWithoutVolume.b + 20,
+          "the lit control surface must visibly receive volume scattering before testing the unlit bypass");
+
+  Scene coplanar = scene;
+  SceneObject coincidentLit{mesh, lit, glm::translate(glm::mat4(1.0f), {0, 0, -2})};
+  coincidentLit.castShadow = false;
+  coplanar.objects.insert(coplanar.objects.begin(), coincidentLit);
+  coplanar.objects.back().castShadow = false;
+  renderer.renderFrame(coplanar, effects);
+  const graphics::Pixel coplanarUnlit = pixelAt(device, extent.width / 2U, extent.height / 2U);
+  require(std::abs(static_cast<int>(coplanarUnlit.r) - baseline.r) <= 1 &&
+              std::abs(static_cast<int>(coplanarUnlit.g) - baseline.g) <= 1 &&
+              std::abs(static_cast<int>(coplanarUnlit.b) - baseline.b) <= 1,
+          "the volume pass must follow the visible unlit winner for coplanar depth ties");
+  require(renderer.settings().ao == false && renderer.settings().volume == false &&
+              renderer.settings().fog == false,
+          "per-render unlit checks must not mutate stored RenderSettings");
+
+  const ImageData transparent{.width = 1, .height = 1, .rgba8 = {255, 255, 255, 0},
+                              .colorSpace = ImageColorSpace::SRGB};
+  MaterialDesc maskDesc;
+  maskDesc.baseColor = {0.0f, 0.0f, 1.0f, 1.0f};
+  maskDesc.baseColorTexture = renderer.createTexture(transparent);
+  maskDesc.alphaMode = AlphaMode::Mask;
+  maskDesc.unlit = true;
+  const MaterialHandle mask = renderer.createMaterial(maskDesc);
+  MaterialDesc greenDesc;
+  greenDesc.baseColor = {0.0f, 1.0f, 0.0f, 1.0f};
+  greenDesc.unlit = true;
+  const MaterialHandle green = renderer.createMaterial(greenDesc);
+  Scene masked = blackScene();
+  masked.objects = {{mesh, green, glm::translate(glm::mat4(1.0f), {0, 0, -3})},
+                    {mesh, mask, glm::translate(glm::mat4(1.0f), {0, 0, -2})}};
+  renderer.renderFrame(masked);
+  const graphics::Pixel afterMask = pixelAt(device, extent.width / 2U, extent.height / 2U);
+  require(afterMask.g > 180 && afterMask.b < 40,
+          "unlit Mask materials must preserve alpha-cutout behavior");
+
+  MaterialDesc redDesc;
+  redDesc.baseColor = {1.0f, 0.0f, 0.0f, 1.0f};
+  redDesc.unlit = true;
+  MaterialDesc blueBlendDesc;
+  blueBlendDesc.baseColor = {0.0f, 0.0f, 1.0f, 0.5f};
+  blueBlendDesc.alphaMode = AlphaMode::Blend;
+  blueBlendDesc.unlit = true;
+  const MaterialHandle red = renderer.createMaterial(redDesc);
+  const MaterialHandle blueBlend = renderer.createMaterial(blueBlendDesc);
+  Scene blended = blackScene();
+  blended.objects = {{mesh, red, glm::translate(glm::mat4(1.0f), {0, 0, -3})},
+                     {mesh, blueBlend, glm::translate(glm::mat4(1.0f), {0, 0, -2})}};
+  renderer.renderFrame(blended);
+  const graphics::Pixel blendPixel = pixelAt(device, extent.width / 2U, extent.height / 2U);
+  require(blendPixel.r > 170 && blendPixel.b > 170 && blendPixel.g < 30,
+          "unlit Blend materials must retain alpha compositing");
+}
+
+void testRenderTargets(bool validation) {
+  constexpr core::Extent2D mainExtent{80, 64};
+  graphics::Device device({.extent = mainExtent, .enableValidation = validation, .framesInFlight = 2});
+  Renderer renderer(device);
+  setSimpleOutput(renderer, ToneMap::Linear);
+  const MeshHandle mesh = renderer.createMesh(quad());
+
+  MaterialDesc visibleDesc;
+  visibleDesc.baseColor = {0.2f, 0.1f, 0.05f, 1.0f};
+  visibleDesc.unlit = true;
+  const MaterialHandle visibleMaterial = renderer.createMaterial(visibleDesc);
+  Scene visible = blackScene();
+  visible.objects.push_back({mesh, visibleMaterial, glm::translate(glm::mat4(1.0f), {0, 0, -2})});
+  renderer.renderFrame(visible);
+  const std::vector<graphics::Pixel> mainBefore(device.pixels().begin(), device.pixels().end());
+
+  const TextureHandle leftTarget = renderer.createRenderTarget({24, 18});
+  const TextureHandle rightTarget = renderer.createRenderTarget({17, 27});
+  MaterialDesc leftScreenDesc;
+  leftScreenDesc.baseColorTexture = leftTarget;
+  leftScreenDesc.unlit = true;
+  const MaterialHandle leftScreen = renderer.createMaterial(leftScreenDesc);
+  MaterialDesc rightScreenDesc;
+  rightScreenDesc.baseColorTexture = rightTarget;
+  rightScreenDesc.unlit = true;
+  const MaterialHandle rightScreen = renderer.createMaterial(rightScreenDesc);
+
+  const auto sourceMaterial = [&](glm::vec4 color) {
+    MaterialDesc desc;
+    desc.baseColor = color;
+    desc.unlit = true;
+    return renderer.createMaterial(desc);
+  };
+  Scene leftView = blackScene();
+  leftView.objects.push_back({mesh, sourceMaterial({0.25f, 0.02f, 0.02f, 1.0f}),
+                              glm::translate(glm::mat4(1.0f), {0, 0, -2})});
+  Scene rightView = blackScene();
+  rightView.objects.push_back({mesh, sourceMaterial({0.02f, 0.25f, 0.04f, 1.0f}),
+                               glm::translate(glm::mat4(1.0f), {0, 0, -2})});
+
+  renderer.renderToTexture(leftView, leftTarget);
+  const auto visiblePixelsUnchanged = [&] {
+    const std::span<const graphics::Pixel> current = device.pixels();
+    return std::equal(current.begin(), current.end(), mainBefore.begin());
+  };
+  require(visiblePixelsUnchanged(),
+          "offscreen rendering must preserve the Device color target");
+  RenderSettings antialiased = renderer.settings();
+  antialiased.aa = true;
+  renderer.renderToTexture(rightView, rightTarget, antialiased);
+  require(visiblePixelsUnchanged(),
+          "multiple offscreen targets must not overwrite the visible color target");
+  require(device.extent().width == mainExtent.width && device.extent().height == mainExtent.height,
+          "offscreen target extents must not resize the main Device framebuffer");
+  {
+    Renderer secondary(device);
+    setSimpleOutput(secondary, ToneMap::Linear);
+    const TextureHandle secondaryTarget = secondary.createRenderTarget({13, 11});
+    secondary.renderToTexture(leftView, secondaryTarget);
+    require(visiblePixelsUnchanged(),
+            "offscreen retirement slots must remain safe across Renderers sharing one Device");
+  }
+#ifdef WYRM_TEST_HAS_RENDER2D
+  render2d::SpriteBatch sprites(device);
+  const std::array<graphics::Pixel, 1> overlayPixels{{{20, 220, 30, 255}}};
+  render2d::Texture overlay(device, {1, 1}, overlayPixels);
+  sprites.begin();
+  sprites.draw(overlay, {4.0f, 4.0f, 12.0f, 12.0f});
+  sprites.flush();
+  const graphics::Pixel composited = pixelAt(device, 8, 8);
+  const graphics::Pixel preservedCenter = pixelAt(device, mainExtent.width / 2U, mainExtent.height / 2U);
+  const graphics::Pixel expectedCenter = mainBefore[static_cast<std::size_t>(mainExtent.height / 2U) *
+      mainExtent.width + mainExtent.width / 2U];
+  require(composited.g > 180 && composited.r < 60 && composited.b < 60 &&
+              std::abs(static_cast<int>(preservedCenter.r) - expectedCenter.r) <= 1,
+          "2D composition after offscreen submits must remain on the current visible Device frame");
+#endif
+
+  const MeshHandle screenMesh = renderer.createMesh(quad(0.42f, 0.42f));
+  Scene monitors = blackScene();
+  monitors.objects = {
+      {screenMesh, leftScreen, glm::translate(glm::mat4(1.0f), {-0.85f, 0, -2})},
+      {screenMesh, rightScreen, glm::translate(glm::mat4(1.0f), {0.85f, 0, -2})}};
+  renderer.renderFrame(monitors);
+  const auto leftPixel = projectedPixel(monitors.camera, mainExtent, {-0.85f, 0, -2});
+  const auto rightPixel = projectedPixel(monitors.camera, mainExtent, {0.85f, 0, -2});
+  const graphics::Pixel firstLeft = pixelAt(device, leftPixel[0], leftPixel[1]);
+  const graphics::Pixel firstRight = pixelAt(device, rightPixel[0], rightPixel[1]);
+  require(firstLeft.r > 120 && firstLeft.g < 60 && firstRight.g > 120 && firstRight.r < 70,
+          "different-size render targets must feed two textured surfaces in the next visible frame");
+
+  const RenderSettings stored = renderer.settings();
+  leftView.objects[0].material = sourceMaterial({0.08f, 0.18f, 0.02f, 1.0f});
+  RenderSettings brighter = stored;
+  brighter.exposureEV = 1.0f;
+  renderer.renderToTexture(leftView, leftTarget, brighter);
+  renderer.renderFrame(monitors);
+  const graphics::Pixel refreshedLeft = pixelAt(device, leftPixel[0], leftPixel[1]);
+  const graphics::Pixel stableRight = pixelAt(device, rightPixel[0], rightPixel[1]);
+  require(refreshedLeft.g > firstLeft.g + 25 && std::abs(static_cast<int>(stableRight.g) - firstRight.g) <= 2,
+          "re-rendering a stable target must refresh its existing material without changing other targets");
+  require(renderer.settings().exposureEV == stored.exposureEV,
+          "renderToTexture per-call settings must not mutate Renderer settings");
+
+  const auto requireRejected = [&](const auto& operation, std::string_view message) {
+    bool rejected = false;
+    try {
+      operation();
+    } catch (const std::invalid_argument&) {
+      rejected = true;
+    }
+    require(rejected, message);
+  };
+  requireRejected([&] { renderer.renderToTexture(leftView, {}); },
+                  "renderToTexture must reject a null target");
+  const TextureHandle ordinaryTexture = renderer.createTexture(
+      ImageData{.width = 1, .height = 1, .rgba8 = {255, 255, 255, 255}});
+  requireRejected([&] { renderer.renderToTexture(leftView, ordinaryTexture); },
+                  "renderToTexture must reject sample-only textures as outputs");
+  requireRejected([&] { (void)renderer.createRenderTarget({0, 12}); },
+                  "render targets must reject empty extents");
+  requireRejected([&] { renderer.updateTexture(leftTarget, {}); },
+                  "render targets must reject CPU texture updates");
+
+  MaterialDesc ignoredFeedbackDesc;
+  ignoredFeedbackDesc.baseColor = {0.4f, 0.1f, 0.02f, 1.0f};
+  ignoredFeedbackDesc.unlit = true;
+  ignoredFeedbackDesc.metallicRoughnessTexture = leftTarget;
+  ignoredFeedbackDesc.normalTexture = leftTarget;
+  ignoredFeedbackDesc.emissiveTexture = leftTarget;
+  ignoredFeedbackDesc.occlusionTexture = leftTarget;
+  const MaterialHandle ignoredFeedback = renderer.createMaterial(ignoredFeedbackDesc);
+  Scene ignoredFeedbackScene = blackScene();
+  ignoredFeedbackScene.objects.push_back(
+      {mesh, ignoredFeedback, glm::translate(glm::mat4(1.0f), {0, 0, -2})});
+  renderer.renderToTexture(ignoredFeedbackScene, leftTarget);
+
+  const TextureHandle hiddenTarget = renderer.createRenderTarget({9, 7});
+  MaterialDesc hiddenMonitorDesc;
+  hiddenMonitorDesc.baseColorTexture = hiddenTarget;
+  hiddenMonitorDesc.unlit = true;
+  const MaterialHandle hiddenMonitor = renderer.createMaterial(hiddenMonitorDesc);
+  Scene hiddenMonitorScene = blackScene();
+  SceneObject hiddenObject{mesh, hiddenMonitor, glm::translate(glm::mat4(1.0f), {100, 0, -2})};
+  hiddenObject.castShadow = false;
+  hiddenMonitorScene.objects.push_back(hiddenObject);
+  renderer.renderToTexture(hiddenMonitorScene, hiddenTarget);
+
+  MaterialDesc litFeedbackDesc;
+  litFeedbackDesc.normalTexture = leftTarget;
+  const MaterialHandle litFeedback = renderer.createMaterial(litFeedbackDesc);
+  Scene litFeedbackScene = blackScene();
+  litFeedbackScene.objects.push_back(
+      {mesh, litFeedback, glm::translate(glm::mat4(1.0f), {0, 0, -2})});
+  requireRejected([&] { renderer.renderToTexture(litFeedbackScene, leftTarget); },
+                  "lit material texture feedback must still be rejected");
+
+  const TextureHandle shadowMaskTarget = renderer.createRenderTarget({9, 7});
+  MaterialDesc shadowMaskDesc;
+  shadowMaskDesc.baseColorTexture = shadowMaskTarget;
+  shadowMaskDesc.alphaMode = AlphaMode::Mask;
+  const MaterialHandle shadowMask = renderer.createMaterial(shadowMaskDesc);
+  Scene shadowMaskScene = blackScene();
+  shadowMaskScene.objects.push_back(
+      {mesh, shadowMask, glm::translate(glm::mat4(1.0f), {100, 0, -2})});
+  requireRejected([&] { renderer.renderToTexture(shadowMaskScene, shadowMaskTarget); },
+                  "off-camera masked shadow casters must still reject output feedback");
+
+  MaterialDesc feedbackDesc;
+  feedbackDesc.baseColorTexture = leftTarget;
+  feedbackDesc.unlit = true;
+  const MaterialHandle feedbackMaterial = renderer.createMaterial(feedbackDesc);
+  Scene feedback = blackScene();
+  feedback.objects.push_back({mesh, feedbackMaterial, glm::translate(glm::mat4(1.0f), {0, 0, -2})});
+  requireRejected([&] { renderer.renderToTexture(feedback, leftTarget); },
+                  "renderToTexture must reject material read/write feedback");
+  Scene skyFeedback = blackScene();
+  skyFeedback.sky.enabled = true;
+  skyFeedback.sky.equirectangularTexture = leftTarget;
+  requireRejected([&] { renderer.renderToTexture(skyFeedback, leftTarget); },
+                  "renderToTexture must reject sky read/write feedback");
+  RenderSettings invalid = stored;
+  invalid.exposureEV = 17.0f;
+  requireRejected([&] { renderer.renderToTexture(leftView, leftTarget, invalid); },
+                  "renderToTexture must reject invalid per-call settings");
+
+  TextureHandle temporaryTarget = renderer.createRenderTarget({11, 7});
+  renderer.renderToTexture(leftView, temporaryTarget);
+  temporaryTarget.reset();
+  const Scene empty = blackScene();
+  for (int frame = 0; frame < 3; ++frame) renderer.renderFrame(empty);
+}
+
+void testOffscreenFxaaColorSpace(bool validation) {
+  constexpr core::Extent2D extent{64, 64};
+  graphics::Device device({.extent = extent, .enableValidation = validation, .framesInFlight = 1});
+  Renderer renderer(device);
+  setSimpleOutput(renderer, ToneMap::Linear);
+
+  const MeshHandle line = renderer.createMesh(quad(1.8f, 0.05f));
+  MaterialDesc lineDesc;
+  lineDesc.baseColor = {0.01f, 0.01f, 0.01f, 1.0f};
+  lineDesc.unlit = true;
+  const MaterialHandle lineMaterial = renderer.createMaterial(lineDesc);
+  Scene lineScene = blackScene();
+  lineScene.objects.push_back({line, lineMaterial, glm::translate(glm::mat4(1.0f), {0, 0, -2})});
+
+  RenderSettings antialiased = renderer.settings();
+  antialiased.aa = true;
+  renderer.renderFrame(lineScene, antialiased);
+  const std::vector<graphics::Pixel> direct(device.pixels().begin(), device.pixels().end());
+
+  const TextureHandle target = renderer.createRenderTarget(extent);
+  renderer.renderToTexture(lineScene, target, antialiased);
+  MaterialDesc screenDesc;
+  screenDesc.baseColorTexture = target;
+  screenDesc.unlit = true;
+  const MaterialHandle screen = renderer.createMaterial(screenDesc);
+  const MeshHandle screenMesh = renderer.createMesh(quad(2.0f, 2.0f));
+  Scene monitor = blackScene();
+  monitor.objects.push_back({screenMesh, screen, glm::translate(glm::mat4(1.0f), {0, 0, -2})});
+  RenderSettings noAa = renderer.settings();
+  noAa.aa = false;
+  renderer.renderFrame(monitor, noAa);
+  const std::span<const graphics::Pixel> displayed = device.pixels();
+
+  bool sawAntialiasedMidtone = false;
+  for (std::uint32_t y = 28; y < 36; ++y) {
+    for (std::uint32_t x = 16; x < 48; ++x) {
+      const graphics::Pixel expected = direct[static_cast<std::size_t>(y) * extent.width + x];
+      const graphics::Pixel actual = displayed[static_cast<std::size_t>(y) * extent.width + x];
+      sawAntialiasedMidtone |= expected.r > 0 && expected.r < 24;
+      require(std::abs(static_cast<int>(actual.r) - expected.r) <= 1 &&
+                  std::abs(static_cast<int>(actual.g) - expected.g) <= 1 &&
+                  std::abs(static_cast<int>(actual.b) - expected.b) <= 1,
+              "offscreen FXAA must process the same encoded-color contrast as the visible output");
+    }
+  }
+  require(sawAntialiasedMidtone,
+          "the low-radiance thin line must exercise FXAA's encoded-domain contrast threshold");
 }
 
 void testDynamicTexturesAndInstanceOverrides(bool validation) {
@@ -1028,6 +1536,10 @@ void run(const char* outputPath, bool validation) {
   testDepthAlphaAndLights(validation);
   testDirectionalLightWithIblEnabled(validation);
   testEnvironmentValidationWithoutIbl(validation);
+  testEquirectangularSky(validation);
+  testUnlitMaterials(validation);
+  testRenderTargets(validation);
+  testOffscreenFxaaColorSpace(validation);
   testDynamicTexturesAndInstanceOverrides(validation);
   testIndependentTextureFilters(validation);
   testTransparentViewDepthAndZeroScale(validation);

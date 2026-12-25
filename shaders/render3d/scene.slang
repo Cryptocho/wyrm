@@ -77,6 +77,10 @@ uint materialAlphaMode(ObjectData object) {
     return object.extraTextureIds.w & 0x3u;
 }
 
+bool materialUnlit(ObjectData object) {
+    return (object.extraTextureIds.w & 0x40000000u) != 0u;
+}
+
 bool singleSidedSkinned(ObjectData object) {
     return (object.extraTextureIds.w & 0x80000000u) != 0u;
 }
@@ -227,6 +231,13 @@ float4 scene_fragment(VertexOutput input, bool frontFace : SV_IsFrontFace) : SV_
     uint alphaMode = materialAlphaMode(object);
     if (alphaMode == 1u && base.a < object.emissive.w) discard;
     float3 albedo = max(base.rgb, 0.0);
+    float side = surfaceSide(input.worldHandedness, frontFace);
+    if (singleSidedSkinned(object) && side < 0.0) discard;
+    if (materialUnlit(object)) {
+        float unlitAlpha = alphaMode == 2u ? saturate(base.a) : 1.0;
+        return sceneOutput(albedo, unlitAlpha);
+    }
+
     float metallic = saturate(object.materialFactors.x);
     float roughness = clamp(object.materialFactors.y, 0.045, 1.0);
     if (object.textureIds.y != 0xffffffffu) {
@@ -237,8 +248,6 @@ float4 scene_fragment(VertexOutput input, bool frontFace : SV_IsFrontFace) : SV_
 
     float3 geometricNormal = normalize(input.worldNormal);
     float3 normal = applyNormalMap(frame, object, input, geometricNormal);
-    float side = surfaceSide(input.worldHandedness, frontFace);
-    if (singleSidedSkinned(object) && side < 0.0) discard;
     geometricNormal *= side;
     normal *= side;
     float3 viewDirection = normalize(frame.cameraPosition.xyz - input.worldPosition);
@@ -317,7 +326,7 @@ float4 prepass_fragment(PrepassOutput input, bool frontFace : SV_IsFrontFace) : 
     ObjectData object = *pc.object;
     if (discardMaterial(frame, object, input.texCoord)) discard;
     float roughness = clamp(object.materialFactors.y, 0.045, 1.0);
-    if (object.textureIds.y != 0xffffffffu) {
+    if (!materialUnlit(object) && object.textureIds.y != 0xffffffffu) {
         float4 mr = sampleMaterialTexture(frame, object.textureIds.y, input.texCoord);
         roughness = clamp(roughness * mr.g, 0.045, 1.0);
     }
@@ -328,10 +337,13 @@ float4 prepass_fragment(PrepassOutput input, bool frontFace : SV_IsFrontFace) : 
     surface.texCoord = input.texCoord;
     surface.worldTangent = input.worldTangent;
     surface.worldHandedness = input.worldHandedness;
-    float3 normal = applyNormalMap(frame, object, surface, normalize(input.worldNormal));
+    float3 normal = materialUnlit(object)
+        ? normalize(input.worldNormal)
+        : applyNormalMap(frame, object, surface, normalize(input.worldNormal));
     float side = surfaceSide(input.worldHandedness, frontFace);
     if (singleSidedSkinned(object) && side < 0.0) discard;
-    return float4(normal * side, roughness);
+    // Negative alpha carries the unlit marker for the volume composite.
+    return float4(normal * side, materialUnlit(object) ? -1.0 : roughness);
 }
 
 struct ShadowVertexOutput {

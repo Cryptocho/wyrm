@@ -37,6 +37,7 @@ struct Texture final {
   core::Extent2D extent{};
   ImageColorSpace colorSpace = ImageColorSpace::Linear;
   TextureOptions options{};
+  bool renderTarget = false;
 };
 
 struct Material final {

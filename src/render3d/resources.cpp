@@ -379,6 +379,9 @@ void updateTexture(lvk::IContext& context, graphics::Device& device, const Textu
   if (!texture->gpu || !texture->gpu->texture.valid()) {
     throw std::invalid_argument("render3d texture update handle contains an invalid GPU texture");
   }
+  if (texture->renderTarget) {
+    throw std::invalid_argument("render3d render-target textures cannot be updated from CPU pixels");
+  }
   const std::uint64_t pixelCount = static_cast<std::uint64_t>(texture->extent.width) * texture->extent.height;
   if (pixelCount > std::numeric_limits<std::uint64_t>::max() / 4U ||
       pixelCount * 4U > std::numeric_limits<std::size_t>::max() ||
@@ -541,6 +544,7 @@ void prepareDraws(const Scene& scene, const graphics::Device& device,
     }
     objectGpu.extraTextureIds.y = paletteOffset;
     objectGpu.extraTextureIds.z = paletteCount;
+    if (material.desc.unlit) objectGpu.extraTextureIds.w |= gpu::kObjectUnlit;
     if (!object.joints.empty() && !material.desc.doubleSided) {
       objectGpu.extraTextureIds.w |= gpu::kObjectSingleSidedSkinned;
     }

@@ -117,11 +117,27 @@ float4 sky_fragment(SkyOutput input) : SV_Target0 {
         + frame.skyUpAspect.xyz * ndc.y * frame.skyRightTanHalfFov.w);
 
     float3 environmentDirection = rotateEnvironmentY(direction, -frame.iblParameters.y);
-    float3 color = proceduralSky(frame, environmentDirection);
-    float2 spherical = float2(atan2(environmentDirection.z, environmentDirection.x) * 0.15915494 + 0.5,
-                              asin(clamp(environmentDirection.y, -1.0, 1.0)) * 0.31830989 + 0.5);
-    if (frame.skyZenithStarDensity.w > 0.0) {
-        color += stellarRadiance(frame, environmentDirection, spherical);
+    float3 color;
+    if (frame.skyTexture.x != 0xffffffffu) {
+        float3 textureDirection = normalize(mul(frame.skyRotation, float4(direction, 0.0)).xyz);
+        float2 uv = float2(atan2(textureDirection.x, textureDirection.z) * 0.15915494 + 0.5,
+                           0.5 - asin(clamp(textureDirection.y, -1.0, 1.0)) * 0.31830989);
+        float2 uvDx = ddx(uv);
+        float2 uvDy = ddy(uv);
+        // Longitude is periodic; remove only its whole-turn discontinuity
+        // before selecting a mip level across the repeat seam.
+        uvDx.x -= round(uvDx.x);
+        uvDy.x -= round(uvDy.x);
+        color = kTextures2D[NonUniformResourceIndex(frame.skyTexture.x)].SampleGrad(
+            kSamplers[NonUniformResourceIndex(frame.skyTexture.y)], uv, uvDx, uvDy).rgb *
+            frame.skyTint.rgb;
+    } else {
+        color = proceduralSky(frame, environmentDirection);
+        float2 spherical = float2(atan2(environmentDirection.z, environmentDirection.x) * 0.15915494 + 0.5,
+                                  asin(clamp(environmentDirection.y, -1.0, 1.0)) * 0.31830989 + 0.5);
+        if (frame.skyZenithStarDensity.w > 0.0) {
+            color += stellarRadiance(frame, environmentDirection, spherical);
+        }
     }
     color += skyPointGlow(frame, direction);
 

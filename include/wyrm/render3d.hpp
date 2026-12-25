@@ -75,6 +75,9 @@ struct MaterialDesc final {
   AlphaMode alphaMode = AlphaMode::Opaque;
   float alphaCutoff = 0.5f;
   bool doubleSided = true;
+  // Unlit materials output baseColor * baseColorTexture in linear HDR and
+  // ignore lighting, occlusion, fog/volume, other maps, and emissive. AlphaMode still applies.
+  bool unlit = false;
 };
 
 struct ProjectedPoint final {
@@ -136,6 +139,15 @@ struct SkySettings final {
   glm::vec3 fogColor{0.025f, 0.075f, 0.09f};
   float starDensity = 0.0015f;
   float fogDensity = 0.025f;
+  // Optional equirectangular background. Empty keeps the procedural sky.
+  // Rotation maps world-space rays to the texture's Y-up orientation:
+  // +Z is u=0.5, +X is u=0.75, and +Y is v=0 (top row). The renderer
+  // repeats longitude and clamps latitude; filter options are honored, while
+  // the texture's single addressMode is ignored for this two-axis sampler.
+  TextureHandle equirectangularTexture{};
+  glm::mat3 equirectangularRotation{1.0f};
+  // Linear per-channel multiplier (may combine tint and gain).
+  glm::vec3 equirectangularTint{1.0f};
 };
 
 enum class DebugLineDepth : std::uint8_t { Test, Overlay };
@@ -232,6 +244,8 @@ class Renderer final {
   [[nodiscard]] TextureHandle createTexture(const std::filesystem::path& path,
                                             ImageColorSpace colorSpace,
                                             TextureOptions options = {});
+  // Creates a stable sRGB sampleable output texture with its own fixed extent.
+  [[nodiscard]] TextureHandle createRenderTarget(core::Extent2D extent);
   // Replaces the texture image without changing its dimensions, color space, or sampling options.
   // Submitted frames retain the old image until their GPU work has completed.
   void updateTexture(const TextureHandle& texture, std::span<const std::uint8_t> rgba8);
@@ -239,6 +253,13 @@ class Renderer final {
   void renderFrame(const wyrm::Scene& scene);
   // Uses these settings for this frame only; stored settings are unchanged.
   void renderFrame(const wyrm::Scene& scene, const RenderSettings& settings);
+  // Renders the scene and post stack into a renderer-created target without
+  // changing the Device's visible color target. The target can be sampled by
+  // later draws, including renderFrame calls in the same frame sequence.
+  void renderToTexture(const wyrm::Scene& scene, const TextureHandle& target);
+  // Uses these settings for this render only; stored settings are unchanged.
+  void renderToTexture(const wyrm::Scene& scene, const TextureHandle& target,
+                       const RenderSettings& settings);
   void setSettings(const RenderSettings& settings);
   [[nodiscard]] const RenderSettings& settings() const noexcept;
 

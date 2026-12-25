@@ -40,7 +40,7 @@ struct FrameData {
     uint4 effectFlags;
     // {aa, pointGlow, fog, reserved}; uint32 booleans
     uint4 renderFlags;
-    // {exposure EV, ToneMap ordinal, reserved, reserved}
+    // {exposure EV, ToneMap ordinal, target is sRGB attachment, reserved}
     float4 outputParams;
     // {near, far, width, height}
     float4 cameraPlanes;
@@ -54,6 +54,10 @@ struct FrameData {
     uint4 screenTextureIds;
     // Sampler descriptor IDs for the 16 min/mag/mip/address option variants.
     uint materialSamplers[16];
+    float4x4 skyRotation;
+    float4 skyTint;
+    // {equirectangular texture ID, sampler ID, reserved, reserved}
+    uint4 skyTexture;
 };
 
 struct ObjectData {

@@ -130,18 +130,26 @@ float3 srgbOetf(float3 linearColor) {
     return select(color <= 0.0031308, low, high);
 }
 
+float3 srgbEotf(float3 encodedColor) {
+    float3 color = saturate(encodedColor);
+    float3 low = color / 12.92;
+    float3 high = pow((color + 0.055) / 1.055, 2.4);
+    return select(color <= 0.04045, low, high);
+}
+
 float safeExposureEV(float exposureEV) {
     return isfinite(exposureEV) ? clamp(exposureEV, -16.0, 16.0) : 0.0;
 }
 
-float3 displayCurve(float3 color, float exposureEV, uint toneMap, bool applyToneMap) {
+float3 displayCurve(float3 color, float exposureEV, uint toneMap, bool applyToneMap,
+                    bool encodeSrgb) {
     color = sanitizeHdr(color) * exp2(safeExposureEV(exposureEV));
     if (applyToneMap && toneMap == 0u) {
         color = acesFit(color);
     }
     // Linear mode bypasses the curve; clipping happens only at the final
     // UNORM-range mapping, not in the scene or bloom intermediates.
-    return srgbOetf(color);
+    return encodeSrgb ? srgbOetf(color) : saturate(color);
 }
 
 [shader("fragment")]
@@ -159,7 +167,8 @@ float4 toneMapMain(float4 position : SV_Position) : SV_Target0 {
             kSamplers[NonUniformResourceIndex(frame.linearSampler)], uv).rgb);
     }
     float3 outputColor = displayCurve(hdr + bloom * frame.bloomParameters.z,
-                                      exposureEV, toneMap, true);
+                                      exposureEV, toneMap, true,
+                                      frame.outputParams.z == 0.0 || frame.renderFlags.x != 0u);
     return float4(outputColor, 1.0);
 }
 
@@ -187,6 +196,13 @@ float2 fxaaSpan(float2 uv, float2 offset, float2 tangent, float midpoint,
     return float2(12.0, 0.0);
 }
 
+float3 fxaaOutputColor(float3 encodedColor, FrameData frame) {
+    if (frame.outputParams.z != 0.0 && frame.renderFlags.x != 0u) {
+        return srgbEotf(encodedColor);
+    }
+    return encodedColor;
+}
+
 [shader("fragment")]
 float4 fxaaMain(float4 position : SV_Position) : SV_Target0 {
     FrameData frame = *pc.frame;
@@ -202,7 +218,7 @@ float4 fxaaMain(float4 position : SV_Position) : SV_Target0 {
     float low = min(lumaCenter, min(min(n, s), min(w, e)));
     float high = max(lumaCenter, max(max(n, s), max(w, e)));
     float contrast = high - low;
-    if (contrast < max(0.025, high * 0.10)) return float4(center, 1.0);
+    if (contrast < max(0.025, high * 0.10)) return float4(fxaaOutputColor(center, frame), 1.0);
 
     // FXAA quality pass: second differences distinguish a horizontal edge
     // from a vertical one, including cases with a single-pixel-wide stroke.
@@ -235,5 +251,5 @@ float4 fxaaMain(float4 position : SV_Position) : SV_Target0 {
     float local = (2.0 * (n + s + w + e) + nw + ne + sw + se) / 12.0;
     float subpixel = smoothstep(0.0, contrast, abs(local - lumaCenter));
     float blend = max(coverage, 0.45 * subpixel * subpixel);
-    return float4(lerp(center, neighbor, blend), 1.0);
+    return float4(fxaaOutputColor(lerp(center, neighbor, blend), frame), 1.0);
 }

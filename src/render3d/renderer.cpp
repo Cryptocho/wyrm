@@ -57,6 +57,8 @@ constexpr std::uint32_t kMaxShadowCascades = 4;
 constexpr float kAoDepthBias = 0.015f;
 constexpr float kAoDenoiseStrength = 1.0f;
 
+enum class MaterialSamplePass : std::uint8_t { Shadow, Prepass, Shading };
+
 static_assert(sizeof(ObjectGpu) == 208);
 
 lvk::Viewport viewport(core::Extent2D extent) {
@@ -70,6 +72,15 @@ void requireResult(const lvk::Result& result, const char* operation) {
 
 bool finiteVec3(const glm::vec3& value) {
   return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z);
+}
+
+bool finiteMat3(const glm::mat3& value) {
+  for (std::size_t column = 0; column < 3; ++column) {
+    for (std::size_t row = 0; row < 3; ++row) {
+      if (!std::isfinite(value[column][row])) return false;
+    }
+  }
+  return true;
 }
 
 float safeAspect(core::Extent2D extent) {
@@ -98,6 +109,7 @@ VkFormat vkFormat(lvk::Format format) {
   switch (format) {
     case lvk::Format_R_UN8: return VK_FORMAT_R8_UNORM;
     case lvk::Format_RGBA_UN8: return VK_FORMAT_R8G8B8A8_UNORM;
+    case lvk::Format_RGBA_SRGB8: return VK_FORMAT_R8G8B8A8_SRGB;
     case lvk::Format_RGBA_F16: return VK_FORMAT_R16G16B16A16_SFLOAT;
     case lvk::Format_Z_F32: return VK_FORMAT_D32_SFLOAT;
     default: throw std::invalid_argument("Render3D target has an unsupported LVK format");
@@ -112,27 +124,36 @@ void addSampled(std::vector<lvk::TextureHandle>& images, lvk::TextureHandle imag
   if (found == images.end()) images.push_back(image);
 }
 
+void addTextureSample(std::vector<lvk::TextureHandle>& images,
+                      std::vector<std::shared_ptr<TextureGpu>>& retainedTextures,
+                      const TextureHandle& texture) {
+  if (!texture || !texture->gpu || !texture->gpu->texture.valid()) return;
+  const std::shared_ptr<TextureGpu>& gpuTexture = texture->gpu;
+  addSampled(images, gpuTexture->texture);
+  const auto retained = std::find_if(retainedTextures.begin(), retainedTextures.end(),
+      [&gpuTexture](const std::shared_ptr<TextureGpu>& candidate) {
+        return candidate.get() == gpuTexture.get();
+      });
+  if (retained == retainedTextures.end()) retainedTextures.push_back(gpuTexture);
+}
+
 void addMaterialSamples(std::vector<lvk::TextureHandle>& images,
                         std::vector<std::shared_ptr<TextureGpu>>& retainedTextures,
-                        const std::vector<detail::DrawItem>& draws) {
+                        const std::vector<detail::DrawItem>& draws,
+                        MaterialSamplePass pass) {
   for (const detail::DrawItem& draw : draws) {
-    const Material& material = detail::materialResource(draw.material);
-    const auto addTexture = [&](const TextureHandle& texture) {
-      if (!texture || !texture->gpu || !texture->gpu->texture.valid()) return;
-      const auto& gpuTexture = texture->gpu;
-      const lvk::TextureHandle image = gpuTexture->texture;
-      addSampled(images, image);
-      const auto retained = std::find_if(retainedTextures.begin(), retainedTextures.end(),
-          [&gpuTexture](const std::shared_ptr<TextureGpu>& candidate) {
-            return candidate.get() == gpuTexture.get();
-          });
-      if (retained == retainedTextures.end()) retainedTextures.push_back(gpuTexture);
-    };
-    addTexture(material.desc.baseColorTexture);
-    addTexture(material.desc.metallicRoughnessTexture);
-    addTexture(material.desc.normalTexture);
-    addTexture(material.desc.emissiveTexture);
-    addTexture(material.desc.occlusionTexture);
+    const MaterialDesc& material = detail::materialResource(draw.material).desc;
+    if (pass == MaterialSamplePass::Prepass && material.alphaMode == AlphaMode::Blend) continue;
+    if (pass == MaterialSamplePass::Shading || material.alphaMode == AlphaMode::Mask) {
+      addTextureSample(images, retainedTextures, material.baseColorTexture);
+    }
+    if (pass == MaterialSamplePass::Shadow || material.unlit) continue;
+    addTextureSample(images, retainedTextures, material.metallicRoughnessTexture);
+    addTextureSample(images, retainedTextures, material.normalTexture);
+    if (pass == MaterialSamplePass::Shading) {
+      addTextureSample(images, retainedTextures, material.emissiveTexture);
+      addTextureSample(images, retainedTextures, material.occlusionTexture);
+    }
   }
 }
 
@@ -214,6 +235,26 @@ struct Renderer::Impl final {
     std::uint32_t count = 1;
   };
 
+  static void configureFrameSlot(FrameSlot& slot, const std::string& prefix) {
+    slot.targetNamePrefix = prefix;
+    slot.frameBufferName = prefix + "frame-data";
+    slot.objectBufferName = prefix + "object-data";
+    slot.jointBufferName = prefix + "joint-data";
+    slot.lightBufferName = prefix + "point-light-data";
+    slot.sampledImages.reserve(32);
+  }
+
+  void ensureOffscreenFrameSlots() {
+    if (!offscreenFrameSlots.empty()) return;
+    const std::uint32_t slots = std::max(2U, graphics::frameSlotCount(device));
+    offscreenFrameSlots.resize(slots);
+    for (std::uint32_t index = 0; index < slots; ++index) {
+      configureFrameSlot(offscreenFrameSlots[index],
+          "wyrm-render3d-offscreen-slot" + std::to_string(index) + "-");
+    }
+    offscreenFrameCursor = 0;
+  }
+
   explicit Impl(graphics::Device& renderDevice)
       : device(renderDevice), context(graphics::context(renderDevice)) {
     VkPhysicalDeviceProperties properties{};
@@ -280,6 +321,25 @@ struct Renderer::Impl final {
       requireResult(samplerResult, "LVK create material sampler");
       if (!materialSamplers[variant].valid()) {
         throw std::runtime_error("LVK returned an invalid material sampler");
+      }
+    }
+    for (std::uint32_t variant = 0; variant < skySamplers.size(); ++variant) {
+      const bool nearestMin = (variant & 1U) != 0U;
+      const bool nearestMag = (variant & 2U) != 0U;
+      const bool nearestMip = (variant & 4U) != 0U;
+      const bool allLinear = variant == 0U;
+      skySamplers[variant] = context.createSampler({
+          .minFilter = nearestMin ? lvk::SamplerFilter_Nearest : lvk::SamplerFilter_Linear,
+          .magFilter = nearestMag ? lvk::SamplerFilter_Nearest : lvk::SamplerFilter_Linear,
+          .mipMap = nearestMip ? lvk::SamplerMip_Nearest : lvk::SamplerMip_Linear,
+          .wrapU = lvk::SamplerWrap_Repeat,
+          .wrapV = lvk::SamplerWrap_Clamp,
+          .wrapW = lvk::SamplerWrap_Clamp,
+          .maxAnisotropic = static_cast<std::uint8_t>(allLinear ? 4 : 1),
+          .debugName = "wyrm-render3d-equirectangular-sampler"}, &samplerResult);
+      requireResult(samplerResult, "LVK create equirectangular sampler");
+      if (!skySamplers[variant].valid()) {
+        throw std::runtime_error("LVK returned an invalid equirectangular sampler");
       }
     }
 
@@ -356,14 +416,7 @@ struct Renderer::Impl final {
     if (slots == 0) throw std::invalid_argument("Render3D requires a Device with a frame slot");
     frameSlots.resize(slots);
     for (std::uint32_t index = 0; index < slots; ++index) {
-      FrameSlot& slot = frameSlots[index];
-      const std::string prefix = "wyrm-render3d-slot" + std::to_string(index) + "-";
-      slot.targetNamePrefix = prefix;
-      slot.frameBufferName = prefix + "frame-data";
-      slot.objectBufferName = prefix + "object-data";
-      slot.jointBufferName = prefix + "joint-data";
-      slot.lightBufferName = prefix + "point-light-data";
-      slot.sampledImages.reserve(32);
+      configureFrameSlot(frameSlots[index], "wyrm-render3d-slot" + std::to_string(index) + "-");
     }
   }
 
@@ -507,12 +560,58 @@ struct Renderer::Impl final {
     return target.texture;
   }
 
+  TextureHandle createRenderTarget(core::Extent2D extent) {
+    graphics::checkTransferExtent(extent);
+    const VkFormat format = VK_FORMAT_R8G8B8A8_SRGB;
+    const VkFormatFeatureFlags features = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    graphics::requireImageFormat(device, format, features, usage, extent, "Render3D render target");
+    lvk::Result result;
+    auto image = context.createTexture({.type = lvk::TextureType_2D,
+                                        .format = lvk::Format_RGBA_SRGB8,
+                                        .dimensions = {extent.width, extent.height, 1},
+                                        .usage = static_cast<lvk::TextureUsageFlags>(
+                                            lvk::TextureUsageBits_Sampled | lvk::TextureUsageBits_Attachment),
+                                        .debugName = "wyrm-render3d-user-target"},
+                                       "wyrm-render3d-user-target", &result);
+    requireResult(result, "LVK create Render3D render target");
+    if (!image.valid() || context.getFormat(image) != lvk::Format_RGBA_SRGB8) {
+      throw std::runtime_error("LVK returned an incompatible Render3D render target");
+    }
+    auto target = std::make_shared<Texture>();
+    target->device = &device;
+    target->gpu = std::make_shared<TextureGpu>();
+    target->gpu->texture = std::move(image);
+    target->extent = extent;
+    target->colorSpace = ImageColorSpace::SRGB;
+    target->options = {.minFilter = TextureFilter::Linear,
+                       .magFilter = TextureFilter::Linear,
+                       .mipFilter = TextureFilter::Linear,
+                       .addressMode = TextureAddressMode::ClampToEdge,
+                       .generateMipmaps = false};
+    target->renderTarget = true;
+    return target;
+  }
+
   void validateEnvironment(const Scene& scene) const {
     const auto& sky = scene.sky;
     const auto& light = scene.lighting.directional;
     if (!finiteVec3(sky.zenithColor) || !finiteVec3(sky.horizonColor) ||
         !finiteVec3(sky.starColor) || !finiteVec3(sky.fogColor)) {
       throw std::invalid_argument("sky colors must be finite");
+    }
+    const float skyRotationDeterminant = glm::determinant(sky.equirectangularRotation);
+    if (!finiteVec3(sky.equirectangularTint) || glm::any(glm::lessThan(sky.equirectangularTint,
+        glm::vec3(0.0f))) || !finiteMat3(sky.equirectangularRotation) ||
+        !std::isfinite(skyRotationDeterminant) || std::abs(skyRotationDeterminant) < 1e-8f) {
+      throw std::invalid_argument("equirectangular sky rotation and linear tint must be finite and usable");
+    }
+    if (sky.equirectangularTexture) {
+      const TextureHandle& texture = sky.equirectangularTexture;
+      if (texture->device != &device || !texture->gpu || !texture->gpu->texture.valid()) {
+        throw std::invalid_argument("equirectangular sky texture must be valid and belong to the Renderer Device");
+      }
     }
     if (!std::isfinite(sky.fogDensity) || !std::isfinite(sky.starDensity)) {
       throw std::invalid_argument("sky fogDensity and starDensity must be finite");
@@ -523,18 +622,60 @@ struct Renderer::Impl final {
     (void)safeNormalize(light.direction, "directional light direction");
   }
 
+  void validateRenderTarget(const TextureHandle& target) const {
+    if (!target || target->device != &device || !target->renderTarget ||
+        !target->gpu || !target->gpu->texture.valid() ||
+        target->extent.width == 0 || target->extent.height == 0 ||
+        context.getFormat(target->gpu->texture) != lvk::Format_RGBA_SRGB8) {
+      throw std::invalid_argument("renderToTexture requires a valid render target created by this Renderer");
+    }
+  }
+
+  void validateRenderTargetFeedback(const TextureHandle& target, const Scene& scene,
+                                    const detail::PreparedDraws& prepared) const {
+    const std::uint32_t targetIndex = target->gpu->texture.index();
+    const auto aliasesTarget = [targetIndex](const TextureHandle& texture) {
+      return texture && texture->gpu && texture->gpu->texture.valid() &&
+             texture->gpu->texture.index() == targetIndex;
+    };
+    if (scene.sky.enabled && aliasesTarget(scene.sky.equirectangularTexture)) {
+      throw std::invalid_argument("renderToTexture cannot sample its output target as the sky");
+    }
+    for (const detail::DrawItem& draw : prepared.visible) {
+      const MaterialDesc& material = detail::materialResource(draw.material).desc;
+      const bool readsTarget = aliasesTarget(material.baseColorTexture) ||
+          (!material.unlit && (aliasesTarget(material.metallicRoughnessTexture) ||
+                               aliasesTarget(material.normalTexture) ||
+                               aliasesTarget(material.emissiveTexture) ||
+                               aliasesTarget(material.occlusionTexture)));
+      if (readsTarget) {
+        throw std::invalid_argument("renderToTexture cannot sample its output target from a material");
+      }
+    }
+    for (const detail::DrawItem& draw : prepared.all) {
+      if (draw.alphaMode == AlphaMode::Mask &&
+          aliasesTarget(detail::materialResource(draw.material).desc.baseColorTexture)) {
+        throw std::invalid_argument("renderToTexture cannot sample its output target from a shadow mask");
+      }
+    }
+  }
+
   glm::vec3 ensureEnvironment(FrameSlot& slot, const Scene& scene) {
     const auto& light = scene.lighting.directional;
     const glm::vec3 sunDirection = -safeNormalize(light.direction, "directional light direction");
     if (!iblBaker) iblBaker = std::make_unique<detail::ibl::Baker>(device, airVertex);
-    for (const FrameSlot& other : frameSlots) {
-      if (other.environment && other.environment->sunDirection == sunDirection) {
-        slot.environment = other.environment;
-        return sunDirection;
+    const auto shareEnvironment = [&](const std::vector<FrameSlot>& candidates) {
+      for (const FrameSlot& other : candidates) {
+        if (other.environment && other.environment->sunDirection == sunDirection) {
+          slot.environment = other.environment;
+          return true;
+        }
       }
-    }
-    // beginFrame has retired this slot. Reuse its targets unless another
-    // frame still samples them; steady motion needs at most one pair per slot.
+      return false;
+    };
+    if (shareEnvironment(frameSlots) || shareEnvironment(offscreenFrameSlots)) return sunDirection;
+    // The selected slot has retired. Reuse its probe unless another frame
+    // still samples it; steady motion needs at most one pair per slot.
     if (slot.environment.use_count() != 1) {
       slot.environment = std::make_shared<detail::ibl::Probe>(device);
     }
@@ -717,6 +858,18 @@ struct Renderer::Impl final {
     frame.skyZenithStarDensity = glm::vec4(scene.sky.zenithColor, std::clamp(scene.sky.starDensity, 0.0f, 1.0f));
     frame.skyHorizonStarScale = glm::vec4(scene.sky.horizonColor, 1.0f);
     frame.skyStarColor = glm::vec4(scene.sky.starColor, 1.0f);
+    frame.skyRotation = glm::mat4(scene.sky.equirectangularRotation);
+    frame.skyTint = glm::vec4(scene.sky.equirectangularTint, 1.0f);
+    if (scene.sky.equirectangularTexture) {
+      constexpr std::uint32_t kTextureIndexMask = (1U << 28U) - 1U;
+      const TextureHandle& texture = scene.sky.equirectangularTexture;
+      const std::uint32_t textureIndex = texture->gpu->texture.index();
+      if (textureIndex > kTextureIndexMask) {
+        throw std::runtime_error("equirectangular sky texture index exceeds the supported descriptor range");
+      }
+      const std::uint32_t samplerVariant = detail::textureSamplerVariant(texture->options) & 7U;
+      frame.skyTexture = glm::uvec4(textureIndex, skySamplers[samplerVariant].index(), 0U, 0U);
+    }
     return frame;
   }
 
@@ -803,7 +956,8 @@ struct Renderer::Impl final {
     lvk::Framebuffer framebuffer;
     framebuffer.depthStencil.texture = shadowTarget;
     slot.sampledImages.clear();
-    addMaterialSamples(slot.sampledImages, slot.retainedTextures, slot.prepared.all);
+    addMaterialSamples(slot.sampledImages, slot.retainedTextures, slot.prepared.all,
+                       MaterialSamplePass::Shadow);
     const lvk::Dependencies dependencies{
         .sampledImages = ldr::Span<lvk::TextureHandle>(slot.sampledImages.data(), slot.sampledImages.size())};
     commands.cmdBeginRendering(pass, framebuffer, dependencies);
@@ -832,13 +986,14 @@ struct Renderer::Impl final {
     framebuffer.color[0].texture = normal;
     framebuffer.depthStencil.texture = depth;
     slot.sampledImages.clear();
-    addMaterialSamples(slot.sampledImages, slot.retainedTextures, slot.prepared.visible);
+    addMaterialSamples(slot.sampledImages, slot.retainedTextures, slot.prepared.visible,
+                       MaterialSamplePass::Prepass);
     const lvk::Dependencies dependencies{
         .sampledImages = ldr::Span<lvk::TextureHandle>(slot.sampledImages.data(), slot.sampledImages.size())};
     commands.cmdBeginRendering(pass, framebuffer, dependencies);
     commands.cmdBindViewport(viewport(extent));
     commands.cmdBindScissorRect({0, 0, extent.width, extent.height});
-    commands.cmdBindDepthState({.compareOp = lvk::CompareOp_Less, .isDepthWriteEnabled = true});
+    commands.cmdBindDepthState({.compareOp = lvk::CompareOp_LessEqual, .isDepthWriteEnabled = true});
     drawItems(commands, slot, slot.prepared.visible, prepassPipelines, frameAddress,
               false, 0, false, true);
     commands.cmdEndRendering();
@@ -847,7 +1002,8 @@ struct Renderer::Impl final {
   void drawSkyOpaque(lvk::ICommandBuffer& commands, FrameSlot& slot, core::Extent2D extent,
                      lvk::TextureHandle hdr, lvk::TextureHandle depth, bool depthPrepass,
                      std::uint64_t frameAddress, const std::array<lvk::TextureHandle, kMaxShadowCascades>& shadows,
-                     std::uint32_t cascadeCount, lvk::TextureHandle ao, bool skyEnabled) {
+                     std::uint32_t cascadeCount, lvk::TextureHandle ao,
+                     const TextureHandle& skyTexture, bool skyEnabled) {
     lvk::RenderPass pass;
     pass.color[0].loadOp = lvk::LoadOp_Clear;
     pass.color[0].storeOp = lvk::StoreOp_Store;
@@ -861,12 +1017,14 @@ struct Renderer::Impl final {
     slot.sampledImages.clear();
     for (std::uint32_t i = 0; i < cascadeCount; ++i) addSampled(slot.sampledImages, shadows[i]);
     if (ao.valid()) addSampled(slot.sampledImages, ao);
-    addMaterialSamples(slot.sampledImages, slot.retainedTextures, slot.prepared.visible);
+    addMaterialSamples(slot.sampledImages, slot.retainedTextures, slot.prepared.visible,
+                       MaterialSamplePass::Shading);
     if (slot.environment) {
       addSampled(slot.sampledImages, slot.environment->irradiance);
       addSampled(slot.sampledImages, slot.environment->prefilteredSpecular);
       addSampled(slot.sampledImages, iblBaker->brdfLut);
     }
+    if (skyEnabled) addTextureSample(slot.sampledImages, slot.retainedTextures, skyTexture);
     const lvk::Dependencies dependencies{
         .sampledImages = ldr::Span<lvk::TextureHandle>(slot.sampledImages.data(), slot.sampledImages.size())};
     commands.cmdBeginRendering(pass, framebuffer, dependencies);
@@ -905,7 +1063,8 @@ struct Renderer::Impl final {
     slot.sampledImages.clear();
     for (std::uint32_t i = 0; i < cascadeCount; ++i) addSampled(slot.sampledImages, shadows[i]);
     if (ao.valid()) addSampled(slot.sampledImages, ao);
-    addMaterialSamples(slot.sampledImages, slot.retainedTextures, slot.prepared.visible);
+    addMaterialSamples(slot.sampledImages, slot.retainedTextures, slot.prepared.visible,
+                       MaterialSamplePass::Shading);
     if (slot.environment) {
       addSampled(slot.sampledImages, slot.environment->irradiance);
       addSampled(slot.sampledImages, slot.environment->prefilteredSpecular);
@@ -928,16 +1087,39 @@ struct Renderer::Impl final {
     commands.cmdEndRendering();
   }
 
-  void renderFrame(const Scene& scene, const RenderSettings& settings) {
+  void renderFrame(const Scene& scene, const RenderSettings& settings,
+                   const TextureHandle& outputTexture = {}) {
     validateEnvironment(scene);
-    const std::uint32_t slotIndex = graphics::beginFrame(device);
-    FrameSlot& slot = frameSlots.at(slotIndex);
+    if (outputTexture) validateRenderTarget(outputTexture);
+    std::uint32_t slotIndex;
+    FrameSlot* selectedSlot;
+    if (outputTexture) {
+      ensureOffscreenFrameSlots();
+      slotIndex = offscreenFrameCursor;
+      graphics::beginOffscreenSlot(device, slotIndex);
+      offscreenFrameCursor = (offscreenFrameCursor + 1U) %
+          static_cast<std::uint32_t>(offscreenFrameSlots.size());
+      selectedSlot = &offscreenFrameSlots.at(slotIndex);
+    } else {
+      slotIndex = graphics::beginFrame(device);
+      selectedSlot = &frameSlots.at(slotIndex);
+    }
+    FrameSlot& slot = *selectedSlot;
     slot.retainedTextures.clear();
-    const core::Extent2D extent = graphics::frameSlotExtent(device);
+    const core::Extent2D extent = outputTexture ? outputTexture->extent : graphics::frameSlotExtent(device);
+    if (outputTexture) slot.retainedTextures.push_back(outputTexture->gpu);
     const float aspect = safeAspect(extent);
     const glm::mat4 viewProjection = scene.camera.projection(aspect) * scene.camera.view();
     detail::prepareDraws(scene, device, viewProjection, slot.prepared);
+    if (outputTexture) validateRenderTargetFeedback(outputTexture, scene, slot.prepared);
     detail::uploadDebugLines(context, scene.debugLines, slot.debugLines);
+    const bool hasVisibleUnlitOpaque = settings.volume &&
+        std::any_of(slot.prepared.visible.begin(), slot.prepared.visible.end(),
+            [](const detail::DrawItem& draw) {
+              return draw.alphaMode != AlphaMode::Blend &&
+                     detail::materialResource(draw.material).desc.unlit;
+            });
+    const bool depthPrepass = settings.ao || hasVisibleUnlitOpaque;
     const std::size_t maxDraws = std::max(slot.prepared.all.size(), slot.prepared.visible.size());
     if (maxDraws > (std::numeric_limits<std::size_t>::max() - 16U) / 5U) {
       throw std::invalid_argument("scene has too many material textures for Render3D dependencies");
@@ -1026,8 +1208,10 @@ struct Renderer::Impl final {
     lvk::TextureHandle ao{};
     const core::Extent2D halfExtent{extent.width / 2U + extent.width % 2U,
                                     extent.height / 2U + extent.height % 2U};
-    if (settings.ao) {
+    if (depthPrepass) {
       normal = ensureTarget(slot, slot.normal, "Prepass.Normal", extent, lvk::Format_RGBA_F16);
+    }
+    if (settings.ao) {
       aoRaw = ensureTarget(slot, slot.aoRaw, "AO.Raw", halfExtent, lvk::Format_R_UN8);
       ao = ensureTarget(slot, slot.ao, "AO", extent, lvk::Format_R_UN8);
     }
@@ -1061,12 +1245,17 @@ struct Renderer::Impl final {
                            slot.bloomDown[targetLevel].extent, lvk::Format_RGBA_F16);
       }
     }
-    const lvk::TextureHandle finalTarget = graphics::colorTarget(device);
+    const lvk::TextureHandle finalTarget = outputTexture
+        ? outputTexture->gpu->texture : graphics::colorTarget(device);
+    const lvk::Format outputFormat = outputTexture ? lvk::Format_RGBA_SRGB8 : lvk::Format_RGBA_UN8;
+    const lvk::Format toneFormat = settings.aa ? lvk::Format_RGBA_UN8 : outputFormat;
     const lvk::TextureHandle toneTarget = settings.aa
-        ? ensureTarget(slot, slot.toneMapped, "Post.ToneMapped", extent, lvk::Format_RGBA_UN8) : finalTarget;
+        ? ensureTarget(slot, slot.toneMapped, "Post.ToneMapped", extent, toneFormat) : finalTarget;
     const std::uint32_t aoId = settings.ao ? ao.index() : kNoTexture;
-    const FrameGpu frame = makeFrameData(scene, viewProjection, aspect, cascades, shadows, extent, aoId,
-                                         depth.index(), settings.ao ? normal.index() : kNoTexture, slot, settings);
+    FrameGpu frame = makeFrameData(scene, viewProjection, aspect, cascades, shadows, extent, aoId,
+                                    depth.index(), depthPrepass ? normal.index() : kNoTexture,
+                                    slot, settings);
+    frame.outputParams.z = outputTexture ? 1.0f : 0.0f;
     requireResult(context.upload(slot.frameBuffer, &frame, sizeof(frame)), "LVK upload frame-slot data");
 
     lvk::ICommandBuffer& commands = context.acquireCommandBuffer();
@@ -1078,8 +1267,10 @@ struct Renderer::Impl final {
       drawShadowPass(commands, slot, shadows[cascade], cascade, shadowSize, frameAddress);
     }
 
-    if (settings.ao) {
+    if (depthPrepass) {
       drawPrepass(commands, slot, extent, depth, normal, frameAddress);
+    }
+    if (settings.ao) {
       slot.sampledImages = {depth, normal};
       const auto aoPush = fullscreenPush(frameAddress, gpu::FullscreenOp::AO, 0,
           glm::uvec4(depth.index(), normal.index(), kNoTexture, kNoTexture), extent, halfExtent);
@@ -1090,8 +1281,8 @@ struct Renderer::Impl final {
       drawAirPass(commands, aoDenoisePipeline, ao, extent, slot.sampledImages, denoisePush);
     }
 
-    drawSkyOpaque(commands, slot, extent, hdr, depth, settings.ao, frameAddress,
-                  shadows, cascades.count, ao, scene.sky.enabled);
+    drawSkyOpaque(commands, slot, extent, hdr, depth, depthPrepass, frameAddress,
+                  shadows, cascades.count, ao, scene.sky.equirectangularTexture, scene.sky.enabled);
 
     lvk::TextureHandle resolvedHdr = hdr;
     if (settings.volume) {
@@ -1102,8 +1293,10 @@ struct Renderer::Impl final {
                      shadows[2].valid() ? shadows[2].index() : kNoTexture), extent, halfExtent);
       drawAirPass(commands, scatterPipeline, scatter, halfExtent, slot.sampledImages, scatterPush);
       slot.sampledImages = {hdr, scatter, depth};
+      if (depthPrepass) addSampled(slot.sampledImages, normal);
       const auto compositePush = fullscreenPush(frameAddress, gpu::FullscreenOp::ScatterComposite, 0,
-          glm::uvec4(hdr.index(), scatter.index(), depth.index(), kNoTexture), extent, extent);
+          glm::uvec4(hdr.index(), scatter.index(), depth.index(),
+                     depthPrepass ? normal.index() : kNoTexture), extent, extent);
       drawAirPass(commands, scatterCompositePipeline, scatteredHdr, extent,
                   slot.sampledImages, compositePush);
       resolvedHdr = scatteredHdr;
@@ -1156,18 +1349,22 @@ struct Renderer::Impl final {
                                  kNoTexture, kNoTexture};
     const auto tonePush = fullscreenPush(frameAddress, gpu::FullscreenOp::ToneMap, 0,
                                          toneSources, extent, extent);
-    drawPost(commands, detail::PostPass::ToneMap, toneTarget, lvk::Format_RGBA_UN8,
+    drawPost(commands, detail::PostPass::ToneMap, toneTarget, toneFormat,
              extent, slot.sampledImages, tonePush);
 
     if (settings.aa) {
       slot.sampledImages = {toneTarget};
       const auto fxaaPush = fullscreenPush(frameAddress, gpu::FullscreenOp::FXAA, 0,
           glm::uvec4(toneTarget.index(), kNoTexture, kNoTexture, kNoTexture), extent, extent);
-      drawPost(commands, detail::PostPass::FXAA, finalTarget, lvk::Format_RGBA_UN8,
+      drawPost(commands, detail::PostPass::FXAA, finalTarget, outputFormat,
                extent, slot.sampledImages, fxaaPush);
     }
 
-    (void)graphics::submit(device, commands);
+    if (outputTexture) {
+      (void)graphics::submitOffscreen(device, commands, slotIndex);
+    } else {
+      (void)graphics::submit(device, commands);
+    }
   }
 
   graphics::Device& device;
@@ -1200,7 +1397,10 @@ struct Renderer::Impl final {
   lvk::Holder<lvk::RenderPipelineHandle> scatterCompositePipeline;
   std::unique_ptr<detail::PostProcessor> postProcessor;
   std::array<lvk::Holder<lvk::SamplerHandle>, 16> materialSamplers;
+  std::array<lvk::Holder<lvk::SamplerHandle>, 8> skySamplers;
   std::vector<FrameSlot> frameSlots;
+  std::vector<FrameSlot> offscreenFrameSlots;
+  std::uint32_t offscreenFrameCursor = 0;
   std::unique_ptr<detail::ibl::Baker> iblBaker;
   RenderSettings renderSettings{};
 };
@@ -1225,6 +1425,10 @@ TextureHandle Renderer::createTexture(const std::filesystem::path& path, ImageCo
   return detail::createTexture(impl_->context, impl_->device, path, colorSpace, options);
 }
 
+TextureHandle Renderer::createRenderTarget(core::Extent2D extent) {
+  return impl_->createRenderTarget(extent);
+}
+
 void Renderer::updateTexture(const TextureHandle& texture, std::span<const std::uint8_t> rgba8) {
   detail::updateTexture(impl_->context, impl_->device, texture, rgba8);
 }
@@ -1236,6 +1440,18 @@ void Renderer::renderFrame(const wyrm::Scene& scene) {
 void Renderer::renderFrame(const wyrm::Scene& scene, const RenderSettings& settings) {
   validateSettings(settings);
   impl_->renderFrame(scene, settings);
+}
+
+void Renderer::renderToTexture(const wyrm::Scene& scene, const TextureHandle& target) {
+  if (!target) throw std::invalid_argument("renderToTexture requires a non-null render target");
+  impl_->renderFrame(scene, impl_->renderSettings, target);
+}
+
+void Renderer::renderToTexture(const wyrm::Scene& scene, const TextureHandle& target,
+                               const RenderSettings& settings) {
+  if (!target) throw std::invalid_argument("renderToTexture requires a non-null render target");
+  validateSettings(settings);
+  impl_->renderFrame(scene, settings, target);
 }
 
 void Renderer::setSettings(const RenderSettings& settings) {

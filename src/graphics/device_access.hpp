@@ -27,6 +27,11 @@ inline constexpr lvk::Format kDeviceDepthFormat = lvk::Format_Z_F32;
 [[nodiscard]] std::uint64_t frameSerial(const Device& device) noexcept;
 // Submits on the Device context and records the submission as the current slot tail.
 [[nodiscard]] lvk::SubmitHandle submit(Device& device, lvk::ICommandBuffer& commandBuffer);
+// Auxiliary renderer work has its own retirement slots and never changes the visible frame.
+void beginOffscreenSlot(Device& device, std::uint32_t slotIndex);
+[[nodiscard]] lvk::SubmitHandle submitOffscreen(Device& device,
+                                                lvk::ICommandBuffer& commandBuffer,
+                                                std::uint32_t slotIndex);
 [[nodiscard]] std::uint32_t frameSlot(Device& device) noexcept;
 [[nodiscard]] std::uint32_t frameSlotCount(const Device& device) noexcept;
 [[nodiscard]] core::Extent2D frameSlotExtent(const Device& device) noexcept;
