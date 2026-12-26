@@ -261,16 +261,52 @@ int main(int argc, char** argv) {
         device, pngPath, wyrm::render2d::TextureFilter::Nearest);
     auto linear = wyrm::render2d::Texture::loadFromFile(
         device, pngPath, wyrm::render2d::TextureFilter::Linear);
+    auto mipmappedFile = wyrm::render2d::Texture::loadFromFile(
+        device, pngPath, wyrm::render2d::TextureFilter::LinearMipmap);
     auto jpeg = wyrm::render2d::Texture::loadFromFile(device, jpegPath);
     require(nearest.extent().width == 2 && nearest.extent().height == 2,
             "PNG loader must preserve its dimensions");
     require(linear.extent().width == 2 && linear.extent().height == 2,
             "linear PNG texture must preserve its dimensions");
+    require(mipmappedFile.extent().width == 2 && mipmappedFile.extent().height == 2,
+            "linear-mipmap PNG texture must preserve its dimensions");
     require(jpeg.extent().width == 2 && jpeg.extent().height == 2,
             "JPEG loader must decode the embedded fixture dimensions");
 
     wyrm::render2d::SpriteBatch batch(device);
     wyrm::render2d::SpriteBatch secondBatch(device);
+
+    std::array<Pixel, 16> sparseTransparentTexels;
+    sparseTransparentTexels.fill({0, 0, 255, 0});
+    sparseTransparentTexels[0] = {255, 0, 0, 255};
+    wyrm::render2d::Texture mipmapped(device, {4, 4}, sparseTransparentTexels,
+                                      wyrm::render2d::TextureFilter::LinearMipmap);
+    device.clear({0, 0, 0, 0});
+    batch.begin();
+    batch.draw(mipmapped, {0, 0, 1, 1});
+    batch.flush();
+    requireColor(pixelAt(device.pixels(), extent, 0, 0), {255, 0, 0, 16},
+                 "mipmapped minification must average alpha and avoid transparent RGB bleed", 4);
+
+    const std::array<Pixel, 1> updatedGreen{{{0, 255, 0, 255}}};
+    mipmapped.updateRegion({0, 0}, {1, 1}, updatedGreen);
+    device.clear({0, 0, 0, 0});
+    batch.begin();
+    batch.draw(mipmapped, {0, 0, 1, 1});
+    batch.flush();
+    requireColor(pixelAt(device.pixels(), extent, 0, 0), {0, 255, 0, 16},
+                 "partial updates must refresh mip levels to the new straight-alpha color", 4);
+
+    std::array<Pixel, 15> oddMipTexels;
+    oddMipTexels.fill({13, 71, 209, 255});
+    wyrm::render2d::Texture oddMipmapped(device, {3, 5}, oddMipTexels,
+                                         wyrm::render2d::TextureFilter::LinearMipmap);
+    device.clear({0, 0, 0, 0});
+    batch.begin();
+    batch.draw(oddMipmapped, {0, 0, 1, 1});
+    batch.flush();
+    requireColor(pixelAt(device.pixels(), extent, 0, 0), {13, 71, 209, 255},
+                 "odd-sized mip chains must retain their image color through minification");
 
     // Nearest sampling preserves the four texel centers; linear sampling interpolates
     // across their shared edge without pinning tests to a particular GPU's exact filter value.

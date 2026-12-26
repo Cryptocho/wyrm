@@ -249,8 +249,12 @@ struct SpriteBatch::Impl final {
     fragmentShader = graphics::createShaderModule(*context, fragmentCode, lvk::Stage_Frag,
                                                   "wyrm-render2d-fragment");
 
-    nearestSampler = createSampler(lvk::SamplerFilter_Nearest, "wyrm-render2d-nearest-sampler");
-    linearSampler = createSampler(lvk::SamplerFilter_Linear, "wyrm-render2d-linear-sampler");
+    nearestSampler = createSampler(lvk::SamplerFilter_Nearest, lvk::SamplerMip_Disabled,
+                                   "wyrm-render2d-nearest-sampler");
+    linearSampler = createSampler(lvk::SamplerFilter_Linear, lvk::SamplerMip_Disabled,
+                                  "wyrm-render2d-linear-sampler");
+    mipmappedSampler = createSampler(lvk::SamplerFilter_Linear, lvk::SamplerMip_Linear,
+                                     "wyrm-render2d-linear-mipmap-sampler");
 
     lvk::RenderPipelineDesc pipelineDesc;
     pipelineDesc.smVert = vertexShader;
@@ -316,11 +320,12 @@ struct SpriteBatch::Impl final {
     }
   }
 
-  lvk::Holder<lvk::SamplerHandle> createSampler(lvk::SamplerFilter filter, const char* name) {
+  lvk::Holder<lvk::SamplerHandle> createSampler(lvk::SamplerFilter filter, lvk::SamplerMip mipMap,
+                                                const char* name) {
     lvk::SamplerStateDesc desc;
     desc.minFilter = filter;
     desc.magFilter = filter;
-    desc.mipMap = lvk::SamplerMip_Disabled;
+    desc.mipMap = mipMap;
     desc.wrapU = lvk::SamplerWrap_Clamp;
     desc.wrapV = lvk::SamplerWrap_Clamp;
     lvk::Holder<lvk::SamplerHandle> sampler = context->createSampler(desc, &result);
@@ -329,6 +334,18 @@ struct SpriteBatch::Impl final {
       throw std::runtime_error(std::string("LVK createSampler returned an invalid sampler: ") + name);
     }
     return sampler;
+  }
+
+  [[nodiscard]] std::uint32_t samplerFor(TextureFilter filter) const {
+    switch (filter) {
+      case TextureFilter::Nearest:
+        return nearestSampler.index();
+      case TextureFilter::Linear:
+        return linearSampler.index();
+      case TextureFilter::LinearMipmap:
+        return mipmappedSampler.index();
+    }
+    throw std::invalid_argument("sprite texture filter is invalid");
   }
 
   void validateRecording() const {
@@ -795,9 +812,7 @@ struct SpriteBatch::Impl final {
       commandBuffer.cmdBindRenderPipeline(selectedPipeline);
       commandBuffer.cmdBindScissorRect(scissor);
       const std::uint32_t textureId = run.texture.handle().index();
-      const std::uint32_t samplerId = run.texture.filter() == TextureFilter::Nearest
-                                          ? nearestSampler.index()
-                                          : linearSampler.index();
+      const std::uint32_t samplerId = samplerFor(run.texture.filter());
       if (run.effect && run.effect->usesEffectPushConstants) {
         const EffectPushConstants pushConstants{
             .textureId = textureId,
@@ -805,9 +820,7 @@ struct SpriteBatch::Impl final {
             .extentWidth = static_cast<float>(targetExtent.width),
             .extentHeight = static_cast<float>(targetExtent.height),
             .additionalTextureId = run.effectTexture.handle().index(),
-            .additionalSamplerId = run.effectTexture.filter() == TextureFilter::Nearest
-                                       ? nearestSampler.index()
-                                       : linearSampler.index(),
+            .additionalSamplerId = samplerFor(run.effectTexture.filter()),
             .sourcePremultiplied = run.texture.canvas ? 1U : 0U,
             .additionalPremultiplied = run.effectTexture.canvas ? 1U : 0U,
             .parameters = run.parameters,
@@ -828,9 +841,7 @@ struct SpriteBatch::Impl final {
             .extentWidth = static_cast<float>(targetExtent.width),
             .extentHeight = static_cast<float>(targetExtent.height),
             .additionalTextureId = run.effectTexture.handle().index(),
-            .additionalSamplerId = run.effectTexture.filter() == TextureFilter::Nearest
-                                       ? nearestSampler.index()
-                                       : linearSampler.index(),
+            .additionalSamplerId = samplerFor(run.effectTexture.filter()),
             .sourcePremultiplied = run.texture.canvas ? 1U : 0U,
         };
         commandBuffer.cmdPushConstants(pushConstants);
@@ -853,6 +864,7 @@ struct SpriteBatch::Impl final {
   lvk::Holder<lvk::ShaderModuleHandle> fragmentShader;
   lvk::Holder<lvk::SamplerHandle> nearestSampler;
   lvk::Holder<lvk::SamplerHandle> linearSampler;
+  lvk::Holder<lvk::SamplerHandle> mipmappedSampler;
   std::array<lvk::Holder<lvk::RenderPipelineHandle>, 4> pipelines;
   std::vector<FrameSlot> frameSlots;
   std::vector<Vertex> vertices;

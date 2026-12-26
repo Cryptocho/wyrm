@@ -20,6 +20,7 @@ struct Texture::Impl final {
   core::Extent2D textureExtent;
   TextureFilter filter;
   lvk::Holder<lvk::TextureHandle> texture;
+  std::vector<graphics::Pixel> mipPixels;
   std::vector<graphics::Pixel> atlasPixels;
   core::Extent2D pendingOrigin{};
   core::Extent2D pendingExtent{};

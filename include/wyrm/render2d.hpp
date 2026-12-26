@@ -30,6 +30,7 @@ class Texture;
 enum class TextureFilter : std::uint8_t {
   Nearest,
   Linear,
+  LinearMipmap,  // Linear min/mag filtering with interpolated mip levels when minified.
 };
 
 enum class CanvasLoadOp : std::uint8_t {

@@ -32,8 +32,55 @@ void requireResult(const lvk::Result& result, const char* operation) {
 }
 
 void validateFilter(TextureFilter filter) {
-  if (filter != TextureFilter::Nearest && filter != TextureFilter::Linear) {
-    throw std::invalid_argument("sprite texture filter must be Nearest or Linear");
+  if (filter != TextureFilter::Nearest && filter != TextureFilter::Linear &&
+      filter != TextureFilter::LinearMipmap) {
+    throw std::invalid_argument("sprite texture filter must be Nearest, Linear, or LinearMipmap");
+  }
+}
+
+void appendMipLevels(core::Extent2D extent, std::vector<graphics::Pixel>& pixels) {
+  // Sprite textures store straight alpha, so weight RGB by coverage while downsampling.
+  core::Extent2D sourceExtent = extent;
+  std::size_t sourceOffset = 0;
+  while (sourceExtent.width > 1 || sourceExtent.height > 1) {
+    const core::Extent2D nextExtent{std::max(1U, sourceExtent.width / 2U),
+                                    std::max(1U, sourceExtent.height / 2U)};
+    const std::size_t destinationOffset = pixels.size();
+    pixels.resize(destinationOffset + pixelCount(nextExtent));
+    for (std::uint32_t y = 0; y < nextExtent.height; ++y) {
+      const std::uint32_t firstY = y * sourceExtent.height / nextExtent.height;
+      const std::uint32_t lastY = (y + 1U) * sourceExtent.height / nextExtent.height;
+      for (std::uint32_t x = 0; x < nextExtent.width; ++x) {
+        const std::uint32_t firstX = x * sourceExtent.width / nextExtent.width;
+        const std::uint32_t lastX = (x + 1U) * sourceExtent.width / nextExtent.width;
+        std::uint64_t alpha = 0;
+        std::uint64_t red = 0;
+        std::uint64_t green = 0;
+        std::uint64_t blue = 0;
+        std::uint64_t samples = 0;
+        for (std::uint32_t sourceY = firstY; sourceY < lastY; ++sourceY) {
+          for (std::uint32_t sourceX = firstX; sourceX < lastX; ++sourceX) {
+            const graphics::Pixel source =
+                pixels[sourceOffset + static_cast<std::size_t>(sourceY) * sourceExtent.width + sourceX];
+            alpha += source.a;
+            red += static_cast<std::uint64_t>(source.r) * source.a;
+            green += static_cast<std::uint64_t>(source.g) * source.a;
+            blue += static_cast<std::uint64_t>(source.b) * source.a;
+            ++samples;
+          }
+        }
+        graphics::Pixel destination{};
+        destination.a = static_cast<std::uint8_t>((alpha + samples / 2U) / samples);
+        if (alpha != 0) {
+          destination.r = static_cast<std::uint8_t>((red + alpha / 2U) / alpha);
+          destination.g = static_cast<std::uint8_t>((green + alpha / 2U) / alpha);
+          destination.b = static_cast<std::uint8_t>((blue + alpha / 2U) / alpha);
+        }
+        pixels[destinationOffset + static_cast<std::size_t>(y) * nextExtent.width + x] = destination;
+      }
+    }
+    sourceOffset = destinationOffset;
+    sourceExtent = nextExtent;
   }
 }
 
@@ -55,7 +102,15 @@ Texture::Impl::Impl(graphics::Device& device, core::Extent2D requestedExtent,
   desc.format = lvk::Format_RGBA_UN8;
   desc.dimensions = {textureExtent.width, textureExtent.height, 1};
   desc.usage = lvk::TextureUsageBits_Sampled;
-  desc.data = rgba.data();
+  if (filter == TextureFilter::LinearMipmap) {
+    mipPixels.assign(rgba.begin(), rgba.end());
+    appendMipLevels(textureExtent, mipPixels);
+    desc.numMipLevels = lvk::calcNumMipLevels(textureExtent.width, textureExtent.height);
+    desc.dataNumMipLevels = desc.numMipLevels;
+    desc.data = mipPixels.data();
+  } else {
+    desc.data = rgba.data();
+  }
   desc.debugName = "wyrm-render2d-texture";
 
   lvk::Result result;
@@ -169,7 +224,25 @@ void Texture::updateRegion(core::Extent2D origin, core::Extent2D regionExtent,
   lvk::TextureRangeDesc range;
   range.offset = {static_cast<std::int32_t>(origin.width), static_cast<std::int32_t>(origin.height), 0};
   range.dimensions = {regionExtent.width, regionExtent.height, 1};
-  requireResult(impl_->context->upload(impl_->texture, range, rgba.data()), "LVK update sprite texture region");
+  const void* uploadData = rgba.data();
+  if (impl_->filter == TextureFilter::LinearMipmap) {
+    const std::size_t basePixels = pixelCount(impl_->textureExtent);
+    std::vector<graphics::Pixel>& mipPixels = impl_->mipPixels;
+    for (std::uint32_t row = 0; row < regionExtent.height; ++row) {
+      const std::size_t sourceOffset = static_cast<std::size_t>(row) * regionExtent.width;
+      const std::size_t destinationOffset =
+          static_cast<std::size_t>(origin.height + row) * impl_->textureExtent.width + origin.width;
+      std::copy_n(rgba.data() + sourceOffset, regionExtent.width, mipPixels.data() + destinationOffset);
+    }
+    mipPixels.resize(basePixels);
+    appendMipLevels(impl_->textureExtent, mipPixels);
+    range.offset = {};
+    range.dimensions = {impl_->textureExtent.width, impl_->textureExtent.height, 1};
+    range.numMipLevels = lvk::calcNumMipLevels(impl_->textureExtent.width, impl_->textureExtent.height);
+    uploadData = mipPixels.data();
+  }
+  requireResult(impl_->context->upload(impl_->texture, range, uploadData),
+                "LVK update sprite texture region");
 }
 
 void Texture::queueAtlasRegion(core::Extent2D origin, core::Extent2D regionExtent,
