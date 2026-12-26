@@ -148,6 +148,55 @@ int main(int argc, char** argv) {
         }
       }
 
+      auto cjkFont = wyrm::render2d::Font::load(device, *fontPath, 28.0f);
+      constexpr std::u32string_view requiredCjkGlyphs = U"开战时全队获得护甲和攻击速度。甲乙（";
+      const bool hasRequiredCjkGlyphs =
+          std::all_of(requiredCjkGlyphs.begin(), requiredCjkGlyphs.end(),
+                      [&cjkFont](char32_t codepoint) { return cjkFont.hasGlyph(codepoint); });
+      if (hasRequiredCjkGlyphs) {
+        const auto requireMatchingLayout = [&cjkFont](
+                                               std::string_view text, std::string_view expected,
+                                               wyrm::render2d::TextLayoutOptions layoutOptions,
+                                               std::string_view message) {
+          const auto actualLayout = cjkFont.layoutText(text, layoutOptions);
+          const auto expectedLayout = cjkFont.layoutText(expected, layoutOptions);
+          constexpr wyrm::core::Extent2D comparisonExtent{320, 100};
+          wyrm::core::ImageData actualImage{
+              comparisonExtent.width, comparisonExtent.height,
+              std::vector<std::uint8_t>(comparisonExtent.width * comparisonExtent.height * 4U)};
+          wyrm::core::ImageData expectedImage{
+              comparisonExtent.width, comparisonExtent.height,
+              std::vector<std::uint8_t>(comparisonExtent.width * comparisonExtent.height * 4U)};
+          cjkFont.drawText(actualImage, actualLayout, {0.0f, 0.0f});
+          cjkFont.drawText(expectedImage, expectedLayout, {0.0f, 0.0f});
+          require(actualImage.rgba8 == expectedImage.rgba8, message);
+        };
+
+        wyrm::render2d::TextLayoutOptions hudOptions;
+        hudOptions.maxWidth = 268.0f;
+        hudOptions.scale = 18.0f / 28.0f;
+        requireMatchingLayout("开战时全队获得护甲和攻击速度。",
+                              "开战时全队获得护甲和攻击速\n度。", hudOptions,
+                              "a closing ideographic full stop should stay with preceding CJK text");
+
+        auto closingOptions = hudOptions;
+        closingOptions.maxWidth = cjkFont.measureText("乙。", closingOptions.scale).x;
+        requireMatchingLayout("甲乙。", "甲\n乙。", closingOptions,
+                              "CJK wrapping should move text with a closing mark instead of stranding the mark");
+
+        auto openingOptions = hudOptions;
+        openingOptions.maxWidth = cjkFont.measureText("（乙", openingOptions.scale).x;
+        requireMatchingLayout("甲（乙", "甲\n（乙", openingOptions,
+                              "CJK wrapping should keep an opening mark with following text");
+
+        auto narrowOptions = hudOptions;
+        narrowOptions.maxWidth = cjkFont.measureText("乙", narrowOptions.scale).x;
+        requireMatchingLayout("乙。", "乙\n。", narrowOptions,
+                              "a column too narrow for a character and its mark should still make progress");
+        require(cjkFont.layoutText("甲\n。", hudOptions).lineCount() == 2,
+                "an explicit hard break must remain before CJK punctuation");
+      }
+
       std::optional<wyrm::render2d::TextLayout> retained;
       {
         auto mixedFont = wyrm::render2d::Font::builtin(device);

@@ -160,6 +160,61 @@ bool isCjkScript(hb_script_t script) {
          script == HB_SCRIPT_HANGUL || script == HB_SCRIPT_BOPOMOFO;
 }
 
+bool isCjkOpeningPunctuation(std::uint32_t codepoint) {
+  switch (codepoint) {
+    case 0x3008U:  // 〈
+    case 0x300AU:  // 《
+    case 0x300CU:  // 「
+    case 0x300EU:  // 『
+    case 0x3010U:  // 【
+    case 0x3014U:  // 〔
+    case 0x3016U:  // 〖
+    case 0x3018U:  // 〘
+    case 0x301AU:  // 〚
+    case 0x301DU:  // 〝
+    case 0xFF08U:  // （
+    case 0xFF3BU:  // ［
+    case 0xFF5BU:  // ｛
+    case 0xFF5FU:  // ｟
+    case 0xFF62U:  // ｢
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool isCjkClosingPunctuation(std::uint32_t codepoint) {
+  switch (codepoint) {
+    case 0x3001U:  // 、
+    case 0x3002U:  // 。
+    case 0x3009U:  // 〉
+    case 0x300BU:  // 》
+    case 0x300DU:  // 」
+    case 0x300FU:  // 』
+    case 0x3011U:  // 】
+    case 0x3015U:  // 〕
+    case 0x3017U:  // 〗
+    case 0x3019U:  // 〙
+    case 0x301BU:  // 〛
+    case 0x301EU:  // 〞
+    case 0x301FU:  // 〟
+    case 0xFF01U:  // ！
+    case 0xFF09U:  // ）
+    case 0xFF0CU:  // ，
+    case 0xFF0EU:  // ．
+    case 0xFF1AU:  // ：
+    case 0xFF1BU:  // ；
+    case 0xFF1FU:  // ？
+    case 0xFF3DU:  // ］
+    case 0xFF5DU:  // ｝
+    case 0xFF60U:  // ｠
+    case 0xFF63U:  // ｣
+      return true;
+    default:
+      return false;
+  }
+}
+
 bool isWhitespace(std::uint32_t codepoint) {
   if (codepoint == '\t' || codepoint == '\v' || codepoint == '\f') {
     return true;
@@ -177,14 +232,21 @@ bool isWhitespaceCluster(const std::vector<std::uint32_t>& codepoints,
          isWhitespace(codepoints[cluster.last - 1]);
 }
 
-bool canBreakAfter(const std::vector<std::uint32_t>& codepoints, const ShapingCluster& cluster) {
+bool canBreakAfter(const std::vector<std::uint32_t>& codepoints, const ShapingCluster& cluster,
+                   const ShapingCluster* nextCluster) {
+  if (cluster.first >= cluster.last || cluster.last > codepoints.size()) {
+    return false;
+  }
+  if (isCjkOpeningPunctuation(codepoints[cluster.first]) ||
+      (nextCluster && nextCluster->first < nextCluster->last &&
+       nextCluster->last <= codepoints.size() &&
+       isCjkClosingPunctuation(codepoints[nextCluster->first]))) {
+    return false;
+  }
   if (isCjkScript(cluster.script)) {
     return true;
   }
   if (!isWhitespaceCluster(codepoints, cluster)) {
-    if (cluster.first >= cluster.last || cluster.last > codepoints.size()) {
-      return false;
-    }
     const std::uint32_t last = codepoints[cluster.last - 1];
     return last == '-' || last == '/' || last == 0x2010U || last == 0x2012U ||
            last == 0x2013U || last == 0x2014U;
@@ -214,7 +276,9 @@ std::vector<std::pair<std::size_t, std::size_t>> wrapLine(
       }
       width += clusterWidth;
       ++cursor;
-      if (canBreakAfter(codepoints, cluster)) {
+      const ShapingCluster* nextCluster =
+          cursor < shaped.clusters.size() ? &shaped.clusters[cursor] : nullptr;
+      if (canBreakAfter(codepoints, cluster, nextCluster)) {
         preferredBreak = cursor;
       }
     }
