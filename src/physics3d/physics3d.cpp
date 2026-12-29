@@ -19,6 +19,7 @@
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
+#include <Jolt/Physics/Collision/Shape/CylinderShape.h>
 #include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/ScaledShape.h>
@@ -182,6 +183,20 @@ JPH::Ref<JPH::Shape> makeShape(const Shape& shape, glm::vec3 scale,
             return false;
           }
           JPH::CapsuleShapeSettings settings(definition.halfHeight, definition.radius);
+          settings.mDensity = density;
+          base = createFromSettings(settings);
+          return true;
+        } else if constexpr (std::is_same_v<T, CylinderShape>) {
+          if (!std::isfinite(definition.radius) ||
+              !std::isfinite(definition.halfHeight) || definition.radius <= 0.0f ||
+              definition.halfHeight <= 0.0f) {
+            return false;
+          }
+          const float convexRadius =
+              std::min({JPH::cDefaultConvexRadius, definition.radius * 0.25f,
+                        definition.halfHeight * 0.25f});
+          JPH::CylinderShapeSettings settings(definition.halfHeight, definition.radius,
+                                              convexRadius);
           settings.mDensity = density;
           base = createFromSettings(settings);
           return true;

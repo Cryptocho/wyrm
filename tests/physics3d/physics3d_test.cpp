@@ -544,6 +544,44 @@ void updateCapacityErrorsAreReported() {
   require(reported, "Jolt update capacity exhaustion was silently ignored");
 }
 
+void thinCylinderCoinFallsAndRests() {
+  PhysicsWorld3D world;
+  BodyDef floor;
+  floor.type = BodyType::Static;
+  floor.shape = BoxShape{{2.0f, 0.05f, 2.0f}};
+  floor.transform.position.y = -0.05f;
+  require(static_cast<bool>(world.createBody(floor)),
+          "thin-cylinder floor creation failed");
+
+  BodyDef coin;
+  coin.shape = CylinderShape{0.5f, 0.01f};
+  coin.transform.position.y = 1.0f;
+  const BodyId coinBody = world.createBody(coin);
+  require(static_cast<bool>(coinBody),
+          "thin dynamic cylinder coin creation failed");
+  for (int step = 0; step < 180; ++step) {
+    world.step(1.0f / 60.0f);
+  }
+  const auto pose = world.transform(coinBody);
+  require(pose && near(pose->position.y, 0.01f, 0.035f),
+          "thin cylinder coin did not settle on its flat face");
+
+  const float invalidDimensions[][2] = {
+      {0.0f, 0.1f},
+      {-0.5f, 0.1f},
+      {0.5f, 0.0f},
+      {0.5f, -0.1f},
+      {std::numeric_limits<float>::quiet_NaN(), 0.1f},
+      {0.5f, std::numeric_limits<float>::infinity()},
+  };
+  for (const auto& dimensions : invalidDimensions) {
+    BodyDef invalidCoin;
+    invalidCoin.shape = CylinderShape{dimensions[0], dimensions[1]};
+    require(!world.createBody(invalidCoin),
+            "invalid cylinder dimensions were accepted");
+  }
+}
+
 void supportedShapes() {
   PhysicsWorld3D::Settings noGravity;
   noGravity.gravity = {0.0f, 0.0f, 0.0f};
@@ -618,6 +656,7 @@ int main() {
     invalidStepThrowsAndClearsEvents();
     invalidGravityIsRejected();
     updateCapacityErrorsAreReported();
+    thinCylinderCoinFallsAndRests();
     supportedShapes();
   } catch (const std::exception& error) {
     std::cerr << "Physics3D test failure: " << error.what() << '\n';

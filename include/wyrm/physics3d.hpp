@@ -50,6 +50,13 @@ struct SphereShape {
   float radius{0.5f};
 };
 
+// Cylinders are aligned with the local Y axis; halfHeight is the cylinder
+// half-height, not its full height.
+struct CylinderShape {
+  float radius{0.5f};
+  float halfHeight{0.5f};
+};
+
 // Jolt capsules are aligned with the local Y axis; halfHeight is the cylinder
 // half-height, not the overall capsule half-height.
 struct CapsuleShape {
@@ -75,8 +82,8 @@ struct HeightFieldShape {
   glm::vec3 scale{1.0f};
 };
 
-using Shape = std::variant<BoxShape, SphereShape, CapsuleShape, ConvexHullShape,
-                           TriangleMeshShape, HeightFieldShape>;
+using Shape = std::variant<BoxShape, SphereShape, CylinderShape, CapsuleShape,
+                           ConvexHullShape, TriangleMeshShape, HeightFieldShape>;
 
 struct BodyDef {
   BodyType type{BodyType::Dynamic};
