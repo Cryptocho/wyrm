@@ -50,6 +50,7 @@ struct alignas(16) FrameData final {
   glm::vec4 skyStarColor{};
 
   glm::mat4 inverseViewProjection{1.0f};
+  // {irradiance, prefiltered probe, BRDF LUT, authored equirectangular source}
   glm::uvec4 iblTextureIds{kNoTexture};
   // {prefiltered mip count, environment rotation radians, intensity, sampler ID}
   glm::vec4 iblParameters{};
@@ -73,7 +74,7 @@ struct alignas(16) FrameData final {
   std::uint32_t materialSamplers[16]{};
   glm::mat4 skyRotation{1.0f};
   glm::vec4 skyTint{1.0f};
-  // {equirectangular texture ID, sampler ID, reserved, reserved}
+  // {visible equirectangular background ID, sampler ID, reserved, reserved}
   glm::uvec4 skyTexture{kNoTexture};
 };
 

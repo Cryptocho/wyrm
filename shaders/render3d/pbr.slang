@@ -69,7 +69,7 @@ float3 sampleProbe(FrameData frame, uint textureId, uint samplerIndex, float2 uv
 float3 sampleAuthoredEnvironment(FrameData frame, float3 worldDirection, float lod) {
     float3 direction = environmentTextureDirection(frame, worldDirection);
     float2 uv = environmentTextureUv(direction);
-    float3 radiance = kTextures2D[NonUniformResourceIndex(frame.skyTexture.x)].SampleLevel(
+    float3 radiance = kTextures2D[NonUniformResourceIndex(frame.iblTextureIds.w)].SampleLevel(
         kSamplers[NonUniformResourceIndex(frame.skyTexture.y)], uv, lod).rgb;
     return radiance * max(frame.skyTint.rgb, 0.0);
 }
@@ -100,11 +100,11 @@ float3 evaluateIndirectIbl(FrameData frame, float3 normal, float3 viewDirection,
     // this mapping. The split-sum LUT is indexed by perceptual roughness.
     float lod = log2(1.0 + roughness * roughness * (exp2(mipCount - 1.0) - 1.0));
     float3 prefiltered;
-    if (frame.skyTexture.x != 0xffffffffu) {
+    if (frame.iblTextureIds.w != 0xffffffffu) {
         uint width = 1u;
         uint height = 1u;
         uint sourceMipCount = 1u;
-        kTextures2D[NonUniformResourceIndex(frame.skyTexture.x)].GetDimensions(
+        kTextures2D[NonUniformResourceIndex(frame.iblTextureIds.w)].GetDimensions(
             0u, width, height, sourceMipCount);
         float sourceAngularTexel = max(6.28318531 / float(max(width, 1u)),
                                        3.14159265 / float(max(height, 1u)));

@@ -885,7 +885,11 @@ struct Renderer::Impl final {
         throw std::runtime_error("equirectangular sky texture index exceeds the supported descriptor range");
       }
       const std::uint32_t samplerVariant = detail::textureSamplerVariant(texture->options) & 7U;
-      frame.skyTexture = glm::uvec4(textureIndex, skySamplers[samplerVariant].index(), 0U, 0U);
+      const std::uint32_t samplerIndex = skySamplers[samplerVariant].index();
+      frame.iblTextureIds.w = textureIndex;
+      frame.skyTexture = glm::uvec4(
+          scene.sky.showEquirectangularBackground ? textureIndex : kNoTexture,
+          samplerIndex, 0U, 0U);
     }
     return frame;
   }
@@ -1135,8 +1139,9 @@ struct Renderer::Impl final {
     const float aspect = safeAspect(extent);
     const glm::mat4 viewProjection = scene.camera.projection(aspect) * scene.camera.view();
     detail::prepareDraws(scene, device, viewProjection, slot.prepared);
-    const bool samplesEnvironmentTexture =
-        scene.sky.enabled || (settings.ibl && hasVisibleLitObject(slot.prepared));
+    const bool samplesEnvironmentTexture = scene.sky.equirectangularTexture &&
+        ((scene.sky.enabled && scene.sky.showEquirectangularBackground) ||
+         (settings.ibl && hasVisibleLitObject(slot.prepared)));
     if (outputTexture) {
       validateRenderTargetFeedback(outputTexture, scene, slot.prepared, samplesEnvironmentTexture);
     }

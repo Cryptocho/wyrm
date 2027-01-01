@@ -321,6 +321,7 @@ void testDirectionalLightWithIblEnabled(bool validation) {
   reflection.sky.zenithColor = glm::vec3(0.0f);
   reflection.sky.horizonColor = glm::vec3(0.0f);
   reflection.sky.equirectangularTexture = environment;
+  reflection.sky.showEquirectangularBackground = false;
   reflection.objects.push_back(
       {mirrorMesh, mirror, glm::translate(glm::mat4(1.0f), {0.0f, 0.0f, -2.0f})});
   renderer.renderFrame(reflection);
@@ -522,6 +523,18 @@ void testEquirectangularSky(bool validation) {
   const graphics::Pixel seamAfter = pixelAt(device, 31, extent.height / 2U);
   require(seamBefore.r > 230 && seamAfter.r > 230,
           "mipmapped equirectangular skies must retain detail where a quad crosses the longitude seam");
+
+  sky.camera.target = {0, 0, 1};
+  sky.sky.zenithColor = glm::vec3(0.3f);
+  sky.sky.horizonColor = glm::vec3(0.3f);
+  sky.sky.starDensity = 0.0f;
+  sky.sky.showEquirectangularBackground = false;
+  renderer.renderFrame(sky);
+  const graphics::Pixel proceduralWithEnvironment =
+      pixelAt(device, extent.width / 2U, extent.height / 2U);
+  require(proceduralWithEnvironment.r > 120 && proceduralWithEnvironment.g > 120 &&
+              proceduralWithEnvironment.b > 120,
+          "an authored environment may remain available to IBL without drawing it as the sky");
 
   sky.sky.enabled = false;
   renderer.renderFrame(sky);
