@@ -157,6 +157,203 @@ void safeRemovalAndMotion() {
           "fixedRotation body retained angular velocity");
 }
 
+void pointAndHingeJoints() {
+  PhysicsWorld3D::Settings noGravity;
+  noGravity.gravity = {0.0f, 0.0f, 0.0f};
+  PhysicsWorld3D world(noGravity);
+
+  BodyDef anchor;
+  anchor.type = BodyType::Static;
+  anchor.shape = BoxShape{{0.1f, 0.1f, 0.1f}};
+  anchor.transform.position = {0.0f, 0.0f, 0.0f};
+  const BodyId anchorBody = world.createBody(anchor);
+
+  BodyDef pendulum;
+  pendulum.type = BodyType::Dynamic;
+  pendulum.shape = SphereShape{0.5f};
+  pendulum.transform.position = {1.0f, 0.0f, 0.0f};
+  pendulum.allowSleep = false;
+  const BodyId pendulumBody = world.createBody(pendulum);
+  const JointId point = world.createPointJoint({anchorBody, pendulumBody,
+                                                 {0.5f, 0.0f, 0.0f}});
+  require(anchorBody && pendulumBody && point, "point joint creation failed");
+  require(world.applyImpulse(pendulumBody, {0.0f, 1.0f, 0.0f}),
+          "point-jointed body impulse failed");
+  for (int step = 0; step < 60; ++step) {
+    world.step(1.0f / 60.0f);
+  }
+  const auto pendulumPose = world.transform(pendulumBody);
+  require(pendulumPose &&
+              near(glm::length(pendulumPose->position - glm::vec3{0.5f, 0.0f, 0.0f}),
+                   0.5f, 0.04f) &&
+              pendulumPose->position.y > 0.1f,
+          "point joint did not retain its anchor while allowing a swing");
+
+  PhysicsWorld3D hingeWorld(noGravity);
+  BodyDef hingeBody = anchor;
+  hingeBody.transform.position = {0.0f, 0.0f, 0.0f};
+  const BodyId hingeAnchor = hingeWorld.createBody(hingeBody);
+  BodyDef arm;
+  arm.type = BodyType::Dynamic;
+  arm.shape = BoxShape{{0.7f, 0.08f, 0.08f}};
+  arm.transform.position = {0.9f, 0.0f, 0.0f};
+  arm.allowSleep = false;
+  const BodyId armBody = hingeWorld.createBody(arm);
+  HingeJointDef hingeDefinition;
+  hingeDefinition.bodyA = hingeAnchor;
+  hingeDefinition.bodyB = armBody;
+  hingeDefinition.worldAnchor = {0.0f, 0.0f, 0.0f};
+  hingeDefinition.worldAxis = {0.0f, 0.0f, 1.0f};
+  hingeDefinition.minAngle = -1.0f;
+  hingeDefinition.maxAngle = 1.0f;
+  hingeDefinition.motorEnabled = true;
+  hingeDefinition.motorTargetAngle = -0.65f;
+  hingeDefinition.maxMotorTorque = 20.0f;
+  const JointId hinge = hingeWorld.createHingeJoint(hingeDefinition);
+  require(static_cast<bool>(hinge), "hinge joint creation failed");
+  for (int step = 0; step < 120; ++step) {
+    hingeWorld.step(1.0f / 60.0f);
+  }
+  const auto closedAngle = hingeWorld.hingeAngle(hinge);
+  require(closedAngle && *closedAngle < -0.45f,
+          "position motor did not drive the hinge toward its target");
+  require(hingeWorld.setHingeMotor(hinge, true, 0.55f, 20.0f),
+          "changing hinge motor target failed");
+  for (int step = 0; step < 120; ++step) {
+    hingeWorld.step(1.0f / 60.0f);
+  }
+  const auto openedAngle = hingeWorld.hingeAngle(hinge);
+  require(openedAngle && *openedAngle > 0.35f,
+          "hinge motor did not reverse toward its new target");
+  require(hingeWorld.destroyBody(armBody), "destroying a jointed body failed");
+  require(!hingeWorld.isValid(hinge) && !hingeWorld.destroyJoint(hinge),
+          "destroying a body did not invalidate its connected joint");
+}
+
+void fixedJointPreservesRelativePose() {
+  PhysicsWorld3D::Settings noGravity;
+  noGravity.gravity = {0.0f, 0.0f, 0.0f};
+  PhysicsWorld3D world(noGravity);
+  BodyDef parent;
+  parent.type = BodyType::Static;
+  parent.shape = BoxShape{{0.1f, 0.1f, 0.1f}};
+  const BodyId parentBody = world.createBody(parent);
+
+  BodyDef child;
+  child.type = BodyType::Dynamic;
+  child.shape = BoxShape{{0.25f, 0.25f, 0.25f}};
+  child.transform.position = {1.2f, 0.0f, 0.0f};
+  child.transform.rotation =
+      glm::angleAxis(0.35f, glm::vec3{0.0f, 1.0f, 0.0f});
+  child.allowSleep = false;
+  const BodyId childBody = world.createBody(child);
+  const JointId fixed = world.createFixedJoint({parentBody, childBody});
+  require(parentBody && childBody && fixed, "fixed joint creation failed");
+  require(world.applyImpulse(childBody, {2.0f, 1.0f, -1.0f}),
+          "fixed-jointed body impulse failed");
+  for (int step = 0; step < 90; ++step) {
+    world.step(1.0f / 60.0f);
+  }
+  const auto pose = world.transform(childBody);
+  require(pose && near(glm::length(pose->position - child.transform.position), 0.0f, 0.04f) &&
+              near(std::abs(glm::dot(pose->rotation, child.transform.rotation)), 1.0f, 0.02f),
+          "fixed joint did not preserve the bodies' relative pose");
+  require(world.destroyBody(parentBody) && !world.isValid(fixed),
+          "destroying a fixed-jointed body did not remove its joint");
+}
+
+void rotatedHingeFramesRespectLimitsAndMotorTargets() {
+  PhysicsWorld3D::Settings noGravity;
+  noGravity.gravity = {0.0f, 0.0f, 0.0f};
+  PhysicsWorld3D world(noGravity);
+  BodyDef parent;
+  parent.type = BodyType::Kinematic;
+  parent.shape = BoxShape{{0.2f, 0.2f, 0.2f}};
+  parent.layer = 4;
+  const BodyId parentBody = world.createBody(parent);
+  require(static_cast<bool>(parentBody), "hinge frame parent creation failed");
+  require(world.setLayerCollision(4, 5, false),
+          "disabling hinge-parent contact failed");
+
+  constexpr float pi = 3.14159265358979323846f;
+  for (const float yaw : {-pi / 6.0f, pi / 2.0f, 7.0f * pi / 6.0f}) {
+    const glm::quat radial = glm::angleAxis(yaw, glm::vec3{0.0f, 1.0f, 0.0f});
+    BodyDef finger;
+    finger.type = BodyType::Dynamic;
+    finger.shape = BoxShape{{0.4f, 0.1f, 0.1f}};
+    finger.transform.position = radial * glm::vec3{0.36f, -0.29f, 0.0f};
+    finger.transform.rotation = radial;
+    finger.layer = 5;
+    finger.allowSleep = false;
+    const BodyId fingerBody = world.createBody(finger);
+
+    HingeJointDef hingeDefinition;
+    hingeDefinition.bodyA = parentBody;
+    hingeDefinition.bodyB = fingerBody;
+    hingeDefinition.worldAnchor = finger.transform.position;
+    hingeDefinition.worldAxis = radial * glm::vec3{0.0f, 0.0f, 1.0f};
+    hingeDefinition.worldNormal = {0.0f, 1.0f, 0.0f};
+    hingeDefinition.minAngle = -0.31f;
+    hingeDefinition.maxAngle = 0.27f;
+    hingeDefinition.motorEnabled = true;
+    hingeDefinition.motorTargetAngle = 0.27f;
+    hingeDefinition.maxMotorTorque = 20.0f;
+    const JointId hinge = world.createHingeJoint(hingeDefinition);
+    require(fingerBody && hinge, "rotated hinge creation failed");
+    for (int step = 0; step < 90; ++step) {
+      world.step(1.0f / 60.0f);
+    }
+    const auto opened = world.hingeAngle(hinge);
+    require(opened && *opened > 0.20f && *opened <= 0.28f,
+            "rotated hinge did not open to its positive limit");
+    require(world.setHingeMotor(hinge, true, -0.30f, 20.0f),
+            "rotated hinge reverse command failed");
+    for (int step = 0; step < 90; ++step) {
+      world.step(1.0f / 60.0f);
+    }
+    const auto closed = world.hingeAngle(hinge);
+    require(closed && *closed < -0.25f && *closed >= -0.32f,
+            "rotated hinge did not close to its negative limit");
+    require(world.destroyBody(fingerBody), "rotated hinge body cleanup failed");
+  }
+}
+
+void loadedHingeMotorOvercomesGravity() {
+  PhysicsWorld3D world;
+  BodyDef support;
+  support.type = BodyType::Kinematic;
+  support.shape = BoxShape{{0.2f, 0.2f, 0.2f}};
+  const BodyId supportBody = world.createBody(support);
+
+  BodyDef arm;
+  arm.type = BodyType::Dynamic;
+  arm.shape = BoxShape{{0.7f, 0.08f, 0.08f}};
+  arm.transform.position = {1.0f, 0.0f, 0.0f};
+  arm.allowSleep = false;
+  const BodyId armBody = world.createBody(arm);
+
+  HingeJointDef hingeDefinition;
+  hingeDefinition.bodyA = supportBody;
+  hingeDefinition.bodyB = armBody;
+  hingeDefinition.worldAnchor = {0.0f, 0.0f, 0.0f};
+  hingeDefinition.worldAxis = {0.0f, 0.0f, 1.0f};
+  hingeDefinition.worldNormal = {0.0f, 1.0f, 0.0f};
+  hingeDefinition.minAngle = -0.31f;
+  hingeDefinition.maxAngle = 0.27f;
+  hingeDefinition.motorEnabled = true;
+  hingeDefinition.motorTargetAngle = 0.27f;
+  hingeDefinition.maxMotorTorque = 20.0f;
+  hingeDefinition.motorFrequency = 8.0f;
+  const JointId hinge = world.createHingeJoint(hingeDefinition);
+  require(supportBody && armBody && hinge, "gravity-loaded hinge creation failed");
+  for (int step = 0; step < 120; ++step) {
+    world.step(1.0f / 60.0f);
+  }
+  const auto raised = world.hingeAngle(hinge);
+  require(raised && *raised > 0.20f,
+          "higher-frequency hinge motor did not hold its open target against gravity");
+}
+
 void layersQueriesAndSweep() {
   PhysicsWorld3D::Settings noGravity;
   noGravity.gravity = {0.0f, 0.0f, 0.0f};
@@ -686,6 +883,10 @@ int main() {
   try {
     deterministicCollisionAndWorldLifetime();
     safeRemovalAndMotion();
+    pointAndHingeJoints();
+    fixedJointPreservesRelativePose();
+    rotatedHingeFramesRespectLimitsAndMotorTargets();
+    loadedHingeMotorOvercomesGravity();
     layersQueriesAndSweep();
     sensorEventsAndLayerPairRules();
     layerPairsAffectContacts();

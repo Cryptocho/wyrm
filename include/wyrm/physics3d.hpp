@@ -35,6 +35,22 @@ struct BodyId {
   }
 };
 
+struct JointId {
+  static constexpr std::uint32_t invalidIndex = ~std::uint32_t{0};
+
+  std::uint32_t index{invalidIndex};
+  std::uint32_t generation{};
+
+  [[nodiscard]] constexpr explicit operator bool() const noexcept {
+    return index != invalidIndex;
+  }
+  friend constexpr bool operator==(JointId, JointId) noexcept = default;
+  friend constexpr bool operator<(JointId lhs, JointId rhs) noexcept {
+    return lhs.index < rhs.index ||
+           (lhs.index == rhs.index && lhs.generation < rhs.generation);
+  }
+};
+
 using BodyPose = core::Transform;
 
 struct BodyVelocity {
@@ -105,6 +121,33 @@ struct BodyDef {
   bool linearCast{};
 };
 
+struct PointJointDef {
+  BodyId bodyA{};
+  BodyId bodyB{};
+  glm::vec3 worldAnchor{0.0f};
+};
+
+struct FixedJointDef {
+  BodyId bodyA{};
+  BodyId bodyB{};
+};
+
+struct HingeJointDef {
+  BodyId bodyA{};
+  BodyId bodyB{};
+  glm::vec3 worldAnchor{0.0f};
+  glm::vec3 worldAxis{0.0f, 0.0f, 1.0f};
+  glm::vec3 worldNormal{0.0f, 1.0f, 0.0f};
+  float minAngle{-3.14159265f};
+  float maxAngle{3.14159265f};
+  float maxFrictionTorque{};
+  bool motorEnabled{};
+  float motorTargetAngle{};
+  float maxMotorTorque{};
+  float motorFrequency{2.0f};
+  float motorDamping{1.0f};
+};
+
 struct QueryFilter {
   // Each set bit enables a collision layer (0 through 31).
   std::uint32_t layerMask{UINT32_MAX};
@@ -155,6 +198,15 @@ class PhysicsWorld3D {
   [[nodiscard]] BodyId createBody(const BodyDef& definition);
   [[nodiscard]] bool destroyBody(BodyId body);
   [[nodiscard]] bool isValid(BodyId body) const;
+
+  [[nodiscard]] JointId createPointJoint(const PointJointDef& definition);
+  [[nodiscard]] JointId createFixedJoint(const FixedJointDef& definition);
+  [[nodiscard]] JointId createHingeJoint(const HingeJointDef& definition);
+  [[nodiscard]] bool destroyJoint(JointId joint);
+  [[nodiscard]] bool isValid(JointId joint) const;
+  [[nodiscard]] bool setHingeMotor(JointId joint, bool enabled,
+                                   float targetAngle, float maxTorque);
+  [[nodiscard]] std::optional<float> hingeAngle(JointId joint) const;
 
   // Advances the world exactly once by dt; game loops own fixed-step accumulation.
   void step(float elapsedSeconds);

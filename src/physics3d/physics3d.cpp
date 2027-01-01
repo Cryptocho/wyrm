@@ -25,6 +25,10 @@
 #include <Jolt/Physics/Collision/Shape/ScaledShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/Shape/SubShapeIDPair.h>
+#include <Jolt/Physics/Body/BodyLockMulti.h>
+#include <Jolt/Physics/Constraints/FixedConstraint.h>
+#include <Jolt/Physics/Constraints/HingeConstraint.h>
+#include <Jolt/Physics/Constraints/PointConstraint.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/Physics/EPhysicsUpdateError.h>
 #include <Jolt/RegisterTypes.h>
@@ -341,6 +345,15 @@ struct PhysicsWorld3D::Impl final : JPH::ContactListener {
     bool isSensor{};
   };
 
+  struct JointSlot {
+    JPH::Ref<JPH::Constraint> constraint;
+    JPH::HingeConstraint* hinge{};
+    BodyId bodyA{};
+    BodyId bodyB{};
+    std::uint32_t generation{1};
+    bool alive{};
+  };
+
   struct PairKey {
     BodyId first;
     BodyId second;
@@ -439,6 +452,8 @@ struct PhysicsWorld3D::Impl final : JPH::ContactListener {
   JPH::JobSystemThreadPool jobSystem;
   std::vector<Slot> slots;
   std::vector<std::uint32_t> freeSlots;
+  std::vector<JointSlot> jointSlots;
+  std::vector<std::uint32_t> freeJointSlots;
   std::unordered_map<std::uint32_t, BodyId> bodyIdMap;
   std::unordered_set<SubContactKey, SubContactHash> subContacts;
   std::unordered_map<PairKey, PairState, PairHash> contactPairs;
@@ -478,8 +493,66 @@ struct PhysicsWorld3D::Impl final : JPH::ContactListener {
            slots[id.index].generation == id.generation;
   }
 
+  [[nodiscard]] bool isValid(JointId id) const {
+    return id && id.index < jointSlots.size() && jointSlots[id.index].alive &&
+           jointSlots[id.index].generation == id.generation;
+  }
+
   [[nodiscard]] JPH::BodyID joltId(BodyId id) const {
     return isValid(id) ? slots[id.index].bodyId : JPH::BodyID();
+  }
+
+  [[nodiscard]] std::uint32_t allocateJointSlot() {
+    if (!freeJointSlots.empty()) {
+      const std::uint32_t index = freeJointSlots.back();
+      freeJointSlots.pop_back();
+      return index;
+    }
+    if (jointSlots.size() >= std::numeric_limits<std::uint32_t>::max()) {
+      return JointId::invalidIndex;
+    }
+    jointSlots.emplace_back();
+    return static_cast<std::uint32_t>(jointSlots.size() - 1);
+  }
+
+  void destroyJointAt(std::uint32_t index) {
+    JointSlot& slot = jointSlots[index];
+    if (!slot.alive) {
+      return;
+    }
+    if (slot.constraint != nullptr) {
+      system.RemoveConstraint(slot.constraint.GetPtr());
+    }
+    slot.constraint = nullptr;
+    slot.hinge = nullptr;
+    slot.bodyA = {};
+    slot.bodyB = {};
+    slot.alive = false;
+    ++slot.generation;
+    if (slot.generation == 0) {
+      slot.generation = 1;
+    }
+    freeJointSlots.push_back(index);
+  }
+
+  [[nodiscard]] JointId storeJoint(BodyId bodyA, BodyId bodyB,
+                                   JPH::Constraint* constraint,
+                                   JPH::HingeConstraint* hinge = nullptr) {
+    if (constraint == nullptr) {
+      return {};
+    }
+    const std::uint32_t index = allocateJointSlot();
+    if (index == JointId::invalidIndex) {
+      return {};
+    }
+    JointSlot& slot = jointSlots[index];
+    slot.constraint = constraint;
+    slot.hinge = hinge;
+    slot.bodyA = bodyA;
+    slot.bodyB = bodyB;
+    slot.alive = true;
+    system.AddConstraint(constraint);
+    return {index, slot.generation};
   }
 
   [[nodiscard]] BodyId lookup(const JPH::BodyID& id) const {
@@ -872,6 +945,12 @@ bool PhysicsWorld3D::destroyBody(BodyId body) {
   if (!impl_->isValid(body)) {
     return false;
   }
+  for (std::uint32_t index = 0; index < impl_->jointSlots.size(); ++index) {
+    const auto& joint = impl_->jointSlots[index];
+    if (joint.alive && (joint.bodyA == body || joint.bodyB == body)) {
+      impl_->destroyJointAt(index);
+    }
+  }
   auto& slot = impl_->slots[body.index];
   impl_->clearContactsFor(body);
   auto& bodyInterface = impl_->system.GetBodyInterface();
@@ -888,6 +967,147 @@ bool PhysicsWorld3D::destroyBody(BodyId body) {
 }
 
 bool PhysicsWorld3D::isValid(BodyId body) const { return impl_->isValid(body); }
+
+JointId PhysicsWorld3D::createPointJoint(const PointJointDef& definition) {
+  if (!impl_->isValid(definition.bodyA) || !impl_->isValid(definition.bodyB) ||
+      definition.bodyA == definition.bodyB || !finite(definition.worldAnchor)) {
+    return {};
+  }
+  const std::array<JPH::BodyID, 2> bodyIds{
+      impl_->joltId(definition.bodyA), impl_->joltId(definition.bodyB)};
+  JPH::BodyLockMultiWrite lock(impl_->system.GetBodyLockInterface(), bodyIds.data(),
+                               static_cast<int>(bodyIds.size()));
+  JPH::Body* bodyA = lock.GetBody(0);
+  JPH::Body* bodyB = lock.GetBody(1);
+  if (bodyA == nullptr || bodyB == nullptr) {
+    return {};
+  }
+
+  JPH::PointConstraintSettings settings;
+  settings.mSpace = JPH::EConstraintSpace::WorldSpace;
+  settings.mPoint1 = toJoltPosition(definition.worldAnchor);
+  settings.mPoint2 = toJoltPosition(definition.worldAnchor);
+  JPH::Ref<JPH::Constraint> constraint(settings.Create(*bodyA, *bodyB));
+  return impl_->storeJoint(definition.bodyA, definition.bodyB, constraint.GetPtr());
+}
+
+JointId PhysicsWorld3D::createFixedJoint(const FixedJointDef& definition) {
+  if (!impl_->isValid(definition.bodyA) || !impl_->isValid(definition.bodyB) ||
+      definition.bodyA == definition.bodyB) {
+    return {};
+  }
+  const std::array<JPH::BodyID, 2> bodyIds{
+      impl_->joltId(definition.bodyA), impl_->joltId(definition.bodyB)};
+  JPH::BodyLockMultiWrite lock(impl_->system.GetBodyLockInterface(), bodyIds.data(),
+                               static_cast<int>(bodyIds.size()));
+  JPH::Body* bodyA = lock.GetBody(0);
+  JPH::Body* bodyB = lock.GetBody(1);
+  if (bodyA == nullptr || bodyB == nullptr) {
+    return {};
+  }
+
+  JPH::FixedConstraintSettings settings;
+  settings.mSpace = JPH::EConstraintSpace::WorldSpace;
+  settings.mAutoDetectPoint = true;
+  JPH::Ref<JPH::Constraint> constraint(settings.Create(*bodyA, *bodyB));
+  return impl_->storeJoint(definition.bodyA, definition.bodyB, constraint.GetPtr());
+}
+
+JointId PhysicsWorld3D::createHingeJoint(const HingeJointDef& definition) {
+  const float axisLengthSquared = glm::dot(definition.worldAxis, definition.worldAxis);
+  const float normalLengthSquared =
+      glm::dot(definition.worldNormal, definition.worldNormal);
+  if (!impl_->isValid(definition.bodyA) || !impl_->isValid(definition.bodyB) ||
+      definition.bodyA == definition.bodyB || !finite(definition.worldAnchor) ||
+      !finite(definition.worldAxis) || !std::isfinite(axisLengthSquared) ||
+      axisLengthSquared <= 1.0e-12f || !finite(definition.worldNormal) ||
+      !std::isfinite(normalLengthSquared) || normalLengthSquared <= 1.0e-12f ||
+      !std::isfinite(definition.minAngle) ||
+      !std::isfinite(definition.maxAngle) || definition.minAngle < -3.14159265f ||
+      definition.minAngle > 0.0f || definition.maxAngle < 0.0f ||
+      definition.maxAngle > 3.14159265f ||
+      !std::isfinite(definition.maxFrictionTorque) ||
+      definition.maxFrictionTorque < 0.0f ||
+      !std::isfinite(definition.motorTargetAngle) ||
+      !std::isfinite(definition.maxMotorTorque) ||
+      definition.maxMotorTorque < 0.0f ||
+      !std::isfinite(definition.motorFrequency) || definition.motorFrequency < 0.0f ||
+      !std::isfinite(definition.motorDamping) || definition.motorDamping < 0.0f) {
+    return {};
+  }
+
+  const glm::vec3 axis = definition.worldAxis / std::sqrt(axisLengthSquared);
+  const glm::vec3 normal =
+      definition.worldNormal / std::sqrt(normalLengthSquared);
+  if (std::abs(glm::dot(axis, normal)) > 1.0e-3f) {
+    return {};
+  }
+  const std::array<JPH::BodyID, 2> bodyIds{
+      impl_->joltId(definition.bodyA), impl_->joltId(definition.bodyB)};
+  JPH::BodyLockMultiWrite lock(impl_->system.GetBodyLockInterface(), bodyIds.data(),
+                               static_cast<int>(bodyIds.size()));
+  JPH::Body* bodyA = lock.GetBody(0);
+  JPH::Body* bodyB = lock.GetBody(1);
+  if (bodyA == nullptr || bodyB == nullptr) {
+    return {};
+  }
+
+  JPH::HingeConstraintSettings settings;
+  settings.mSpace = JPH::EConstraintSpace::WorldSpace;
+  settings.mPoint1 = toJoltPosition(definition.worldAnchor);
+  settings.mPoint2 = toJoltPosition(definition.worldAnchor);
+  settings.mHingeAxis1 = toJolt(axis);
+  settings.mHingeAxis2 = toJolt(axis);
+  settings.mNormalAxis1 = toJolt(normal);
+  settings.mNormalAxis2 = toJolt(normal);
+  settings.mLimitsMin = definition.minAngle;
+  settings.mLimitsMax = definition.maxAngle;
+  settings.mMaxFrictionTorque = definition.maxFrictionTorque;
+  settings.mMotorSettings = JPH::MotorSettings{definition.motorFrequency,
+                                               definition.motorDamping};
+  settings.mMotorSettings.SetTorqueLimit(definition.maxMotorTorque);
+
+  JPH::Ref<JPH::Constraint> constraint(settings.Create(*bodyA, *bodyB));
+  if (constraint == nullptr) {
+    return {};
+  }
+  auto* hinge = static_cast<JPH::HingeConstraint*>(constraint.GetPtr());
+  if (definition.motorEnabled) {
+    hinge->SetTargetAngle(definition.motorTargetAngle);
+    hinge->SetMotorState(JPH::EMotorState::Position);
+  }
+  return impl_->storeJoint(definition.bodyA, definition.bodyB, constraint.GetPtr(), hinge);
+}
+
+bool PhysicsWorld3D::destroyJoint(JointId joint) {
+  if (!impl_->isValid(joint)) {
+    return false;
+  }
+  impl_->destroyJointAt(joint.index);
+  return true;
+}
+
+bool PhysicsWorld3D::isValid(JointId joint) const { return impl_->isValid(joint); }
+
+bool PhysicsWorld3D::setHingeMotor(JointId joint, bool enabled, float targetAngle,
+                                   float maxTorque) {
+  if (!impl_->isValid(joint) || impl_->jointSlots[joint.index].hinge == nullptr ||
+      !std::isfinite(targetAngle) || !std::isfinite(maxTorque) || maxTorque < 0.0f) {
+    return false;
+  }
+  JPH::HingeConstraint* hinge = impl_->jointSlots[joint.index].hinge;
+  hinge->GetMotorSettings().SetTorqueLimit(maxTorque);
+  hinge->SetTargetAngle(targetAngle);
+  hinge->SetMotorState(enabled ? JPH::EMotorState::Position : JPH::EMotorState::Off);
+  return true;
+}
+
+std::optional<float> PhysicsWorld3D::hingeAngle(JointId joint) const {
+  if (!impl_->isValid(joint) || impl_->jointSlots[joint.index].hinge == nullptr) {
+    return std::nullopt;
+  }
+  return impl_->jointSlots[joint.index].hinge->GetCurrentAngle();
+}
 
 void PhysicsWorld3D::step(float elapsedSeconds) {
   impl_->recordedEvents.clear();
