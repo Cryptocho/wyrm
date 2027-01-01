@@ -41,6 +41,11 @@ class Desktop final {
   // Presents the current Device target; false means it was not presented (for example,
   // because the window was minimized or the surface became out of date).
   bool present();
+  // FIFO is the default. Disabling VSync selects IMMEDIATE when supported; returns false
+  // and keeps VSync enabled if the surface does not support an unsynchronized mode.
+  [[nodiscard]] bool setVsync(bool enabled);
+  [[nodiscard]] bool vsyncEnabled() const noexcept;
+  [[nodiscard]] bool supportsVsyncOff() const;
   // Waits for outstanding rendering and presentation work before shutdown.
   void drain();
 

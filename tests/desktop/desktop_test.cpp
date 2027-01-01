@@ -181,6 +181,18 @@ int main(int argc, char** argv) try {
   if (presenter.presentedFrames() != 2) {
     throw std::runtime_error("desktop test: public frame count did not track successful presents");
   }
+  if (!presenter.vsyncEnabled()) {
+    throw std::runtime_error("desktop test: the swapchain must start in FIFO VSync mode");
+  }
+  const bool immediateAvailable = presenter.supportsVsyncOff();
+  if (presenter.setVsync(false) != immediateAvailable ||
+      presenter.vsyncEnabled() == immediateAvailable) {
+    throw std::runtime_error("desktop test: unsupported IMMEDIATE mode must leave VSync enabled");
+  }
+  renderFrames(1);
+  if (immediateAvailable && presenter.vsyncEnabled()) {
+    throw std::runtime_error("desktop test: disabling VSync must select an off mode");
+  }
 
   // Compositors may clamp the final shrink; require genuine resizes before accepting that clamp.
   constexpr std::array resizeCycle{Extent2D{800, 450}, Extent2D{960, 540}, Extent2D{640, 360}};
@@ -210,7 +222,14 @@ int main(int argc, char** argv) try {
     if (presenter.presentedFrames() < before + 3) {
       throw std::runtime_error("desktop test: resize cycle failed to advance public frame count");
     }
+    if (presenter.vsyncEnabled() == immediateAvailable) {
+      throw std::runtime_error("desktop test: swapchain recreation changed the requested VSync state");
+    }
   }
+  if (!presenter.setVsync(true) || !presenter.vsyncEnabled()) {
+    throw std::runtime_error("desktop test: VSync must be re-enabled as FIFO after mode changes");
+  }
+  renderFrames(1);
 
   const auto sizeBeforeWindowModes = window.extent();
   window.setMaximized(true);

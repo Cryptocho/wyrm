@@ -74,6 +74,9 @@ bool Desktop::beginFrame() {
 }
 
 bool Desktop::present() { return impl_->presenter.present(); }
+bool Desktop::setVsync(bool enabled) { return impl_->presenter.setVsync(enabled); }
+bool Desktop::vsyncEnabled() const noexcept { return impl_->presenter.vsyncEnabled(); }
+bool Desktop::supportsVsyncOff() const { return impl_->presenter.supportsVsyncOff(); }
 void Desktop::drain() { impl_->presenter.drain(); }
 
 }  // namespace wyrm::platform

@@ -69,14 +69,18 @@ VkSurfaceFormatKHR chooseFormat(VkPhysicalDevice gpu, VkSurfaceKHR surface) {
   throw std::runtime_error("No compatible 8-bit RGBA/BGRA presentation format");
 }
 
-VkPresentModeKHR choosePresentMode(VkPhysicalDevice gpu, VkSurfaceKHR surface) {
+std::vector<VkPresentModeKHR> surfacePresentModes(VkPhysicalDevice gpu, VkSurfaceKHR surface) {
   std::uint32_t count = 0;
   check(vkGetPhysicalDeviceSurfacePresentModesKHR(gpu, surface, &count, nullptr), "Count surface present modes");
   std::vector<VkPresentModeKHR> modes(count);
   check(vkGetPhysicalDeviceSurfacePresentModesKHR(gpu, surface, &count, modes.data()), "Query surface present modes");
-  if (glfwGetPlatform() == GLFW_PLATFORM_WAYLAND &&
-      std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_MAILBOX_KHR) != modes.end()) {
-    return VK_PRESENT_MODE_MAILBOX_KHR;
+  return modes;
+}
+
+VkPresentModeKHR choosePresentMode(const std::vector<VkPresentModeKHR>& modes, bool vsync) {
+  if (!vsync &&
+      std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_IMMEDIATE_KHR) != modes.end()) {
+    return VK_PRESENT_MODE_IMMEDIATE_KHR;
   }
   if (std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_FIFO_KHR) == modes.end()) {
     throw std::runtime_error("Vulkan surface does not support the required FIFO present mode");
@@ -151,6 +155,7 @@ struct VulkanPresenter::Impl final {
   bool presentFencesEnabled = false;
   bool finalDrainComplete = false;
   bool recreatePending = false;
+  bool vsync = true;
   std::uint64_t nextGeneration = 1;
   std::uint64_t frames = 0;
 
@@ -304,7 +309,7 @@ struct VulkanPresenter::Impl final {
     state.format = surfaceFormat.format;
     state.srgb = state.format == VK_FORMAT_B8G8R8A8_SRGB || state.format == VK_FORMAT_R8G8B8A8_SRGB;
     state.colorSpace = surfaceFormat.colorSpace;
-    state.presentMode = choosePresentMode(gpu, surface);
+    state.presentMode = choosePresentMode(surfacePresentModes(gpu, surface), vsync);
     VkSwapchainCreateInfoKHR info{};
     info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
     info.surface = surface;
@@ -363,7 +368,8 @@ struct VulkanPresenter::Impl final {
     }
     if (!expected.width || !expected.height || expected.width != current.extent.width ||
         expected.height != current.extent.height || caps.currentTransform != current.preTransform) return true;
-    if (choosePresentMode(gpu, surface) != current.presentMode) return true;
+    if (choosePresentMode(surfacePresentModes(gpu, surface), vsync) != current.presentMode)
+      return true;
     const auto format = chooseFormat(gpu, surface);
     return format.format != current.format || format.colorSpace != current.colorSpace;
   }
@@ -378,6 +384,7 @@ struct VulkanPresenter::Impl final {
     }
     Swapchain old = std::move(current);
     current = std::move(next);
+    if (current.presentMode == VK_PRESENT_MODE_FIFO_KHR) vsync = true;
     extent = current.extent;
     recreatePending = false;
     if (old.handle != VK_NULL_HANDLE) {
@@ -611,6 +618,18 @@ VulkanPresenter::VulkanPresenter(Window& window, graphics::Device& device)
 VulkanPresenter::~VulkanPresenter() = default;
 void VulkanPresenter::resize(core::Extent2D size) { impl_->recreate(size); }
 bool VulkanPresenter::present() { return impl_->present(); }
+bool VulkanPresenter::setVsync(bool enabled) {
+  if (enabled == impl_->vsync) return true;
+  if (!enabled && !supportsVsyncOff()) return false;
+  impl_->vsync = enabled;
+  impl_->recreatePending = true;
+  return true;
+}
+bool VulkanPresenter::vsyncEnabled() const noexcept { return impl_->vsync; }
+bool VulkanPresenter::supportsVsyncOff() const {
+  const auto modes = surfacePresentModes(impl_->gpu, impl_->surface);
+  return std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_IMMEDIATE_KHR) != modes.end();
+}
 void VulkanPresenter::drain() { impl_->drain(); }
 std::uint64_t VulkanPresenter::presentedFrames() const noexcept { return impl_->frames; }
 
