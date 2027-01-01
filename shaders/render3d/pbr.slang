@@ -25,10 +25,15 @@ float geometrySchlickGgx(float nDotV, float roughness) {
 }
 
 float3 evaluateDirectBrdf(float3 normal, float3 viewDirection, float3 lightDirection,
-                          float3 albedo, float metallic, float roughness) {
+                          float3 albedo, float metallic, float roughness, uint toonSteps) {
     float nDotL = saturate(dot(normal, lightDirection));
     float nDotV = saturate(dot(normal, viewDirection));
     if (nDotL <= 0.0 || nDotV <= 0.0) return 0.0;
+    float diffuseNdotL = nDotL;
+    if (toonSteps >= 2u) {
+        float levels = float(toonSteps);
+        diffuseNdotL = min(floor(nDotL * levels), levels - 1.0) / (levels - 1.0);
+    }
     float3 halfSum = viewDirection + lightDirection;
     if (dot(halfSum, halfSum) <= 1e-10) return 0.0;
     float3 halfVector = normalize(halfSum);
@@ -40,7 +45,7 @@ float3 evaluateDirectBrdf(float3 normal, float3 viewDirection, float3 lightDirec
     float geometry = geometrySchlickGgx(nDotV, roughness) * geometrySchlickGgx(nDotL, roughness);
     float3 specular = distribution * geometry * fresnel / max(4.0 * nDotV * nDotL, 1e-5);
     float3 diffuse = (1.0 - fresnel) * (1.0 - metallic) * albedo * kInvPi;
-    return (diffuse + specular) * nDotL;
+    return diffuse * diffuseNdotL + specular * nDotL;
 }
 
 

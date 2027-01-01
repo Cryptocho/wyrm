@@ -55,7 +55,7 @@ struct alignas(16) FrameData final {
   glm::vec4 iblParameters{};
   // {ibl, ao, volume, bloom}; uint32 booleans
   glm::uvec4 effectFlags{};
-  // {aa, pointGlow, fog, reserved}; uint32 booleans
+  // {aa, pointGlow, fog, toon diffuse steps}; 0 disables toon shading.
   glm::uvec4 renderFlags{};
   // {exposure EV, ToneMap ordinal, target is sRGB attachment, reserved}
   glm::vec4 outputParams{};

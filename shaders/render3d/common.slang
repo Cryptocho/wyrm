@@ -38,7 +38,7 @@ struct FrameData {
     float4 iblParameters;
     // {ibl, ao, volume, bloom}; uint32 booleans
     uint4 effectFlags;
-    // {aa, pointGlow, fog, reserved}; uint32 booleans
+    // {aa, pointGlow, fog, toon diffuse steps}; 0 disables toon shading
     uint4 renderFlags;
     // {exposure EV, ToneMap ordinal, target is sRGB attachment, reserved}
     float4 outputParams;

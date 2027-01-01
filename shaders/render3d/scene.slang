@@ -254,7 +254,8 @@ float4 scene_fragment(VertexOutput input, bool frontFace : SV_IsFrontFace) : SV_
     float3 directDirection = normalize(-frame.directionalDirectionIntensity.xyz);
     float shadow = surfaceShadowVisibility(frame, input.worldPosition, geometricNormal);
     float3 radiance = max(frame.directionalColor.rgb, 0.0) * max(frame.directionalDirectionIntensity.w, 0.0);
-    float3 directLighting = evaluateDirectBrdf(normal, viewDirection, directDirection, albedo, metallic, roughness) * radiance * shadow;
+    float3 directLighting = evaluateDirectBrdf(normal, viewDirection, directDirection, albedo, metallic,
+                                               roughness, frame.renderFlags.w) * radiance * shadow;
 
     [loop]
     for (uint i = 0; i < frame.pointLightCount; ++i) {
@@ -267,7 +268,7 @@ float4 scene_fragment(VertexOutput input, bool frontFace : SV_IsFrontFace) : SV_
         float3 pointRadiance = max(light.colorIntensity.rgb, 0.0) *
                                max(light.colorIntensity.w, 0.0) * attenuation;
         directLighting += evaluateDirectBrdf(normal, viewDirection, toLight / max(distanceToLight, 1e-5),
-                                             albedo, metallic, roughness) * pointRadiance;
+                                             albedo, metallic, roughness, frame.renderFlags.w) * pointRadiance;
     }
 
     float globalAo = sampleFullResolutionAo(frame, input.position.xy);

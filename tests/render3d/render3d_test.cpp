@@ -1480,6 +1480,21 @@ void testPerFrameSettings(bool validation) {
   require(renderer.settings().exposureEV == stored.exposureEV &&
               std::abs(afterRejected.r - baseline.r) <= 1,
           "rejected per-frame settings must leave stored settings and default rendering unchanged");
+
+  RenderSettings invalidFill = stored;
+  invalidFill.ambientFillIntensity = -0.1f;
+  RenderSettings invalidToon = stored;
+  invalidToon.toonSteps = 1U;
+  const auto isRejected = [&](const RenderSettings& invalidSettings) {
+    try {
+      renderer.renderFrame(scene, invalidSettings);
+    } catch (const std::invalid_argument&) {
+      return true;
+    }
+    return false;
+  };
+  require(isRejected(invalidFill) && isRejected(invalidToon),
+          "renderFrame must reject negative ambient fill and toon band counts below two");
 }
 
 void testToneMappingAndPointHalo(bool validation) {
@@ -1527,6 +1542,121 @@ void testToneMappingAndPointHalo(bool validation) {
           "enabling pointGlow must produce a warm world-space halo on the HDR background");
 }
 
+void testAmbientFillToonAndBrightPassBloom(bool validation) {
+  constexpr core::Extent2D extent{128, 128};
+  graphics::Device device({.extent = extent, .enableValidation = validation});
+  Renderer renderer(device);
+  setSimpleOutput(renderer, ToneMap::Linear);
+
+  const MeshHandle surface = renderer.createMesh(quad(0.12f, 0.12f));
+  MaterialDesc matteDesc;
+  matteDesc.baseColor = {0.8f, 0.4f, 0.2f, 1.0f};
+  matteDesc.roughness = 1.0f;
+  const MaterialHandle matte = renderer.createMaterial(matteDesc);
+
+  Scene ambient = blackScene();
+  ambient.lighting.ambientColor = {0.24f, 0.12f, 0.06f};
+  SceneObject ambientObject{surface, matte,
+                            glm::translate(glm::mat4(1), {0, 0, -2})};
+  ambientObject.castShadow = false;
+  ambient.objects.push_back(ambientObject);
+  RenderSettings settings = renderer.settings();
+  settings.ambientFillIntensity = 0.0f;
+  renderer.setSettings(settings);
+  renderer.renderFrame(ambient);
+  const graphics::Pixel noFill =
+      pixelAt(device, extent.width / 2, extent.height / 2);
+  settings.ambientFillIntensity = 2.0f;
+  renderer.setSettings(settings);
+  renderer.renderFrame(ambient);
+  const graphics::Pixel coloredFill =
+      pixelAt(device, extent.width / 2, extent.height / 2);
+  require(coloredFill.r > noFill.r + 20 && coloredFill.g > noFill.g + 10 &&
+              coloredFill.b > noFill.b + 5 && coloredFill.r > coloredFill.g &&
+              coloredFill.g > coloredFill.b,
+          "ambient fill gain must brighten shadowed faces while preserving the "
+          "scene tint and albedo saturation");
+
+  Scene toon = blackScene();
+  toon.lighting.ambientColor = glm::vec3(0.0f);
+  toon.lighting.directional.color = glm::vec3(1.0f);
+  toon.lighting.directional.intensity = 1.5f;
+  toon.objects.push_back(ambientObject);
+  settings.ambientFillIntensity = 0.0f;
+  settings.toonShading = false;
+  renderer.setSettings(settings);
+  const auto renderAtLightAngle = [&](float nDotL) {
+    toon.lighting.directional.direction = {-std::sqrt(1.0f - nDotL * nDotL),
+                                           0.0f, -nDotL};
+    renderer.renderFrame(toon);
+    return pixelAt(device, extent.width / 2, extent.height / 2).r;
+  };
+  const int smoothLow = renderAtLightAngle(0.45f);
+  const int smoothHigh = renderAtLightAngle(0.55f);
+  settings.toonShading = true;
+  settings.toonSteps = 4;
+  renderer.setSettings(settings);
+  const int toonLow = renderAtLightAngle(0.45f);
+  const int toonHigh = renderAtLightAngle(0.55f);
+  require(std::abs(toonHigh - toonLow) > std::abs(smoothHigh - smoothLow) + 8,
+          "toon shading must visibly quantize direct diffuse response while "
+          "leaving the opt-out smooth");
+
+  const MaterialHandle dim =
+      renderer.createMaterial(emissive({0.4f, 0.4f, 0.4f}));
+  const MaterialHandle hot =
+      renderer.createMaterial(emissive({4.0f, 4.0f, 4.0f}));
+  Scene highlights = blackScene();
+  const glm::vec3 highlightPosition{0.65f, 0.0f, -2.0f};
+  const auto highlightCenter =
+      projectedPixel(highlights.camera, extent, highlightPosition);
+  const std::uint32_t sampleOffset = 9U;
+  settings.toonShading = false;
+  settings.bloom = false;
+  settings.bloomThreshold = 1.6f;
+  settings.bloomSoftKnee = 0.0f;
+  settings.bloomIntensity = 1.0f;
+  highlights.objects = {
+      {surface, dim, glm::translate(glm::mat4(1), highlightPosition)}};
+  renderer.setSettings(settings);
+  renderer.renderFrame(highlights);
+  const graphics::Pixel dimWithoutBloom =
+      pixelAt(device, highlightCenter[0] + sampleOffset, highlightCenter[1]);
+  settings.bloom = true;
+  renderer.setSettings(settings);
+  renderer.renderFrame(highlights);
+  const graphics::Pixel dimWithBloom =
+      pixelAt(device, highlightCenter[0] + sampleOffset, highlightCenter[1]);
+  require(std::abs(static_cast<int>(dimWithBloom.r) - dimWithoutBloom.r) <= 1,
+          "bright-pass bloom must suppress sub-threshold colors");
+
+  highlights.objects = {
+      {surface, hot, glm::translate(glm::mat4(1), highlightPosition)}};
+  settings.bloom = false;
+  renderer.setSettings(settings);
+  renderer.renderFrame(highlights);
+  const graphics::Pixel hotWithoutBloom =
+      pixelAt(device, highlightCenter[0] + sampleOffset, highlightCenter[1]);
+  settings.bloom = true;
+  renderer.setSettings(settings);
+  renderer.renderFrame(highlights);
+  const graphics::Pixel hotWithBloom =
+      pixelAt(device, highlightCenter[0] + sampleOffset, highlightCenter[1]);
+  const graphics::Pixel farFromHighlight = pixelAt(device, 8, 8);
+  require(hotWithBloom.r > hotWithoutBloom.r + 4 &&
+              hotWithBloom.r > farFromHighlight.r + 4,
+          "bright-pass bloom must visibly localize around scene highlights");
+
+  settings.bloomThreshold = 10.0f;
+  renderer.setSettings(settings);
+  renderer.renderFrame(highlights);
+  const graphics::Pixel thresholdedGlow =
+      pixelAt(device, highlightCenter[0] + sampleOffset, highlightCenter[1]);
+  require(hotWithBloom.r > thresholdedGlow.r + 4,
+          "raising the bright-pass threshold must remove bloom from scene "
+          "highlights");
+}
+
 #ifdef WYRM_TEST_HAS_RENDER2D
 void testRealHudAfterToneMap() {
   constexpr core::Extent2D extent{21, 17};
@@ -1560,6 +1690,30 @@ void testRealHudAfterToneMap() {
               std::abs(static_cast<int>(lowExposure.b) - static_cast<int>(highExposure.b)) <= 1 &&
               lowExposure.a == highExposure.a,
           "post-tone-map HUD pixels must remain invariant under scene exposure changes");
+
+  RenderSettings glowingSettings = renderer.settings();
+  glowingSettings.bloom = true;
+  glowingSettings.bloomIntensity = 1.0f;
+  renderer.setSettings(glowingSettings);
+  const MeshHandle hotMesh = renderer.createMesh(quad(2.0f, 2.0f));
+  const MaterialHandle hotMaterial =
+      renderer.createMaterial(emissive({4.0f, 4.0f, 4.0f}));
+  Scene glowingScene = blackScene();
+  glowingScene.objects.push_back(
+      {hotMesh, hotMaterial,
+       glm::translate(glm::mat4(1), {0.0f, 0.0f, -2.0f})});
+  renderer.renderFrame(glowingScene);
+  const std::array<graphics::Pixel, 1> opaqueRgba{{{240, 100, 20, 255}}};
+  render2d::Texture opaqueTexture(device, {1, 1}, opaqueRgba);
+  sprites.begin();
+  sprites.draw(opaqueTexture, {1.0f, 1.0f, 19.0f, 15.0f});
+  sprites.flush();
+  const graphics::Pixel overBloom = pixelAt(device, 10, 8);
+  require(std::abs(static_cast<int>(overBloom.r) - 240) <= 1 &&
+              std::abs(static_cast<int>(overBloom.g) - 100) <= 1 &&
+              std::abs(static_cast<int>(overBloom.b) - 20) <= 1,
+          "HUD sprites must render after the scene bright-pass bloom and "
+          "remain crisp");
 }
 #endif
 
@@ -1654,6 +1808,7 @@ void run(const char* outputPath, bool validation) {
   testOffscreenRoofShadowWithCascades(validation);
   testPerFrameSettings(validation);
   testToneMappingAndPointHalo(validation);
+  testAmbientFillToonAndBrightPassBloom(validation);
 #ifdef WYRM_TEST_HAS_RENDER2D
   testRealHudAfterToneMap();
 #endif

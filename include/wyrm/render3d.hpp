@@ -220,6 +220,8 @@ struct RenderSettings final {
   ToneMap toneMap = ToneMap::ACES;
   // Positive angles yaw the environment about world +Y; authored sky and reflection use the same yaw.
   float iblRotationRadians = 0.0f;
+  // Linear-HDR bright-pass threshold, soft-knee width [0, 1], and additive
+  // bloom gain (threshold and gain must be non-negative).
   float bloomThreshold = 1.6f;
   float bloomSoftKnee = 0.6f;
   float bloomIntensity = 0.14f;
@@ -229,6 +231,13 @@ struct RenderSettings final {
   float volumeStart = 4.0f;
   std::uint32_t volumeSteps = 12;
   float volumeDistance = 100.0f;
+  // Multiplies the scene's colored ambient fill without changing its hue.
+  // Non-negative; 1 keeps the existing scene-lighting behavior.
+  float ambientFillIntensity = 1.0f;
+  // Quantizes direct diffuse lighting into toon bands; smooth specular and
+  // ambient fill remain intact. toonSteps is the band count, at least 2.
+  bool toonShading = false;
+  std::uint32_t toonSteps = 4;
 };
 
 class Renderer final {

@@ -163,7 +163,8 @@ void validateSettings(const RenderSettings& settings) {
       !finite(settings.bloomThreshold) || !finite(settings.bloomSoftKnee) ||
       !finite(settings.bloomIntensity) || !finite(settings.aoRadius) ||
       !finite(settings.aoIntensity) || !finite(settings.volumeDensity) ||
-      !finite(settings.volumeStart) || !finite(settings.volumeDistance)) {
+      !finite(settings.volumeStart) || !finite(settings.volumeDistance) ||
+      !finite(settings.ambientFillIntensity)) {
     throw std::invalid_argument("Render3D settings must be finite");
   }
   if (settings.exposureEV < -16.0f || settings.exposureEV > 16.0f) {
@@ -178,6 +179,10 @@ void validateSettings(const RenderSettings& settings) {
       settings.volumeDensity < 0.0f || settings.volumeStart < 0.0f ||
       settings.volumeSteps < 4 || settings.volumeSteps > 12 || settings.volumeDistance <= 0.0f) {
     throw std::invalid_argument("Render3D effect tuning values are outside their supported ranges");
+  }
+  if (settings.ambientFillIntensity < 0.0f || settings.toonSteps < 2U) {
+    throw std::invalid_argument("Render3D ambient fill and toon values are "
+                                "outside their supported ranges");
   }
 }
 
@@ -815,7 +820,8 @@ struct Renderer::Impl final {
     frame.cascadeSplits = cascades.splits;
     frame.cascadeCount = cascades.count;
     frame.cameraPosition = glm::vec4(scene.camera.position, 1.0f);
-    frame.ambientColor = glm::vec4(scene.lighting.ambientColor, 1.0f);
+    frame.ambientColor = glm::vec4(
+        scene.lighting.ambientColor * settings.ambientFillIntensity, 1.0f);
     frame.directionalDirectionIntensity = glm::vec4(direction, directional.intensity);
     frame.directionalColor = glm::vec4(directional.color, 1.0f);
     frame.pointLightCount = static_cast<std::uint32_t>(scene.lighting.pointLights.size());
@@ -838,8 +844,11 @@ struct Renderer::Impl final {
     frame.effectFlags = glm::uvec4(static_cast<std::uint32_t>(useIbl),
         static_cast<std::uint32_t>(settings.ao), static_cast<std::uint32_t>(settings.volume),
         static_cast<std::uint32_t>(settings.bloom));
-    frame.renderFlags = glm::uvec4(static_cast<std::uint32_t>(settings.aa),
-        static_cast<std::uint32_t>(settings.pointGlow), static_cast<std::uint32_t>(settings.fog), 0U);
+    frame.renderFlags =
+        glm::uvec4(static_cast<std::uint32_t>(settings.aa),
+                   static_cast<std::uint32_t>(settings.pointGlow),
+                   static_cast<std::uint32_t>(settings.fog),
+                   settings.toonShading ? settings.toonSteps : 0U);
     frame.outputParams = glm::vec4(settings.exposureEV, static_cast<float>(settings.toneMap), 0.0f, 0.0f);
     frame.cameraPlanes = glm::vec4(scene.camera.nearPlane, scene.camera.farPlane,
                                    static_cast<float>(extent.width), static_cast<float>(extent.height));
