@@ -259,6 +259,46 @@ void testDirectionalLightWithIblEnabled(bool validation) {
   const graphics::Pixel restored = pixelAt(device, extent.width / 2, extent.height / 2);
   require(bright.r > dim.r + 20 && std::abs(static_cast<int>(bright.r) - restored.r) < 12,
           "directional intensity changes must respond with IBL enabled and return consistently");
+
+  ImageData panorama{.width = 16, .height = 8,
+      .rgba8 = std::vector<std::uint8_t>(16U * 8U * 4U, 255),
+      .colorSpace = ImageColorSpace::SRGB};
+  for (std::size_t pixel = 0; pixel < 16U * 8U; ++pixel) {
+    panorama.rgba8[pixel * 4U] = 8;
+    panorama.rgba8[pixel * 4U + 1U] = 20;
+    panorama.rgba8[pixel * 4U + 2U] = 55;
+  }
+  for (std::uint32_t y = 3; y <= 4; ++y) {
+    for (std::uint32_t x = 7; x <= 8; ++x) {
+      const std::size_t offset = (static_cast<std::size_t>(y) * panorama.width + x) * 4U;
+      panorama.rgba8[offset] = 255;
+      panorama.rgba8[offset + 1U] = 190;
+      panorama.rgba8[offset + 2U] = 64;
+    }
+  }
+  const TextureHandle environment = renderer.createTexture(panorama);
+  MaterialDesc mirrorDesc;
+  mirrorDesc.baseColor = glm::vec4(1.0f);
+  mirrorDesc.metallic = 1.0f;
+  mirrorDesc.roughness = 0.045f;
+  const MeshHandle mirrorMesh = renderer.createMesh(quad());
+  const MaterialHandle mirror = renderer.createMaterial(mirrorDesc);
+  Scene reflection = blackScene();
+  reflection.sky.zenithColor = glm::vec3(0.0f);
+  reflection.sky.horizonColor = glm::vec3(0.0f);
+  reflection.sky.equirectangularTexture = environment;
+  reflection.objects.push_back(
+      {mirrorMesh, mirror, glm::translate(glm::mat4(1.0f), {0.0f, 0.0f, -2.0f})});
+  renderer.renderFrame(reflection);
+  const graphics::Pixel sharpReflection = pixelAt(device, extent.width / 2, extent.height / 2);
+  mirrorDesc.roughness = 1.0f;
+  const MaterialHandle roughMirror = renderer.createMaterial(mirrorDesc);
+  reflection.objects[0].material = roughMirror;
+  renderer.renderFrame(reflection);
+  const graphics::Pixel blurredReflection = pixelAt(device, extent.width / 2, extent.height / 2);
+  require(sharpReflection.r > sharpReflection.g + 24 && sharpReflection.g > sharpReflection.b + 24 &&
+              sharpReflection.r > blurredReflection.r + 24,
+          "authored equirectangular radiance must tint metal reflections and roughness-filter them");
 }
 
 void testEnvironmentValidationWithoutIbl(bool validation) {

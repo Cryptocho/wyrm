@@ -61,6 +61,16 @@ float3 sampleProbe(FrameData frame, uint textureId, uint samplerIndex, float2 uv
     return sky + basis.rgb * sun;
 }
 
+float3 sampleAuthoredEnvironment(FrameData frame, float3 worldDirection, float lod) {
+    float3 direction = mul((float3x3)frame.skyRotation,
+                           rotateEnvironmentY(worldDirection, -frame.iblParameters.y));
+    float2 uv = float2(atan2(direction.x, direction.z) * (0.5 / kPi) + 0.5,
+                       0.5 - asin(clamp(direction.y, -1.0, 1.0)) * (1.0 / kPi));
+    float3 radiance = kTextures2D[NonUniformResourceIndex(frame.skyTexture.x)].SampleLevel(
+        kSamplers[NonUniformResourceIndex(frame.skyTexture.y)], uv, lod).rgb;
+    return radiance * max(frame.skyTint.rgb, 0.0);
+}
+
 float3 evaluateIndirectIbl(FrameData frame, float3 normal, float3 viewDirection,
                            float3 albedo, float metallic, float roughness) {
     float3 f0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
@@ -86,7 +96,18 @@ float3 evaluateIndirectIbl(FrameData frame, float3 normal, float3 viewDirection,
     // Inverse of the alpha spacing in ibl.cpp; only the prefilter uses
     // this mapping. The split-sum LUT is indexed by perceptual roughness.
     float lod = log2(1.0 + roughness * roughness * (exp2(mipCount - 1.0) - 1.0));
-    float3 prefiltered = sampleProbe(frame, frame.iblTextureIds.y, samplerIndex, specularUv, lod);
+    float3 prefiltered;
+    if (frame.skyTexture.x != 0xffffffffu) {
+        uint width = 1u;
+        uint height = 1u;
+        uint sourceMipCount = 1u;
+        kTextures2D[NonUniformResourceIndex(frame.skyTexture.x)].GetDimensions(
+            0u, width, height, sourceMipCount);
+        float sourceLod = roughness * float(max(sourceMipCount, 1u) - 1u);
+        prefiltered = sampleAuthoredEnvironment(frame, reflection, sourceLod);
+    } else {
+        prefiltered = sampleProbe(frame, frame.iblTextureIds.y, samplerIndex, specularUv, lod);
+    }
     uint lutWidth = 1u;
     uint lutHeight = 1u;
     kTextures2D[NonUniformResourceIndex(frame.iblTextureIds.z)].GetDimensions(lutWidth, lutHeight);

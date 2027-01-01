@@ -139,14 +139,16 @@ struct SkySettings final {
   glm::vec3 fogColor{0.025f, 0.075f, 0.09f};
   float starDensity = 0.0015f;
   float fogDensity = 0.025f;
-  // Optional equirectangular background. Empty keeps the procedural sky.
+  // Optional equirectangular background and source for metallic IBL specular reflections.
+  // Empty keeps the procedural sky/probe. For roughness-filtered reflections, use a mipmapped
+  // texture; Renderer::createTexture generates mipmaps by default.
   // Rotation maps world-space rays to the texture's Y-up orientation:
   // +Z is u=0.5, +X is u=0.75, and +Y is v=0 (top row). The renderer
   // repeats longitude and clamps latitude; filter options are honored, while
   // the texture's single addressMode is ignored for this two-axis sampler.
   TextureHandle equirectangularTexture{};
   glm::mat3 equirectangularRotation{1.0f};
-  // Linear per-channel multiplier (may combine tint and gain).
+  // Linear per-channel multiplier for the sky image and its reflections (may combine tint and gain).
   glm::vec3 equirectangularTint{1.0f};
 };
 
