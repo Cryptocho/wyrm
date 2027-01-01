@@ -4,6 +4,7 @@
 #include <wyrm/platform/window.hpp>
 
 #include "graphics/device_access.hpp"
+#include "present_mode_selection.hpp"
 
 #include <lvk/vulkan/VulkanClasses.h>
 #include <lvk/vulkan/VulkanUtils.h>
@@ -78,14 +79,19 @@ std::vector<VkPresentModeKHR> surfacePresentModes(VkPhysicalDevice gpu, VkSurfac
 }
 
 VkPresentModeKHR choosePresentMode(const std::vector<VkPresentModeKHR>& modes, bool vsync) {
-  if (!vsync &&
-      std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_IMMEDIATE_KHR) != modes.end()) {
-    return VK_PRESENT_MODE_IMMEDIATE_KHR;
+  const bool fifoSupported =
+      std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_FIFO_KHR) != modes.end();
+  const bool immediateSupported =
+      std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_IMMEDIATE_KHR) != modes.end();
+  switch (detail::choosePresentMode(vsync, fifoSupported, immediateSupported)) {
+    case detail::PresentModeSelection::Fifo:
+      return VK_PRESENT_MODE_FIFO_KHR;
+    case detail::PresentModeSelection::Immediate:
+      return VK_PRESENT_MODE_IMMEDIATE_KHR;
+    case detail::PresentModeSelection::Unsupported:
+      throw std::runtime_error("Vulkan surface does not support the required FIFO present mode");
   }
-  if (std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_FIFO_KHR) == modes.end()) {
-    throw std::runtime_error("Vulkan surface does not support the required FIFO present mode");
-  }
-  return VK_PRESENT_MODE_FIFO_KHR;
+  throw std::logic_error("Invalid presentation-mode selection");
 }
 
 void transition(VkCommandBuffer cmd, VkImage image, VkImageLayout before, VkImageLayout after,

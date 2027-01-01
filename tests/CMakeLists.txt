@@ -64,6 +64,17 @@ if(TARGET wyrm::physics3d)
   wyrm_add_test(physics3d "$<TARGET_FILE:wyrm_physics3d_test>")
 endif()
 
+if(TARGET wyrm::platform)
+  add_executable(wyrm_present_mode_selection_test
+    desktop/present_mode_selection_test.cpp)
+  target_include_directories(wyrm_present_mode_selection_test PRIVATE
+    "${_WYRM_SOURCE_DIR}/src/platform")
+  target_compile_features(wyrm_present_mode_selection_test PRIVATE cxx_std_20)
+  wyrm_enable_warnings(wyrm_present_mode_selection_test)
+  wyrm_add_test(platform_present_mode_selection
+    "$<TARGET_FILE:wyrm_present_mode_selection_test>")
+endif()
+
 if(TARGET wyrm::graphics)
   add_executable(wyrm_graphics_test graphics/device_test.cpp)
   target_link_libraries(wyrm_graphics_test PRIVATE wyrm::graphics)
