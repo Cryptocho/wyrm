@@ -260,6 +260,24 @@ void testDirectionalLightWithIblEnabled(bool validation) {
   require(bright.r > dim.r + 20 && std::abs(static_cast<int>(bright.r) - restored.r) < 12,
           "directional intensity changes must respond with IBL enabled and return consistently");
 
+  scene.lighting.directional.intensity = 0.0f;
+  scene.sky.enabled = true;
+  scene.sky.zenithColor = glm::vec3(0.12f);
+  scene.sky.horizonColor = glm::vec3(0.12f);
+  settings.ambientFillIntensity = 1.0f;
+  renderer.setSettings(settings);
+  renderer.renderFrame(scene);
+  const graphics::Pixel baseIbl = pixelAt(device, extent.width / 2, extent.height / 2);
+  settings.ambientFillIntensity = 2.0f;
+  renderer.setSettings(settings);
+  renderer.renderFrame(scene);
+  const graphics::Pixel boostedIbl = pixelAt(device, extent.width / 2, extent.height / 2);
+  require(boostedIbl.r > baseIbl.r + 8 && boostedIbl.g > baseIbl.g + 8 &&
+              boostedIbl.b > baseIbl.b + 8,
+          "ambient fill intensity must scale indirect IBL radiance as well");
+  settings.ambientFillIntensity = 1.0f;
+  renderer.setSettings(settings);
+
   ImageData panorama{.width = 16, .height = 8,
       .rgba8 = std::vector<std::uint8_t>(16U * 8U * 4U, 255),
       .colorSpace = ImageColorSpace::SRGB};

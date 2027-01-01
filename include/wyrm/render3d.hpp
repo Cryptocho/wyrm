@@ -231,8 +231,8 @@ struct RenderSettings final {
   float volumeStart = 4.0f;
   std::uint32_t volumeSteps = 12;
   float volumeDistance = 100.0f;
-  // Multiplies the scene's colored ambient fill without changing its hue.
-  // Non-negative; 1 keeps the existing scene-lighting behavior.
+  // Multiplies colored ambient fill and indirect IBL radiance without
+  // changing their hue. Non-negative; 1 keeps the existing behavior.
   float ambientFillIntensity = 1.0f;
   // Quantizes direct diffuse lighting into toon bands; smooth specular and
   // ambient fill remain intact. toonSteps is the band count, at least 2.

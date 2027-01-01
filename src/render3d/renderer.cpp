@@ -838,7 +838,7 @@ struct Renderer::Impl final {
                                       iblBaker->brdfLut.index(), kNoTexture);
     }
     frame.iblParameters = glm::vec4(useIbl ? static_cast<float>(detail::ibl::Probe::mipCount) : 0.0f,
-                                    settings.iblRotationRadians, 1.0f,
+                                    settings.iblRotationRadians, settings.ambientFillIntensity,
                                     static_cast<float>(useIbl ? iblBaker->sampler.index()
                                                               : materialSamplers[0].index()));
     frame.effectFlags = glm::uvec4(static_cast<std::uint32_t>(useIbl),
