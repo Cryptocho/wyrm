@@ -277,6 +277,22 @@ void testDirectionalLightWithIblEnabled(bool validation) {
     }
   }
   const TextureHandle environment = renderer.createTexture(panorama);
+  TextureOptions noMips;
+  noMips.generateMipmaps = false;
+  const TextureHandle unfilteredEnvironment = renderer.createTexture(panorama, noMips);
+  ImageData enlargedPanorama{.width = panorama.width * 4U, .height = panorama.height * 4U,
+      .rgba8 = std::vector<std::uint8_t>(panorama.rgba8.size() * 16U, 255),
+      .colorSpace = panorama.colorSpace};
+  for (std::uint32_t y = 0; y < enlargedPanorama.height; ++y) {
+    for (std::uint32_t x = 0; x < enlargedPanorama.width; ++x) {
+      const std::size_t source = (static_cast<std::size_t>(y / 4U) * panorama.width + x / 4U) * 4U;
+      const std::size_t destination =
+          (static_cast<std::size_t>(y) * enlargedPanorama.width + x) * 4U;
+      std::copy_n(panorama.rgba8.begin() + static_cast<std::ptrdiff_t>(source), 4,
+                  enlargedPanorama.rgba8.begin() + static_cast<std::ptrdiff_t>(destination));
+    }
+  }
+  const TextureHandle enlargedEnvironment = renderer.createTexture(enlargedPanorama);
   MaterialDesc mirrorDesc;
   mirrorDesc.baseColor = glm::vec4(1.0f);
   mirrorDesc.metallic = 1.0f;
@@ -294,11 +310,30 @@ void testDirectionalLightWithIblEnabled(bool validation) {
   mirrorDesc.roughness = 1.0f;
   const MaterialHandle roughMirror = renderer.createMaterial(mirrorDesc);
   reflection.objects[0].material = roughMirror;
+  reflection.sky.equirectangularTexture = unfilteredEnvironment;
   renderer.renderFrame(reflection);
-  const graphics::Pixel blurredReflection = pixelAt(device, extent.width / 2, extent.height / 2);
+  const graphics::Pixel noMipReflection = pixelAt(device, extent.width / 2, extent.height / 2);
+  reflection.sky.equirectangularTexture = environment;
+  renderer.renderFrame(reflection);
+  const graphics::Pixel mipReflection = pixelAt(device, extent.width / 2, extent.height / 2);
   require(sharpReflection.r > sharpReflection.g + 24 && sharpReflection.g > sharpReflection.b + 24 &&
-              sharpReflection.r > blurredReflection.r + 24,
-          "authored equirectangular radiance must tint metal reflections and roughness-filter them");
+              noMipReflection.r > mipReflection.r + 24,
+          "authored radiance must tint metal reflections and mips must blur at fixed roughness");
+
+  mirrorDesc.roughness = 0.5f;
+  reflection.objects[0].material = renderer.createMaterial(mirrorDesc);
+  renderer.renderFrame(reflection);
+  const graphics::Pixel baseResolutionReflection = pixelAt(device, extent.width / 2, extent.height / 2);
+  reflection.sky.equirectangularTexture = enlargedEnvironment;
+  renderer.renderFrame(reflection);
+  const graphics::Pixel enlargedResolutionReflection = pixelAt(device, extent.width / 2, extent.height / 2);
+  require(std::abs(static_cast<int>(baseResolutionReflection.r) -
+                   static_cast<int>(enlargedResolutionReflection.r)) <= 4 &&
+              std::abs(static_cast<int>(baseResolutionReflection.g) -
+                       static_cast<int>(enlargedResolutionReflection.g)) <= 4 &&
+              std::abs(static_cast<int>(baseResolutionReflection.b) -
+                       static_cast<int>(enlargedResolutionReflection.b)) <= 4,
+          "equivalent angular radiance must retain the same roughness blur at different resolutions");
 }
 
 void testEnvironmentValidationWithoutIbl(bool validation) {
@@ -405,6 +440,23 @@ void testEquirectangularSky(bool validation) {
               std::abs(static_cast<int>(rotated.g) - positiveX.g) <= 2 &&
               std::abs(static_cast<int>(rotated.b) - positiveX.b) <= 2,
           "equirectangular rotation must map world +Z to the texture's +X direction");
+
+  sky.sky.equirectangularRotation = glm::mat3(1.0f);
+  RenderSettings rotatedSettings = renderer.settings();
+  rotatedSettings.iblRotationRadians = glm::half_pi<float>();
+  renderer.setSettings(rotatedSettings);
+  renderer.renderFrame(sky);
+  const graphics::Pixel yawedEnvironment = pixelAt(device, extent.width / 2U, extent.height / 2U);
+  rotatedSettings.iblRotationRadians = 0.0f;
+  renderer.setSettings(rotatedSettings);
+  sky.sky.equirectangularRotation = glm::mat3(
+      glm::rotate(glm::mat4(1.0f), -glm::half_pi<float>(), glm::vec3(0.0f, 1.0f, 0.0f)));
+  renderer.renderFrame(sky);
+  const graphics::Pixel matrixRotatedEnvironment = pixelAt(device, extent.width / 2U, extent.height / 2U);
+  require(std::abs(static_cast<int>(yawedEnvironment.r) - matrixRotatedEnvironment.r) <= 2 &&
+              std::abs(static_cast<int>(yawedEnvironment.g) - matrixRotatedEnvironment.g) <= 2 &&
+              std::abs(static_cast<int>(yawedEnvironment.b) - matrixRotatedEnvironment.b) <= 2,
+          "IBL yaw and sky-map rotation must compose consistently for the visible environment");
 
   ImageData seamImage{.width = 5, .height = 3,
       .rgba8 = std::vector<std::uint8_t>(5U * 3U * 4U, 0),
@@ -745,6 +797,13 @@ void testRenderTargets(bool validation) {
   ignoredFeedbackScene.objects.push_back(
       {mesh, ignoredFeedback, glm::translate(glm::mat4(1.0f), {0, 0, -2})});
   renderer.renderToTexture(ignoredFeedbackScene, leftTarget);
+  RenderSettings iblEnabled = renderer.settings();
+  iblEnabled.ibl = true;
+  Scene hiddenEnvironment = blackScene();
+  hiddenEnvironment.sky.equirectangularTexture = leftTarget;
+  renderer.renderToTexture(hiddenEnvironment, leftTarget, iblEnabled);
+  ignoredFeedbackScene.sky.equirectangularTexture = leftTarget;
+  renderer.renderToTexture(ignoredFeedbackScene, leftTarget, iblEnabled);
 
   const TextureHandle hiddenTarget = renderer.createRenderTarget({9, 7});
   MaterialDesc hiddenMonitorDesc;
@@ -765,6 +824,13 @@ void testRenderTargets(bool validation) {
       {mesh, litFeedback, glm::translate(glm::mat4(1.0f), {0, 0, -2})});
   requireRejected([&] { renderer.renderToTexture(litFeedbackScene, leftTarget); },
                   "lit material texture feedback must still be rejected");
+  Scene litEnvironmentFeedback = blackScene();
+  litEnvironmentFeedback.sky.equirectangularTexture = leftTarget;
+  litEnvironmentFeedback.objects.push_back(
+      {mesh, renderer.createMaterial(MaterialDesc{}),
+       glm::translate(glm::mat4(1.0f), {0, 0, -2})});
+  requireRejected([&] { renderer.renderToTexture(litEnvironmentFeedback, leftTarget, iblEnabled); },
+                  "visible lit objects must reject authored-environment feedback");
 
   const TextureHandle shadowMaskTarget = renderer.createRenderTarget({9, 7});
   MaterialDesc shadowMaskDesc;

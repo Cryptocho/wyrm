@@ -142,7 +142,7 @@ struct SkySettings final {
   // Optional equirectangular background and source for metallic IBL specular reflections.
   // Empty keeps the procedural sky/probe. For roughness-filtered reflections, use a mipmapped
   // texture; Renderer::createTexture generates mipmaps by default.
-  // Rotation maps world-space rays to the texture's Y-up orientation:
+  // Rotation maps world-space rays to the texture's Y-up orientation, after iblRotationRadians:
   // +Z is u=0.5, +X is u=0.75, and +Y is v=0 (top row). The renderer
   // repeats longitude and clamps latitude; filter options are honored, while
   // the texture's single addressMode is ignored for this two-axis sampler.
@@ -218,6 +218,7 @@ struct RenderSettings final {
   bool fog = true;
   float exposureEV = 0.0f;
   ToneMap toneMap = ToneMap::ACES;
+  // Positive angles yaw the environment about world +Y; authored sky and reflection use the same yaw.
   float iblRotationRadians = 0.0f;
   float bloomThreshold = 1.6f;
   float bloomSoftKnee = 0.6f;

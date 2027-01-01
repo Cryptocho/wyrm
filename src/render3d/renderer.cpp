@@ -631,15 +631,22 @@ struct Renderer::Impl final {
     }
   }
 
+  static bool hasVisibleLitObject(const detail::PreparedDraws& prepared) {
+    return std::any_of(prepared.visible.begin(), prepared.visible.end(),
+        [](const detail::DrawItem& draw) {
+          return !detail::materialResource(draw.material).desc.unlit;
+        });
+  }
+
   void validateRenderTargetFeedback(const TextureHandle& target, const Scene& scene,
                                     const detail::PreparedDraws& prepared,
-                                    const RenderSettings& settings) const {
+                                    bool samplesEnvironmentTexture) const {
     const std::uint32_t targetIndex = target->gpu->texture.index();
     const auto aliasesTarget = [targetIndex](const TextureHandle& texture) {
       return texture && texture->gpu && texture->gpu->texture.valid() &&
              texture->gpu->texture.index() == targetIndex;
     };
-    if ((scene.sky.enabled || settings.ibl) && aliasesTarget(scene.sky.equirectangularTexture)) {
+    if (samplesEnvironmentTexture && aliasesTarget(scene.sky.equirectangularTexture)) {
       throw std::invalid_argument("renderToTexture cannot sample its output target as the environment");
     }
     for (const detail::DrawItem& draw : prepared.visible) {
@@ -1004,7 +1011,8 @@ struct Renderer::Impl final {
                      lvk::TextureHandle hdr, lvk::TextureHandle depth, bool depthPrepass,
                      std::uint64_t frameAddress, const std::array<lvk::TextureHandle, kMaxShadowCascades>& shadows,
                      std::uint32_t cascadeCount, lvk::TextureHandle ao,
-                     const TextureHandle& skyTexture, bool skyEnabled, bool iblEnabled) {
+                     const TextureHandle& skyTexture, bool skyEnabled,
+                     bool sampleEnvironmentTexture) {
     lvk::RenderPass pass;
     pass.color[0].loadOp = lvk::LoadOp_Clear;
     pass.color[0].storeOp = lvk::StoreOp_Store;
@@ -1025,7 +1033,7 @@ struct Renderer::Impl final {
       addSampled(slot.sampledImages, slot.environment->prefilteredSpecular);
       addSampled(slot.sampledImages, iblBaker->brdfLut);
     }
-    if (skyEnabled || iblEnabled) {
+    if (sampleEnvironmentTexture) {
       addTextureSample(slot.sampledImages, slot.retainedTextures, skyTexture);
     }
     const lvk::Dependencies dependencies{
@@ -1050,7 +1058,8 @@ struct Renderer::Impl final {
                          lvk::TextureHandle hdr, lvk::TextureHandle depth,
                          core::Extent2D extent, std::uint64_t frameAddress,
                          const std::array<lvk::TextureHandle, kMaxShadowCascades>& shadows,
-                         std::uint32_t cascadeCount, lvk::TextureHandle ao) {
+                         std::uint32_t cascadeCount, lvk::TextureHandle ao,
+                         const TextureHandle& skyTexture, bool sampleEnvironmentTexture) {
     const bool hasBlend = std::any_of(slot.prepared.visible.begin(), slot.prepared.visible.end(),
         [](const detail::DrawItem& draw) { return draw.alphaMode == AlphaMode::Blend; });
     const bool hasLines = slot.debugLines.tested.vertexCount != 0 || slot.debugLines.overlay.vertexCount != 0;
@@ -1072,6 +1081,9 @@ struct Renderer::Impl final {
       addSampled(slot.sampledImages, slot.environment->irradiance);
       addSampled(slot.sampledImages, slot.environment->prefilteredSpecular);
       addSampled(slot.sampledImages, iblBaker->brdfLut);
+    }
+    if (sampleEnvironmentTexture) {
+      addTextureSample(slot.sampledImages, slot.retainedTextures, skyTexture);
     }
     const lvk::Dependencies dependencies{
         .sampledImages = ldr::Span<lvk::TextureHandle>(slot.sampledImages.data(), slot.sampledImages.size())};
@@ -1114,7 +1126,11 @@ struct Renderer::Impl final {
     const float aspect = safeAspect(extent);
     const glm::mat4 viewProjection = scene.camera.projection(aspect) * scene.camera.view();
     detail::prepareDraws(scene, device, viewProjection, slot.prepared);
-    if (outputTexture) validateRenderTargetFeedback(outputTexture, scene, slot.prepared, settings);
+    const bool samplesEnvironmentTexture =
+        scene.sky.enabled || (settings.ibl && hasVisibleLitObject(slot.prepared));
+    if (outputTexture) {
+      validateRenderTargetFeedback(outputTexture, scene, slot.prepared, samplesEnvironmentTexture);
+    }
     detail::uploadDebugLines(context, scene.debugLines, slot.debugLines);
     const bool hasVisibleUnlitOpaque = settings.volume &&
         std::any_of(slot.prepared.visible.begin(), slot.prepared.visible.end(),
@@ -1286,7 +1302,7 @@ struct Renderer::Impl final {
 
     drawSkyOpaque(commands, slot, extent, hdr, depth, depthPrepass, frameAddress,
                   shadows, cascades.count, ao, scene.sky.equirectangularTexture,
-                  scene.sky.enabled, settings.ibl);
+                  scene.sky.enabled, samplesEnvironmentTexture);
 
     lvk::TextureHandle resolvedHdr = hdr;
     if (settings.volume) {
@@ -1307,7 +1323,8 @@ struct Renderer::Impl final {
     }
 
     drawBlendAndLines(commands, slot, resolvedHdr, depth, extent, frameAddress,
-                      shadows, cascades.count, ao);
+                      shadows, cascades.count, ao, scene.sky.equirectangularTexture,
+                      samplesEnvironmentTexture);
 
     lvk::TextureHandle bloomOutput{};
     if (settings.bloom) {

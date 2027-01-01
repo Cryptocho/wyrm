@@ -62,10 +62,8 @@ float3 sampleProbe(FrameData frame, uint textureId, uint samplerIndex, float2 uv
 }
 
 float3 sampleAuthoredEnvironment(FrameData frame, float3 worldDirection, float lod) {
-    float3 direction = mul((float3x3)frame.skyRotation,
-                           rotateEnvironmentY(worldDirection, -frame.iblParameters.y));
-    float2 uv = float2(atan2(direction.x, direction.z) * (0.5 / kPi) + 0.5,
-                       0.5 - asin(clamp(direction.y, -1.0, 1.0)) * (1.0 / kPi));
+    float3 direction = environmentTextureDirection(frame, worldDirection);
+    float2 uv = environmentTextureUv(direction);
     float3 radiance = kTextures2D[NonUniformResourceIndex(frame.skyTexture.x)].SampleLevel(
         kSamplers[NonUniformResourceIndex(frame.skyTexture.y)], uv, lod).rgb;
     return radiance * max(frame.skyTint.rgb, 0.0);
@@ -103,7 +101,14 @@ float3 evaluateIndirectIbl(FrameData frame, float3 normal, float3 viewDirection,
         uint sourceMipCount = 1u;
         kTextures2D[NonUniformResourceIndex(frame.skyTexture.x)].GetDimensions(
             0u, width, height, sourceMipCount);
-        float sourceLod = roughness * float(max(sourceMipCount, 1u) - 1u);
+        float sourceAngularTexel = max(6.28318531 / float(max(width, 1u)),
+                                       3.14159265 / float(max(height, 1u)));
+        // GGX alpha = roughness^2; use its angular footprint rather than the
+        // arbitrary number of source mips so equal-angle maps blur identically.
+        float angularFootprint = roughness * roughness * 1.57079633;
+        float maxSourceLod = float(max(sourceMipCount, 1u) - 1u);
+        float sourceLod = clamp(log2(max(angularFootprint / sourceAngularTexel, 1.0)),
+                                0.0, maxSourceLod);
         prefiltered = sampleAuthoredEnvironment(frame, reflection, sourceLod);
     } else {
         prefiltered = sampleProbe(frame, frame.iblTextureIds.y, samplerIndex, specularUv, lod);

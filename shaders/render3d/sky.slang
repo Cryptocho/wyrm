@@ -119,9 +119,8 @@ float4 sky_fragment(SkyOutput input) : SV_Target0 {
     float3 environmentDirection = rotateEnvironmentY(direction, -frame.iblParameters.y);
     float3 color;
     if (frame.skyTexture.x != 0xffffffffu) {
-        float3 textureDirection = normalize(mul(frame.skyRotation, float4(direction, 0.0)).xyz);
-        float2 uv = float2(atan2(textureDirection.x, textureDirection.z) * 0.15915494 + 0.5,
-                           0.5 - asin(clamp(textureDirection.y, -1.0, 1.0)) * 0.31830989);
+        float3 textureDirection = environmentTextureDirection(frame, direction);
+        float2 uv = environmentTextureUv(textureDirection);
         float2 uvDx = ddx(uv);
         float2 uvDy = ddy(uv);
         // Longitude is periodic; remove only its whole-turn discontinuity

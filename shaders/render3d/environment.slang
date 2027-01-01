@@ -9,6 +9,16 @@ float3 rotateEnvironmentY(float3 direction, float angle) {
                   c * direction.z - s * direction.x);
 }
 
+float3 environmentTextureDirection(FrameData frame, float3 worldDirection) {
+    float3 yawedDirection = rotateEnvironmentY(worldDirection, -frame.iblParameters.y);
+    return normalize(mul((float3x3)frame.skyRotation, yawedDirection));
+}
+
+float2 environmentTextureUv(float3 direction) {
+    return float2(atan2(direction.x, direction.z) * 0.15915494 + 0.5,
+                  0.5 - asin(clamp(direction.y, -1.0, 1.0)) * 0.31830989);
+}
+
 // Smooth at the horizon, exactly the authored sky colors at y = 0 and +/-1.
 float horizonProfile(float y) {
     return (1.0 - y * y) / (1.0 + 38.0 * y * y);
