@@ -143,8 +143,8 @@ void addMaterialSamples(std::vector<lvk::TextureHandle>& images,
                         MaterialSamplePass pass) {
   for (const detail::DrawItem& draw : draws) {
     const MaterialDesc& material = detail::materialResource(draw.material).desc;
-    if (pass == MaterialSamplePass::Prepass && material.alphaMode == AlphaMode::Blend) continue;
-    if (pass == MaterialSamplePass::Shading || material.alphaMode == AlphaMode::Mask) {
+    if (pass == MaterialSamplePass::Prepass && draw.alphaMode == AlphaMode::Blend) continue;
+    if (pass == MaterialSamplePass::Shading || draw.alphaMode == AlphaMode::Mask) {
       addTextureSample(images, retainedTextures, material.baseColorTexture);
     }
     if (pass == MaterialSamplePass::Shadow || material.unlit) continue;

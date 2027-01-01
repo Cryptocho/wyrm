@@ -516,6 +516,9 @@ void prepareDraws(const Scene& scene, const graphics::Device& device,
         mesh.maximumJointIndex >= object.joints.size()) {
       throw std::invalid_argument("mesh vertex joint index lies outside its SceneObject palette");
     }
+    if (!std::isfinite(object.opacity) || object.opacity < 0.0f || object.opacity > 1.0f) {
+      throw std::invalid_argument("scene object opacity must be finite and in [0, 1]");
+    }
 
     const std::uint32_t paletteOffset = static_cast<std::uint32_t>(prepared.jointMatrices.size());
     const std::uint32_t paletteCount = static_cast<std::uint32_t>(object.joints.size());
@@ -528,6 +531,10 @@ void prepareDraws(const Scene& scene, const graphics::Device& device,
 
     const std::uint32_t objectIndex = static_cast<std::uint32_t>(prepared.objectData.size());
     gpu::ObjectData objectGpu = material.packed;
+    const AlphaMode alphaMode = object.opacity < 1.0f ? AlphaMode::Blend : material.desc.alphaMode;
+    objectGpu.baseColor.a *= object.opacity;
+    objectGpu.extraTextureIds.w =
+        (objectGpu.extraTextureIds.w & ~0x3U) | static_cast<std::uint32_t>(alphaMode);
     objectGpu.textureIds = glm::uvec4(textureBinding(material.desc.baseColorTexture),
         textureBinding(material.desc.metallicRoughnessTexture),
         textureBinding(material.desc.normalTexture), textureBinding(material.desc.emissiveTexture));
@@ -551,13 +558,13 @@ void prepareDraws(const Scene& scene, const graphics::Device& device,
     prepared.objectData.push_back(objectGpu);
 
     const core::Sphere worldBounds = transformedBounds(mesh.bounds, object.transform);
-    DrawItem draw{object.mesh, object.material, objectIndex, mirrored, material.desc.alphaMode, 0.0};
+    DrawItem draw{object.mesh, object.material, objectIndex, mirrored, alphaMode, 0.0};
     const glm::dvec3 centerFromCamera = glm::dvec3(worldBounds.center) - cameraPosition;
     draw.cameraDepth = glm::dot(centerFromCamera, viewForward);
     if (!std::isfinite(draw.cameraDepth)) {
       throw std::invalid_argument("scene object transparent sort distance is non-finite");
     }
-    if (object.castShadow && material.desc.alphaMode != AlphaMode::Blend) {
+    if (object.castShadow && alphaMode != AlphaMode::Blend) {
       prepared.all.push_back(draw);
     }
     // A skinned pose can extend beyond the bind-pose sphere. Until animated

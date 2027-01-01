@@ -190,6 +190,9 @@ struct SceneObject final {
   std::vector<glm::mat4> joints{};
   bool castShadow = true;
   glm::vec3 emissiveMultiplier{1.0f};
+  // Multiplies the material's base-color alpha for this instance. Values below
+  // one render through the transparent pass without changing shared materials.
+  float opacity = 1.0f;
 };
 
 }  // namespace wyrm::render3d
