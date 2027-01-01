@@ -582,6 +582,47 @@ void thinCylinderCoinFallsAndRests() {
   }
 }
 
+void linearCastStopsFastCylinderAtThinWall() {
+  PhysicsWorld3D::Settings noGravity;
+  noGravity.gravity = {0.0f, 0.0f, 0.0f};
+
+  const auto runTowardWall = [&](bool enableLinearCast) {
+    PhysicsWorld3D world(noGravity);
+    BodyDef wall;
+    wall.type = BodyType::Static;
+    wall.shape = BoxShape{{0.06f, 2.0f, 2.0f}};
+    wall.transform.position.x = 7.06f;
+    require(static_cast<bool>(world.createBody(wall)),
+            "thin-wall collision target creation failed");
+
+    BodyDef coin;
+    coin.shape = CylinderShape{0.5f, 0.1f};
+    coin.transform.position.x = 6.0f;
+    coin.velocity.linear.x = 180.0f;
+    coin.linearDamping = 0.0f;
+    coin.angularDamping = 0.0f;
+    coin.allowSleep = false;
+    if (enableLinearCast) {
+      coin.linearCast = true;
+    }
+    const BodyId coinBody = world.createBody(coin);
+    require(static_cast<bool>(coinBody), "fast cylinder creation failed");
+
+    world.step(1.0f / 60.0f);
+    const auto pose = world.transform(coinBody);
+    require(pose.has_value(), "fast cylinder pose unavailable");
+    return pose->position.x;
+  };
+
+  const float discretePosition = runTowardWall(false);
+  require(discretePosition > 8.0f,
+          "discrete collision behavior unexpectedly changed for a fast body");
+
+  const float linearCastPosition = runTowardWall(true);
+  require(linearCastPosition < 7.0f && linearCastPosition > 5.5f,
+          "LinearCast cylinder tunneled through the 0.12-wide wall");
+}
+
 void supportedShapes() {
   PhysicsWorld3D::Settings noGravity;
   noGravity.gravity = {0.0f, 0.0f, 0.0f};
@@ -657,6 +698,7 @@ int main() {
     invalidGravityIsRejected();
     updateCapacityErrorsAreReported();
     thinCylinderCoinFallsAndRests();
+    linearCastStopsFastCylinderAtThinWall();
     supportedShapes();
   } catch (const std::exception& error) {
     std::cerr << "Physics3D test failure: " << error.what() << '\n';

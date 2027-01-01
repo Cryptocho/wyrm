@@ -101,6 +101,8 @@ struct BodyDef {
   bool allowSleep{true};
   // Locks all angular degrees of freedom for this body at creation.
   bool fixedRotation{};
+  // For dynamic bodies, uses Jolt LinearCast continuous collision.
+  bool linearCast{};
 };
 
 struct QueryFilter {

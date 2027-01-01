@@ -835,6 +835,9 @@ BodyId PhysicsWorld3D::createBody(const BodyDef& definition) {
   bodySettings.mCollideKinematicVsNonDynamic =
       definition.type == BodyType::Kinematic;
   bodySettings.mAllowSleeping = definition.allowSleep;
+  if (definition.type == BodyType::Dynamic && definition.linearCast) {
+    bodySettings.mMotionQuality = JPH::EMotionQuality::LinearCast;
+  }
   if (definition.fixedRotation) {
     bodySettings.mAllowedDOFs = JPH::EAllowedDOFs::TranslationX |
                                 JPH::EAllowedDOFs::TranslationY |
